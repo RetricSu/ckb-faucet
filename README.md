@@ -1,0 +1,7 @@
+# CKB Testnet Faucet
+
+CKB Pudge 测试网水龙头的重构项目。目标是在 `faucet.nervos.org` 提供 CKB 与 cWBTC 领取，由一个 Rust 服务处理额度、批量发币和交易恢复。
+
+[完整重构方案与接手指南](docs/architecture.md)
+
+当前交付为方案文档。实现从 Pudge 上的原生 CKB 批量转账与现有 cWBTC 多收款转账验证开始。
