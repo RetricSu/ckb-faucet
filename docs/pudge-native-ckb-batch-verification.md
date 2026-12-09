@@ -7,7 +7,8 @@
 
 Rust 原生 CKB 多收款批量发放已在 Pudge 测试网完成验证：两笔批次交易共用同一付款
 钱包、输入互不重叠、背靠背广播（不等待第一批确认）、双双上链。所有收款输出、找零、
-手续费、交易体积与 cycles 均经节点 RPC 独立复核一致。验证工具与逐笔证据可复跑。
+手续费、交易体积与 cycles 均经节点 RPC 独立复核一致。验证工具与逐笔证据可复跑；
+发送前持久化、响应不明处理和原字节重播路径已用模拟 RPC 演示验证。
 
 ## 验证环境
 
@@ -59,75 +60,122 @@ Rust 原生 CKB 多收款批量发放已在 Pudge 测试网完成验证：两笔
 逐笔复核要点：
 
 - **收款金额 ≥ 最低占用容量**：100 CKB ≫ 61 CKB（secp256k1 输出 8+32+1+20）。
-- **手续费口径**：节点按 `weight = max(字节数, cycles×0.0001705714)` 计费，本批
-  cycles 主导（weight≈280，节点下限 573 shannons），工具按 estimate_cycles 结果
-  上浮 1,000 shannons 得出 1,569 shannons；链上实际执行 cycles 与 estimate 完全一致
-  （逐位相同，含中继交易 1,650,829）。
+- **手续费口径（大小主导）**：节点计费重量
+  `weight = max(序列化字节数, cycles × 0.0001705714)`（ckb-types
+  `get_transaction_weight`），费率 1000 shannons/KW。本批交易含 witness 的完整
+  体积 569 字节，cycles 折算仅约 280，**大小主导**：weight=569。工具按
+  `estimate_cycles` 测算后加 1,000 shannons 余量，实收 1,569 shannons。链上实际
+  执行 cycles 与 estimate 逐位一致（含中继交易 1,650,829）。
+- **早期拒收与修费**：中继交易最初两次广播被节点拒收（`PoolRejectedTransactionByMinFeeRate`），
+  原因是初版费率公式按**不含 witness 的**交易体积（367 字节）计费，低于节点下限
+  573 shannons（节点按完整含 witness 交易的重量计费）。修复为上述重量公式（对完整
+  签名交易取 max(体积, cycles 折算)）加余量后，同一交易调整找零、重新签名即通过——容量字段
+  定宽，费率调整不改变交易体积。此过程未产生任何链上重复付款。
 - **输入无交集**：批次 1 用 `:0`、批次 2 用 `:1`；verify/evidence/occupied.json
   持久记录全部已占用输入，`batch` 命令对占用输入直接拒绝复用。
 - **独立链上复核**：用裸 RPC `get_transaction` 重新读取两笔交易，输入、输出容量、
   找零 lock args（`11a1db0c…` 即付款钱包）、手续费（4900 − 100 − 100 −
-  4699.99998431 = 0.00001569 CKB = 1,569 shannons）与本地证据逐一致。
+  4699.99998431 = 0.00001569 CKB = 1,569 shannons）与本地证据逐一一致。
 
-## 工具行为验证过的检查点
+## 发送安全语义（已实现 + 模拟演示）
 
-- `batch`/`split` 构造前校验：输入必须是付款钱包已确认 live cell、收款地址必须是
-  Pudge `ckt1` 地址、金额 ≥ 61 CKB、找零 ≥ 61 CKB、收款人 ≥ 2。
-- 占用冲突：`ensure_inputs_free` 拒绝 occupied.json 中已出现的输入。
-- 广播失败路径：中继前两次尝试被节点拒收（费率不足），工具保留证据、不重复
-  构造不同交易，按同一字节重放直至节点接受（修复费率公式后一次成功）。
-- 哈希一致性：本地计算 tx hash 与节点 `send_transaction` 返回值一致（无提示则一致）。
-- 确认轮询区分 pending / committed / 暂不可查；确认后自动从区块取真实 cycles
-  （注意：区块 cycles 列表不含 cellbase，下标为 tx_index−1）。
+工具按「先持久化、后占用、再广播」的顺序工作：
+
+1. 构造并签名后，先把**完整签名交易 JSON 与 tx_hash 写入证据文件**，再占用输入
+   （occupied.json），最后才调用 `send_transaction`。
+2. 广播**响应不明**（网络层错误，交易可能已被节点接收）：证据与哈希已在盘上、
+   输入保持占用（不会作为新批次复用），按原哈希查链后用 `resend --tag` 重播保存的
+   原字节。
+3. 节点**明确拒绝**（JSON-RPC 错误响应，交易绝不可能上链）：释放输入占用，证据
+   保留供审计。
+4. `resend --tag` 只发送证据中保存的签名交易；节点提示已在池/链上（Duplicate）
+   视为已提交。同一标签重复运行（如先 dry-run 后 `--send`）因交易确定性构造被识别
+   为同一交易的幂等重试。
+
+模拟 RPC 演示（verify/mock_rpc.py + verify/mock_demo.sh，全部假数据、不触达真实
+网络，产物在 gitignored 的 verify/evidence-mock/）覆盖四条路径，实测结果：
+
+| 场景 | 命令 | 实测结果 |
+| --- | --- | --- |
+| 响应不明 | `batch --send`（mock 断连） | 报错退出；证据已含 signed_tx+hash；输入保持占用 |
+| 原字节重播 | `resend --tag mock-unclear`（mock 回正确哈希） | 重播成功、哈希一致；`status` 确认 committed |
+| 明确拒绝 | `batch --send`（mock 返回 jsonrpc 错误） | 输入占用被释放，证据保留拒绝原因 |
+| 拆分找零 | `split --outputs 4900,4900 --max-fee-ckb 0.01` | 余量 199.99998431 CKB 作找零；fee=1,569 shannons == 输入−输出−找零，≤ 上限 |
 
 ## 复跑说明
 
-前置：Rust 工具链（cargo）；首次运行 `cargo build` 会拉取 ckb-sdk 5.1 等依赖。
+前置：Rust 工具链（cargo）；首次 `cargo build` 拉取 ckb-sdk 5.1 等依赖。以下均在
+仓库根目录执行。**复跑请用独立证据目录**（如 `--evidence-dir verify/evidence-rerun`），
+保留本报告的实测 JSON。
 
 ```bash
 cd verify && cargo build
-cd ..  # 以下均在仓库根目录执行
+cd ..
+
+# 0) 可选：把 sighash cell dep 存为本地文件，之后构造交易不再访问创世块
+./verify/target/debug/pudge-batch-verify save-cell-dep --out verify/testdata/sighash-cell-dep.json
 
 # 1) 生成本任务专用测试钱包（含 4 个收款地址；私钥写入 .secrets/local.toml，权限 600）
 ./verify/target/debug/pudge-batch-verify gen-key
+PUDGE_TEST_ADDRESS=$(./verify/target/debug/pudge-batch-verify address | head -1)
+echo "$PUDGE_TEST_ADDRESS"   # ckt1... 付款钱包地址
 
 # 2) 领取测试资产（offckb 不可用时改用 https://faucet.nervos.org/ 网页领取）
 offckb deposit --network testnet "$PUDGE_TEST_ADDRESS" 10000
-#    offckb 自动转账失败时，用其打印的临时中转私钥构造中继交易（本验证实际路径）：
-#    将临时私钥写入 .secrets/offckb-relay.toml（address 填临时中转地址，recipients = []）
+#    offckb 自动转账失败时，用其打印的临时中转私钥走中继（本验证实际路径）：
+#    将临时私钥与中转地址写入 .secrets/offckb-relay.toml（recipients = []）
 ./verify/target/debug/pudge-batch-verify --secrets .secrets/offckb-relay.toml cells
 ./verify/target/debug/pudge-batch-verify --secrets .secrets/offckb-relay.toml batch \
   --tag fund-relay --inputs <中转cell outpoint> \
-  --recipients "<任务钱包>:4900,<任务钱包>:4900" --send
+  --recipients "$PUDGE_TEST_ADDRESS:4900,$PUDGE_TEST_ADDRESS:4900" --send
 ./verify/target/debug/pudge-batch-verify --secrets .secrets/offckb-relay.toml status \
   --tag fund-relay --wait 600 --check-recipients
 
-# 3) 若钱包只有一个可用 cell，先拆出两个独立输入（两批各用一个）：
+# 3) 若钱包只有一个可用 cell，拆出两个独立输入（余量自动找零回钱包，实收手续费
+#    由节点重量公式决定并以 --max-fee-ckb 上限拦截；证据 fee == 输入−输出−找零）：
 ./verify/target/debug/pudge-batch-verify cells
 ./verify/target/debug/pudge-batch-verify split --tag split1 \
-  --input <cell outpoint tx_hash:index> --outputs 4900,4900 --send
+  --input <cell outpoint tx_hash:index> --outputs 4900,4900 \
+  --max-fee-ckb 0.01 --send
+./verify/target/debug/pudge-batch-verify status --tag split1 --wait 600
 
 # 4) 构造并广播两批互不重叠输入的批量交易（背靠背，不等待第一批确认）：
 ./verify/target/debug/pudge-batch-verify batch --tag batch1 \
   --inputs <cellA> --recipients "<收款1>:100,<收款2>:100" --send
 ./verify/target/debug/pudge-batch-verify batch --tag batch2 \
   --inputs <cellB> --recipients "<收款3>:100,<收款4>:100" --send
+#    广播响应不明时：按证据里的原哈希查链；确认节点未收后用原字节重播：
+./verify/target/debug/pudge-batch-verify status --tag batch1
+./verify/target/debug/pudge-batch-verify resend --tag batch1
 
 # 5) 轮询确认并链上核对：
 ./verify/target/debug/pudge-batch-verify status --tag batch1 --wait 900 --check-recipients
 ./verify/target/debug/pudge-batch-verify status --tag batch2 --wait 900 --check-recipients
-```
 
-备注：`split` 当前为单输入拆分（`--input tx_hash:index`，余量即手续费）；签名交易与
-证据 JSON 存在 verify/evidence/ 下，可作为重放与审计依据。
+# 6) 离线模拟演示（可选，不触达真实网络，验证发送安全语义）：
+./verify/mock_demo.sh
+
+# 7) 证据一致性离线检查（fee == 输入−收款−找零；两批输入无交集）：
+python3 - <<'EOF'
+import json
+for tag in ['batch1', 'batch2']:
+    d = json.load(open(f'verify/evidence/{tag}.json'))
+    inp = round(sum(i['capacity_ckb'] for i in d['inputs']) * 1e8)
+    outs = round(sum(o['capacity_ckb'] for o in d['outputs']) * 1e8)
+    assert inp - outs - round(d['change_ckb'] * 1e8) == d['fee_shannons'], tag
+print('fee consistency OK')
+EOF
+```
 
 ## 密钥处理
 
 - 付款钱包与 4 个收款地址私钥仅存于本任务工作区 `.secrets/local.toml`（0600，
   gitignored）；offckb 临时中转私钥仅存于 `.secrets/offckb-relay.toml`（0600，
-  gitignored）。两者均未打印到报告、未提交。
+  gitignored）。两者均未打印到报告、未提交（已做全库扫描确认）。
 - 广播只使用 `send_transaction` 原样提交本地签名字节；广播响应不明时按证据中的
-  原哈希查链，不重复付款。
+  原哈希查链，用 `resend` 重播保存的原字节，不重复付款。
+- 本报告的三笔实测证据（fund-relay、batch1、batch2）早于 signed_tx 字段引入，
+  不含签名交易原文；其链上字节可按哈希从任意 Pudge 节点取回。
 
 ## 缺失 / 未确认指标
 

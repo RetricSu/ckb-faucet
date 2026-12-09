@@ -55,6 +55,9 @@ struct Cli {
     /// 证据输出目录
     #[arg(long, default_value = "verify/evidence")]
     evidence_dir: PathBuf,
+    /// sighash cell dep 缓存文件（JSON）。设置后不再访问创世块 RPC，便于离线/模拟环境复跑
+    #[arg(long)]
+    cell_dep_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -63,6 +66,14 @@ struct Cli {
 enum Commands {
     /// 生成本任务专用测试钱包（1 个付款钱包 + 4 个收款地址），私钥写入 secrets 文件
     GenKey,
+    /// 打印付款钱包与收款地址（用于给 PUDGE_TEST_ADDRESS 赋值，不接触私钥）
+    Address,
+    /// 把 sighash cell dep 保存为 JSON 文件（供 --cell-dep-file 离线复用）
+    SaveCellDep {
+        /// 输出路径
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// 列出付款钱包的 live cells（仅普通 CKB cell）
     Cells,
     /// 把一个 live cell 拆成多个独立输入（全部找零回自己，余量为手续费）
@@ -73,9 +84,12 @@ enum Commands {
         /// 输入 outpoint，格式 tx_hash:index
         #[arg(long)]
         input: String,
-        /// 拆分后的每个输出容量（CKB，如 4999.999），至少两个
+        /// 拆分后的每个输出容量（CKB，如 4900），至少两个；余量自动找零回钱包
         #[arg(long, value_delimiter = ',')]
         outputs: Vec<String>,
+        /// 拆分交易实际手续费上限（CKB，默认 0.01），超过即拒绝构造
+        #[arg(long, default_value = "0.01")]
+        max_fee_ckb: String,
         /// 构造后直接广播
         #[arg(long)]
         send: bool,
@@ -94,6 +108,12 @@ enum Commands {
         /// 构造后直接广播
         #[arg(long)]
         send: bool,
+    },
+    /// 用证据中保存的签名交易原字节重放广播（响应不明后的受控重播）
+    Resend {
+        /// 证据标签
+        #[arg(long)]
+        tag: String,
     },
     /// 查询交易链上状态，可选等待确认并把结果写回证据文件
     Status {
@@ -235,6 +255,18 @@ fn sighash_cell_dep(rpc: &str) -> Result<CellDep> {
         .get(&script_id)
         .with_context(|| format!("创世块中找不到 sighash cell dep: {:?}", script_id))?;
     Ok(dep.clone())
+}
+
+fn load_or_fetch_cell_dep(cli: &Cli) -> Result<CellDep> {
+    if let Some(path) = &cli.cell_dep_file {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("无法读取 cell dep 文件 {:?}", path))?;
+        let json_dep: json::CellDep =
+            serde_json::from_str(&text).context("cell dep 文件解析失败")?;
+        Ok(CellDep::from(json_dep))
+    } else {
+        sighash_cell_dep(&cli.rpc)
+    }
 }
 
 /// RFC 0026 sighash-all（与 ckb-sdk generate_message 的 single-witness 路径一致）：
@@ -397,8 +429,33 @@ fn mark_occupied(evidence_dir: &PathBuf, ids: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn ensure_inputs_free(evidence_dir: &PathBuf, ids: &[String]) -> Result<()> {
+fn unmark_occupied(evidence_dir: &PathBuf, ids: &[String]) -> Result<()> {
+    let mut occupied = load_occupied(evidence_dir);
+    occupied.retain(|id| !ids.contains(id));
+    fs::write(
+        evidence_dir.join("occupied.json"),
+        serde_json::to_string_pretty(&occupied)?,
+    )?;
+    Ok(())
+}
+
+fn ensure_inputs_free(evidence_dir: &PathBuf, tag: &str, ids: &[String]) -> Result<()> {
     let occupied = load_occupied(evidence_dir);
+    if occupied.is_empty() {
+        return Ok(());
+    }
+    // 同一标签的重复运行（如先 dry-run 后 --send）视为同一交易的幂等重试，放行；
+    // 跨标签复用已占用输入才拒绝。
+    if let Ok(ev) = load_evidence(evidence_dir, tag) {
+        let own: Vec<String> = ev
+            .inputs
+            .iter()
+            .filter_map(|i| i["outpoint"].as_str().map(|s| s.to_string()))
+            .collect();
+        if own == *ids {
+            return Ok(());
+        }
+    }
     for id in ids {
         if occupied.contains(id) {
             bail!(
@@ -420,6 +477,9 @@ struct Evidence {
     indexer: String,
     wallet_address: String,
     tx_hash: Option<String>,
+    /// 签名后的完整交易（发送前持久化，可按原字节重播）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_tx: Option<json::Transaction>,
     inputs: Vec<serde_json::Value>,
     outputs: Vec<serde_json::Value>,
     change_ckb: Option<f64>,
@@ -529,8 +589,9 @@ fn cmd_cells(cli: &Cli, secrets: &Secrets) -> Result<()> {
     Ok(())
 }
 
-/// 通用的构造+签名+（可选）广播+证据落盘流程。
-/// fee_mode：true = 无找零、余量即手续费（split）；false = 自动补找零（batch）。
+/// 通用的构造+签名+（发送前持久化）+（可选）广播+证据落盘流程。
+/// 收款输出之外自动补找零；实际手续费恒等于 输入合计 − 全部输出合计，
+/// 并以 max_fee_shannons 上限拦截异常费用。
 fn build_sign_maybe_send(
     cli: &Cli,
     secrets: &Secrets,
@@ -539,47 +600,40 @@ fn build_sign_maybe_send(
     inputs: Vec<(OutPoint, u64)>,
     recipients_json: Vec<serde_json::Value>,
     outputs: Vec<CellOutput>,
-    remainder_is_fee: bool,
+    max_fee_shannons: Option<u64>,
     send: bool,
 ) -> Result<()> {
     let input_ids: Vec<String> = inputs.iter().map(|(op, _)| outpoint_id(op)).collect();
-    ensure_inputs_free(&cli.evidence_dir, &input_ids)?;
+    ensure_inputs_free(&cli.evidence_dir, tag, &input_ids)?;
 
     let key = wallet_key(secrets)?;
-    let cell_dep = sighash_cell_dep(&cli.rpc)?;
+    let cell_dep = load_or_fetch_cell_dep(cli)?;
     let input_total: u64 = inputs.iter().map(|(_, c)| c).sum();
     let output_total: u64 = outputs.iter().map(output_capacity).sum();
 
     // 构造两阶段：先按保守预估费率签一版量出 cycles，再按节点重量公式重算手续费、
     // 重建并重新签名（容量字段定宽，体积不变；签名与费率无关）。
     let build_with_fee = |fee: u64| -> Result<Vec<CellOutput>> {
-        if remainder_is_fee {
-            if output_total + fee > input_total {
-                bail!("拆分输出之和加手续费超过输入容量");
-            }
-            Ok(outputs.clone())
-        } else {
-            let change_capacity = input_total
-                .checked_sub(output_total + fee)
-                .context("输入容量不足以支付收款 + 手续费")?;
-            if change_capacity < MIN_OCCUPIED_CAPACITY {
-                bail!(
-                    "找零 {} CKB 低于最低占用容量 {} CKB",
-                    change_capacity as f64 / CKB as f64,
-                    MIN_OCCUPIED_CAPACITY / CKB
-                );
-            }
-            Ok(outputs
-                .iter()
-                .cloned()
-                .chain(std::iter::once(
-                    CellOutput::new_builder()
-                        .lock(key_to_lock(&key))
-                        .capacity(change_capacity)
-                        .build(),
-                ))
-                .collect())
+        let change_capacity = input_total
+            .checked_sub(output_total + fee)
+            .context("输入容量不足以支付收款 + 手续费")?;
+        if change_capacity < MIN_OCCUPIED_CAPACITY {
+            bail!(
+                "找零 {} CKB 低于最低占用容量 {} CKB",
+                change_capacity as f64 / CKB as f64,
+                MIN_OCCUPIED_CAPACITY / CKB
+            );
         }
+        Ok(outputs
+            .iter()
+            .cloned()
+            .chain(std::iter::once(
+                CellOutput::new_builder()
+                    .lock(key_to_lock(&key))
+                    .capacity(change_capacity)
+                    .build(),
+            ))
+            .collect())
     };
 
     let provisional_fee = tx_fee_for_size(600); // 单输入小额交易体积的下限估计
@@ -590,21 +644,16 @@ fn build_sign_maybe_send(
     let cycles_v1 = estimate_cycles(&cli.rpc, &tx_v1)?;
     // 节点验收时以自身验证 cycles 计费，可能比 estimate_cycles 略高，加 1000 shannons 余量
     let final_fee = fee_for_weight(tx_weight(tx_v1.data().as_bytes().len(), cycles_v1)) + 1000;
-    let mut change_value: Option<u64> = None;
-    let final_outputs = build_with_fee(final_fee)?;
-    if remainder_is_fee {
-        // 余量即手续费：校验余量足以支付节点要求的手续费
-        let remainder = input_total - output_total;
-        if remainder < final_fee {
-            bail!(
-                "拆分余量（手续费）{} shannons 低于节点要求 {} shannons，请减小拆分输出",
-                remainder,
-                final_fee
-            );
+    if let Some(cap) = max_fee_shannons {
+        if final_fee > cap {
+            bail!("实际手续费 {} shannons 超过上限 {} shannons，拒绝构造", final_fee, cap);
         }
-    } else {
-        change_value = Some(input_total - output_total - final_fee);
     }
+    let final_outputs = build_with_fee(final_fee)?;
+    // 不变量：实际手续费 == 输入合计 − 全部输出合计（含找零）
+    let final_output_total: u64 = final_outputs.iter().map(output_capacity).sum();
+    debug_assert_eq!(final_fee, input_total - final_output_total);
+    let change_value = input_total - output_total - final_fee;
 
     let tx = sign_sighash(assemble_tx(&inputs, &final_outputs, &cell_dep), &key)?;
     let tx_bytes = tx.data().as_bytes().len();
@@ -621,6 +670,7 @@ fn build_sign_maybe_send(
         indexer: cli.indexer.clone(),
         wallet_address: secrets.address.clone(),
         tx_hash: Some(tx_hash.clone()),
+        signed_tx: Some(signed_json.clone()),
         inputs: inputs
             .iter()
             .map(|(op, cap)| {
@@ -631,14 +681,23 @@ fn build_sign_maybe_send(
             })
             .collect(),
         outputs: recipients_json,
-        change_ckb: change_value.map(|c| c as f64 / CKB as f64),
+        change_ckb: Some(change_value as f64 / CKB as f64),
         fee_shannons: Some(final_fee),
         tx_bytes_signed: Some(tx_bytes),
         cycles_estimated,
         ..Default::default()
     };
 
-    if send {
+    // 发送前：先持久化签名交易与哈希，再占用输入。之后无论广播结果如何，
+    // 都按原哈希查链核对，原输入不会被当作新批次复用。
+    save_evidence(&cli.evidence_dir, &ev)?;
+    mark_occupied(&cli.evidence_dir, &input_ids)?;
+
+    if !send {
+        println!("未广播（未加 --send）。交易哈希: 0x{}", tx_hash);
+        println!("证据已保存签名交易原字节；重新加 --send 运行或 resend --tag {} 重放同一交易。", tag);
+    } else {
+        use ckb_sdk::rpc::RpcError;
         let client = CkbRpcClient::new(&cli.rpc);
         let submitted_at = now_iso();
         match client.send_transaction(signed_json, Some(json::OutputsValidator::Passthrough)) {
@@ -651,19 +710,26 @@ fn build_sign_maybe_send(
                     ));
                 }
                 println!("已提交交易 0x{}", tx_hash);
+                ev.submitted_at = Some(submitted_at);
+            }
+            Err(RpcError::Rpc(e)) => {
+                // 节点明确拒绝：交易绝不可能上链，释放输入占用，证据保留可按原哈希复核
+                ev.notes.push(format!("节点明确拒绝广播: {}；已释放输入占用", e));
+                save_evidence(&cli.evidence_dir, &ev)?;
+                unmark_occupied(&cli.evidence_dir, &input_ids)?;
+                bail!("节点拒绝: {}", e);
             }
             Err(e) => {
-                // 广播失败：保留证据，便于按原哈希查链，绝不另起一笔
-                ev.notes.push(format!("广播失败: {}", e));
+                // 响应不明（网络层）：交易可能已被节点接收。保持输入占用，
+                // 按原哈希查链后使用 resend 重播保存的交易字节。
+                ev.notes.push(format!(
+                    "广播响应不明: {}；签名交易与哈希已持久化，输入保持占用，按原哈希查链后可用 resend 重播",
+                    e
+                ));
                 save_evidence(&cli.evidence_dir, &ev)?;
-                bail!("广播失败（证据已保存，可按原哈希查链后重播同一交易）: {}", e);
+                bail!("广播响应不明（证据已保存，输入保持占用）: {}", e);
             }
         }
-        ev.submitted_at = Some(submitted_at);
-        mark_occupied(&cli.evidence_dir, &input_ids)?;
-    } else {
-        println!("未广播（未加 --send）。交易哈希: 0x{}", tx_hash);
-        println!("重新运行同一命令并加 --send 将重放完全相同的签名交易字节。");
     }
     let path = save_evidence(&cli.evidence_dir, &ev)?;
     println!(
@@ -682,6 +748,7 @@ fn cmd_split(
     tag: &str,
     input: &str,
     outputs: &[String],
+    max_fee_ckb: &str,
     send: bool,
 ) -> Result<()> {
     if outputs.len() < 2 {
@@ -711,9 +778,10 @@ fn cmd_split(
         }
     }
     let out_sum: u64 = out_caps.iter().sum();
-    if out_sum >= found.capacity {
-        bail!("拆分输出之和 {} >= 输入容量 {}", out_sum, found.capacity);
+    if out_sum + MIN_OCCUPIED_CAPACITY >= found.capacity {
+        bail!("拆分输出之和 {} 过大，连找零容量都剩不下", out_sum);
     }
+    let max_fee_shannons = parse_ckb_amount(max_fee_ckb)?;
 
     let outputs: Vec<CellOutput> = out_caps
         .iter()
@@ -739,7 +807,7 @@ fn cmd_split(
         vec![(op, found.capacity)],
         recipients_json,
         outputs,
-        true,
+        Some(max_fee_shannons),
         send,
     )
 }
@@ -802,9 +870,53 @@ fn cmd_batch(
         input_cells,
         recips_json,
         recips,
-        false,
+        None,
         send,
     )
+}
+
+fn cmd_resend(cli: &Cli, tag: &str) -> Result<()> {
+    use ckb_sdk::rpc::RpcError;
+    let mut ev = load_evidence(&cli.evidence_dir, tag)?;
+    let saved_tx = ev
+        .signed_tx
+        .clone()
+        .with_context(|| format!("证据 {} 没有保存签名交易，无法原字节重播", tag))?;
+    let tx_hash = ev.tx_hash.clone().unwrap_or_default();
+    let client = CkbRpcClient::new(&ev.rpc);
+    match client.send_transaction(saved_tx, Some(json::OutputsValidator::Passthrough)) {
+        Ok(returned_hash) => {
+            let returned = format!("0x{}", hex::encode(returned_hash.as_bytes()));
+            ev.notes.push(format!("resend 重播于 {}: 节点返回 {}", now_iso(), returned));
+            if returned != format!("0x{}", tx_hash) {
+                ev.notes.push(format!("返回哈希与本地 {} 不一致！", tx_hash));
+            }
+            ev.submitted_at = Some(now_iso());
+            save_evidence(&cli.evidence_dir, &ev)?;
+            println!("已重播交易 0x{}", tx_hash);
+            Ok(())
+        }
+        Err(RpcError::Rpc(e)) if e.message.contains("Duplicate") || e.message.contains("already") => {
+            // 交易已在池/链上：等价于已提交
+            ev.notes.push(format!("resend: 节点提示交易已在池或链上 ({}), 视为已提交", e.message));
+            if ev.submitted_at.is_none() {
+                ev.submitted_at = Some(now_iso());
+            }
+            save_evidence(&cli.evidence_dir, &ev)?;
+            println!("交易 0x{} 已在节点池/链上，无需重播", tx_hash);
+            Ok(())
+        }
+        Err(RpcError::Rpc(e)) => {
+            ev.notes.push(format!("resend 被节点明确拒绝: {}", e));
+            save_evidence(&cli.evidence_dir, &ev)?;
+            bail!("resend 被节点拒绝: {}", e)
+        }
+        Err(e) => {
+            ev.notes.push(format!("resend 响应不明: {}; 可继续按原哈希查链后再试", e));
+            save_evidence(&cli.evidence_dir, &ev)?;
+            bail!("resend 响应不明: {}", e)
+        }
+    }
 }
 
 fn cmd_status(
@@ -905,19 +1017,47 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
         Commands::GenKey => cmd_gen_key(&cli.secrets),
+        Commands::Address => {
+            let secrets = load_secrets(&cli.secrets)?;
+            println!("{}", secrets.address);
+            for r in &secrets.recipients {
+                println!("{}", r.address);
+            }
+            Ok(())
+        }
+        Commands::SaveCellDep { out } => {
+            let dep = sighash_cell_dep(&cli.rpc)?;
+            let json_dep = json::CellDep::from(dep);
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(out, serde_json::to_string_pretty(&json_dep)?)?;
+            println!("cell dep 已保存至 {:?}", out);
+            Ok(())
+        }
         Commands::Cells => cmd_cells(&cli, &load_secrets(&cli.secrets)?),
         Commands::Split {
             tag,
             input,
             outputs,
+            max_fee_ckb,
             send,
-        } => cmd_split(&cli, &load_secrets(&cli.secrets)?, tag, input, outputs, *send),
+        } => cmd_split(
+            &cli,
+            &load_secrets(&cli.secrets)?,
+            tag,
+            input,
+            outputs,
+            max_fee_ckb,
+            *send,
+        ),
         Commands::Batch {
             tag,
             inputs,
             recipients,
             send,
         } => cmd_batch(&cli, &load_secrets(&cli.secrets)?, tag, inputs, recipients, *send),
+        Commands::Resend { tag } => cmd_resend(&cli, tag),
         Commands::Status {
             tag,
             wait,

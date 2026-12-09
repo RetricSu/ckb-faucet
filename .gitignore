@@ -1,2 +1,4 @@
 .secrets/
 verify/target/
+verify/evidence-mock/
+verify/evidence-rerun/
