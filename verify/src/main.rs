@@ -439,23 +439,8 @@ fn unmark_occupied(evidence_dir: &PathBuf, ids: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn ensure_inputs_free(evidence_dir: &PathBuf, tag: &str, ids: &[String]) -> Result<()> {
+fn ensure_inputs_free(evidence_dir: &PathBuf, ids: &[String]) -> Result<()> {
     let occupied = load_occupied(evidence_dir);
-    if occupied.is_empty() {
-        return Ok(());
-    }
-    // 同一标签的重复运行（如先 dry-run 后 --send）视为同一交易的幂等重试，放行；
-    // 跨标签复用已占用输入才拒绝。
-    if let Ok(ev) = load_evidence(evidence_dir, tag) {
-        let own: Vec<String> = ev
-            .inputs
-            .iter()
-            .filter_map(|i| i["outpoint"].as_str().map(|s| s.to_string()))
-            .collect();
-        if own == *ids {
-            return Ok(());
-        }
-    }
     for id in ids {
         if occupied.contains(id) {
             bail!(
@@ -604,7 +589,19 @@ fn build_sign_maybe_send(
     send: bool,
 ) -> Result<()> {
     let input_ids: Vec<String> = inputs.iter().map(|(op, _)| outpoint_id(op)).collect();
-    ensure_inputs_free(&cli.evidence_dir, tag, &input_ids)?;
+    // 该标签已持久化签名交易时，禁止用任何参数（哪怕输入相同）重建并覆盖证据；
+    // 只能 resend 保存的原交易，或改用新标签。
+    if let Ok(old) = load_evidence(&cli.evidence_dir, tag) {
+        if old.signed_tx.is_some() {
+            bail!(
+                "标签 {} 已持久化签名交易（hash {}），拒绝重建覆盖；请用 resend --tag {} 继续，或改用新标签",
+                tag,
+                old.tx_hash.clone().unwrap_or_default(),
+                tag
+            );
+        }
+    }
+    ensure_inputs_free(&cli.evidence_dir, &input_ids)?;
 
     let key = wallet_key(secrets)?;
     let cell_dep = load_or_fetch_cell_dep(cli)?;
@@ -713,11 +710,21 @@ fn build_sign_maybe_send(
                 ev.submitted_at = Some(submitted_at);
             }
             Err(RpcError::Rpc(e)) => {
-                // 节点明确拒绝：交易绝不可能上链，释放输入占用，证据保留可按原哈希复核
-                ev.notes.push(format!("节点明确拒绝广播: {}；已释放输入占用", e));
-                save_evidence(&cli.evidence_dir, &ev)?;
-                unmark_occupied(&cli.evidence_dir, &input_ids)?;
-                bail!("节点拒绝: {}", e);
+                if e.message.contains("Duplicate") || e.message.contains("already") {
+                    // 节点已知该交易（已在池/链上）：等价于已提交，绝不释放输入
+                    ev.notes.push(format!(
+                        "节点已持有该交易（{}），视为已提交；输入保持占用",
+                        e.message
+                    ));
+                    println!("交易 0x{} 已在节点池/链上", tx_hash);
+                    ev.submitted_at = Some(submitted_at);
+                } else {
+                    // 节点明确拒绝：交易绝不可能上链，释放输入占用，证据保留可按原哈希复核
+                    ev.notes.push(format!("节点明确拒绝广播: {}；已释放输入占用", e));
+                    save_evidence(&cli.evidence_dir, &ev)?;
+                    unmark_occupied(&cli.evidence_dir, &input_ids)?;
+                    bail!("节点拒绝: {}", e);
+                }
             }
             Err(e) => {
                 // 响应不明（网络层）：交易可能已被节点接收。保持输入占用，
@@ -883,6 +890,30 @@ fn cmd_resend(cli: &Cli, tag: &str) -> Result<()> {
         .clone()
         .with_context(|| format!("证据 {} 没有保存签名交易，无法原字节重播", tag))?;
     let tx_hash = ev.tx_hash.clone().unwrap_or_default();
+    // 广播前核对：证据中的输入仍被本标签占用。若已缺失（曾被释放或改派），
+    // 说明链上/本地状态与证据不一致，拒绝重播，留待人工核对。
+    let ev_inputs: Vec<String> = ev
+        .inputs
+        .iter()
+        .filter_map(|i| i["outpoint"].as_str().map(|s| s.to_string()))
+        .collect();
+    let occupied = load_occupied(&cli.evidence_dir);
+    let missing: Vec<&str> = ev_inputs
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|id| !occupied.contains(&id.to_string()))
+        .collect();
+    if !missing.is_empty() {
+        ev.notes.push(format!(
+            "resend 前置核对失败：输入 {:?} 未保持占用，拒绝重播，需人工核对",
+            missing
+        ));
+        save_evidence(&cli.evidence_dir, &ev)?;
+        bail!(
+            "resend 拒绝：证据输入 {:?} 未处于占用状态（可能被释放或改派），先人工核对链上状态",
+            missing
+        );
+    }
     let client = CkbRpcClient::new(&ev.rpc);
     match client.send_transaction(saved_tx, Some(json::OutputsValidator::Passthrough)) {
         Ok(returned_hash) => {
@@ -897,7 +928,7 @@ fn cmd_resend(cli: &Cli, tag: &str) -> Result<()> {
             Ok(())
         }
         Err(RpcError::Rpc(e)) if e.message.contains("Duplicate") || e.message.contains("already") => {
-            // 交易已在池/链上：等价于已提交
+            // 交易已在池/链上：等价于已提交，保持占用
             ev.notes.push(format!("resend: 节点提示交易已在池或链上 ({}), 视为已提交", e.message));
             if ev.submitted_at.is_none() {
                 ev.submitted_at = Some(now_iso());
@@ -907,12 +938,14 @@ fn cmd_resend(cli: &Cli, tag: &str) -> Result<()> {
             Ok(())
         }
         Err(RpcError::Rpc(e)) => {
-            ev.notes.push(format!("resend 被节点明确拒绝: {}", e));
+            // 明确拒绝（非重复）：交易不可能上链，释放输入
+            ev.notes.push(format!("resend 被节点明确拒绝（非重复）: {}；已释放输入占用", e));
             save_evidence(&cli.evidence_dir, &ev)?;
+            unmark_occupied(&cli.evidence_dir, &ev_inputs)?;
             bail!("resend 被节点拒绝: {}", e)
         }
         Err(e) => {
-            ev.notes.push(format!("resend 响应不明: {}; 可继续按原哈希查链后再试", e));
+            ev.notes.push(format!("resend 响应不明: {}; 输入保持占用，可继续按原哈希查链后再试", e));
             save_evidence(&cli.evidence_dir, &ev)?;
             bail!("resend 响应不明: {}", e)
         }

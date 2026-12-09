@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 FAKE_CELL_A = "aa" * 32
 FAKE_CELL_B = "bb" * 32
+FAKE_CELL_C = "cc" * 32
 
 
 def fake_cells():
@@ -39,7 +40,7 @@ def fake_cells():
             "block_number": "0x64",
             "tx_index": "0x0",
         }
-    return [cell(FAKE_CELL_A), cell(FAKE_CELL_B)]
+    return [cell(FAKE_CELL_A), cell(FAKE_CELL_B), cell(FAKE_CELL_C)]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -116,6 +117,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"jsonrpc": "2.0", "id": req_id,
                                  "error": {"code": -1107,
                                            "message": "PoolRejectedTransactionByMinFeeRate: mock rejection"}})
+                return
+            if mode == "duplicate":
+                # 节点已知该交易（已在池/链上），不是拒绝
+                self._send_json({"jsonrpc": "2.0", "id": req_id,
+                                 "error": {"code": -1108,
+                                           "message": "Duplicate transaction: mock tx already in pool"}})
                 return
             self._send_json({"jsonrpc": "2.0", "id": req_id,
                              "result": state.get("tx_hash", "0x" + "00" * 32)})

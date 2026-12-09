@@ -83,83 +83,102 @@ Rust 原生 CKB 多收款批量发放已在 Pudge 测试网完成验证：两笔
 
 1. 构造并签名后，先把**完整签名交易 JSON 与 tx_hash 写入证据文件**，再占用输入
    （occupied.json），最后才调用 `send_transaction`。
-2. 广播**响应不明**（网络层错误，交易可能已被节点接收）：证据与哈希已在盘上、
+2. **标签不可变**：一个标签一旦持久化了签名交易，`batch`/`split` 再运行时会拒绝
+   重建覆盖——即使输入相同、只改收款地址或金额也不行。该标签只能 `resend` 保存的
+   原交易，或改用新标签。dry-run（无 `--send`）同样会持久化，因此 dry-run 之后的
+   发送动作请走 `resend`。
+3. 广播**响应不明**（网络层错误，交易可能已被节点接收）：证据与哈希已在盘上、
    输入保持占用（不会作为新批次复用），按原哈希查链后用 `resend --tag` 重播保存的
    原字节。
-3. 节点**明确拒绝**（JSON-RPC 错误响应，交易绝不可能上链）：释放输入占用，证据
-   保留供审计。
-4. `resend --tag` 只发送证据中保存的签名交易；节点提示已在池/链上（Duplicate）
-   视为已提交。同一标签重复运行（如先 dry-run 后 `--send`）因交易确定性构造被识别
-   为同一交易的幂等重试。
+4. 节点**明确拒绝**（JSON-RPC 错误响应，交易绝不可能上链）：释放输入占用，证据
+   保留供审计。节点返回**已知/重复**（Duplicate、已在池或链上）时不视为拒绝，
+   按已提交处理且**不释放输入**。
+5. `resend --tag` 只发送证据中保存的签名交易；广播前先核对证据中的输入仍处于
+   占用状态（缺失则拒绝重播，留待人工核对，防止把已被改派的输入重新广播）。
 
 模拟 RPC 演示（verify/mock_rpc.py + verify/mock_demo.sh，全部假数据、不触达真实
-网络，产物在 gitignored 的 verify/evidence-mock/）覆盖四条路径，实测结果：
+网络；证据写入 mktemp 临时目录并随退出清理，只终止脚本自己启动的 mock 进程）覆盖
+六条路径，实测结果：
 
 | 场景 | 命令 | 实测结果 |
 | --- | --- | --- |
 | 响应不明 | `batch --send`（mock 断连） | 报错退出；证据已含 signed_tx+hash；输入保持占用 |
+| 同标签改收款重建 | 同 tag 换收款地址再 `--send` | 拒绝并提示走 resend；断言通过：哈希、签名交易、输出均未变，输入仍占用 |
 | 原字节重播 | `resend --tag mock-unclear`（mock 回正确哈希） | 重播成功、哈希一致；`status` 确认 committed |
 | 明确拒绝 | `batch --send`（mock 返回 jsonrpc 错误） | 输入占用被释放，证据保留拒绝原因 |
 | 拆分找零 | `split --outputs 4900,4900 --max-fee-ckb 0.01` | 余量 199.99998431 CKB 作找零；fee=1,569 shannons == 输入−输出−找零，≤ 上限 |
+| 已知/重复 | `batch --send`（mock 返回 Duplicate 错误） | 视为已提交（exit 0）；输入保持占用不释放 |
 
 ## 复跑说明
 
 前置：Rust 工具链（cargo）；首次 `cargo build` 拉取 ckb-sdk 5.1 等依赖。以下均在
-仓库根目录执行。**复跑请用独立证据目录**（如 `--evidence-dir verify/evidence-rerun`），
-保留本报告的实测 JSON。
+仓库根目录执行。**复跑用独立证据目录**：第 0 步定义 `EVDIR` 后，每条命令都显式带
+`--evidence-dir "$EVDIR"`，不会触碰本报告的实测 JSON（verify/evidence/）。
 
 ```bash
 cd verify && cargo build
 cd ..
 
-# 0) 可选：把 sighash cell dep 存为本地文件，之后构造交易不再访问创世块
-./verify/target/debug/pudge-batch-verify save-cell-dep --out verify/testdata/sighash-cell-dep.json
+# 0) 独立证据目录 + 可选：缓存 sighash cell dep（之后构造交易不再访问创世块）
+EVDIR=verify/evidence-rerun
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" \
+  save-cell-dep --out verify/testdata/sighash-cell-dep.json
+CD_FILE="--cell-dep-file verify/testdata/sighash-cell-dep.json"   # 可选
 
 # 1) 生成本任务专用测试钱包（含 4 个收款地址；私钥写入 .secrets/local.toml，权限 600）
-./verify/target/debug/pudge-batch-verify gen-key
-PUDGE_TEST_ADDRESS=$(./verify/target/debug/pudge-batch-verify address | head -1)
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" gen-key
+PUDGE_TEST_ADDRESS=$(./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" \
+  address | head -1)
 echo "$PUDGE_TEST_ADDRESS"   # ckt1... 付款钱包地址
 
 # 2) 领取测试资产（offckb 不可用时改用 https://faucet.nervos.org/ 网页领取）
 offckb deposit --network testnet "$PUDGE_TEST_ADDRESS" 10000
 #    offckb 自动转账失败时，用其打印的临时中转私钥走中继（本验证实际路径）：
 #    将临时私钥与中转地址写入 .secrets/offckb-relay.toml（recipients = []）
-./verify/target/debug/pudge-batch-verify --secrets .secrets/offckb-relay.toml cells
-./verify/target/debug/pudge-batch-verify --secrets .secrets/offckb-relay.toml batch \
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" \
+  --secrets .secrets/offckb-relay.toml $CD_FILE cells
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" \
+  --secrets .secrets/offckb-relay.toml $CD_FILE batch \
   --tag fund-relay --inputs <中转cell outpoint> \
   --recipients "$PUDGE_TEST_ADDRESS:4900,$PUDGE_TEST_ADDRESS:4900" --send
-./verify/target/debug/pudge-batch-verify --secrets .secrets/offckb-relay.toml status \
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" \
+  --secrets .secrets/offckb-relay.toml status \
   --tag fund-relay --wait 600 --check-recipients
 
 # 3) 若钱包只有一个可用 cell，拆出两个独立输入（余量自动找零回钱包，实收手续费
 #    由节点重量公式决定并以 --max-fee-ckb 上限拦截；证据 fee == 输入−输出−找零）：
-./verify/target/debug/pudge-batch-verify cells
-./verify/target/debug/pudge-batch-verify split --tag split1 \
-  --input <cell outpoint tx_hash:index> --outputs 4900,4900 \
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" $CD_FILE cells
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" $CD_FILE split \
+  --tag split1 --input <cell outpoint tx_hash:index> --outputs 4900,4900 \
   --max-fee-ckb 0.01 --send
-./verify/target/debug/pudge-batch-verify status --tag split1 --wait 600
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" status \
+  --tag split1 --wait 600
 
 # 4) 构造并广播两批互不重叠输入的批量交易（背靠背，不等待第一批确认）：
-./verify/target/debug/pudge-batch-verify batch --tag batch1 \
-  --inputs <cellA> --recipients "<收款1>:100,<收款2>:100" --send
-./verify/target/debug/pudge-batch-verify batch --tag batch2 \
-  --inputs <cellB> --recipients "<收款3>:100,<收款4>:100" --send
-#    广播响应不明时：按证据里的原哈希查链；确认节点未收后用原字节重播：
-./verify/target/debug/pudge-batch-verify status --tag batch1
-./verify/target/debug/pudge-batch-verify resend --tag batch1
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" $CD_FILE batch \
+  --tag batch1 --inputs <cellA> --recipients "<收款1>:100,<收款2>:100" --send
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" $CD_FILE batch \
+  --tag batch2 --inputs <cellB> --recipients "<收款3>:100,<收款4>:100" --send
+#    广播响应不明时：按证据里的原哈希查链；确认节点未收后重播保存的原字节：
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" status --tag batch1
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" resend --tag batch1
+#    注意：已持久化的标签不可重建覆盖（改参数也不行），只能 resend 或换新标签。
 
 # 5) 轮询确认并链上核对：
-./verify/target/debug/pudge-batch-verify status --tag batch1 --wait 900 --check-recipients
-./verify/target/debug/pudge-batch-verify status --tag batch2 --wait 900 --check-recipients
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" status \
+  --tag batch1 --wait 900 --check-recipients
+./verify/target/debug/pudge-batch-verify --evidence-dir "$EVDIR" status \
+  --tag batch2 --wait 900 --check-recipients
 
-# 6) 离线模拟演示（可选，不触达真实网络，验证发送安全语义）：
+# 6) 离线模拟演示（可选，不触达真实网络，验证发送安全语义；临时目录自动清理）：
 ./verify/mock_demo.sh
 
 # 7) 证据一致性离线检查（fee == 输入−收款−找零；两批输入无交集）：
-python3 - <<'EOF'
+python3 - <<EOF
 import json
+evdir = "$EVDIR"
 for tag in ['batch1', 'batch2']:
-    d = json.load(open(f'verify/evidence/{tag}.json'))
+    d = json.load(open(f'{evdir}/{tag}.json'))
     inp = round(sum(i['capacity_ckb'] for i in d['inputs']) * 1e8)
     outs = round(sum(o['capacity_ckb'] for o in d['outputs']) * 1e8)
     assert inp - outs - round(d['change_ckb'] * 1e8) == d['fee_shannons'], tag
