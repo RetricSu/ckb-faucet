@@ -21,9 +21,12 @@ pub const SIGHASH_CODE_HASH: [u8; 32] = [
 
 const HRP_TESTNET: &str = "ckt";
 
-/// hash_type values: 0=data, 1=type, 2=data1, 3=data2.
+/// hash_type values: 0=data, 1=type, 2=data1, 4=data2 (3 is reserved/invalid).
 pub const HASH_TYPE_DATA: u8 = 0;
 pub const HASH_TYPE_TYPE: u8 = 1;
+
+/// hash_type bytes accepted in CKB2021 new-format addresses.
+pub const SUPPORTED_HASH_TYPES: [u8; 4] = [0, 1, 2, 4];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LockScript {
@@ -41,6 +44,37 @@ impl LockScript {
         payload.extend_from_slice(args);
         bech32::encode(HRP_TESTNET, &payload, Variant::Bech32)
     }
+
+    /// Build a CKB2021 new-format (bech32m) full address (test helper).
+    pub fn new_full_address(code_hash: &[u8; 32], hash_type: u8, args: &[u8]) -> String {
+        let mut payload = Vec::with_capacity(34 + args.len());
+        payload.push(0x00);
+        payload.extend_from_slice(code_hash);
+        payload.push(hash_type);
+        payload.extend_from_slice(args);
+        bech32::encode(HRP_TESTNET, &payload, Variant::Bech32m)
+    }
+
+    /// The standard Pudge secp256k1-blake160 sighash lock (architecture §3:
+    /// "首版沿用 Pudge 标准 secp256k1 地址"): correct code_hash, hash_type
+    /// `type`, 20-byte args. Both legacy-short and CKB2021-full encodings
+    /// normalize to this lock.
+    pub fn standard_sighash_lock(args: &[u8]) -> Option<LockScript> {
+        if args.len() == 20 {
+            Some(LockScript {
+                code_hash: SIGHASH_CODE_HASH,
+                hash_type: HASH_TYPE_TYPE,
+                args: args.to_vec(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Whether this lock is the standard Pudge secp256k1 sighash lock.
+    pub fn is_standard_sighash(&self) -> bool {
+        self.code_hash == SIGHASH_CODE_HASH && self.hash_type == HASH_TYPE_TYPE && self.args.len() == 20
+    }
 }
 
 /// Parse a Pudge address into its normalized lock script.
@@ -57,8 +91,8 @@ pub fn parse_pudge_address(s: &str) -> Result<LockScript, String> {
                 return Err("truncated CKB2021 payload".into());
             }
             let hash_type = payload[33];
-            if hash_type > 3 {
-                return Err("unknown hash_type".into());
+            if !SUPPORTED_HASH_TYPES.contains(&hash_type) {
+                return Err(format!("unknown hash_type {hash_type}"));
             }
             Ok(LockScript {
                 code_hash: payload[1..33].try_into().expect("length checked"),
@@ -156,5 +190,42 @@ mod tests {
         let addr = LockScript::short_address(&[0x42; 20]);
         assert_eq!(addr, SHORT2);
         assert_eq!(parse_pudge_address(&addr).unwrap().args, vec![0x42; 20]);
+    }
+
+    #[test]
+    fn new_format_hash_type_values() {
+        // 0 (data), 1 (type), 2 (data1), 4 (data2) decode; 3 is reserved and rejected.
+        for ht in [0u8, 1, 2, 4] {
+            let addr = LockScript::new_full_address(&SIGHASH_CODE_HASH, ht, &[0xabu8; 20]);
+            let lock = parse_pudge_address(&addr).unwrap_or_else(|e| panic!("ht={ht}: {e}"));
+            assert_eq!(lock.hash_type, ht);
+        }
+        let bad = LockScript::new_full_address(&SIGHASH_CODE_HASH, 3, &[0xabu8; 20]);
+        assert!(parse_pudge_address(&bad).is_err(), "hash_type 3 must be rejected");
+        let bad = LockScript::new_full_address(&SIGHASH_CODE_HASH, 5, &[0xabu8; 20]);
+        assert!(parse_pudge_address(&bad).is_err());
+    }
+
+    #[test]
+    fn standard_sighash_lock_check() {
+        let lock = LockScript {
+            code_hash: SIGHASH_CODE_HASH,
+            hash_type: HASH_TYPE_TYPE,
+            args: vec![0xab; 20],
+        };
+        assert!(lock.is_standard_sighash());
+        // legacy short and CKB2021 full of the same key both normalize to it
+        assert!(parse_pudge_address(SHORT_LEGACY).unwrap().is_standard_sighash());
+        assert!(parse_pudge_address(SHORT_AS_NEW_FULL).unwrap().is_standard_sighash());
+        // wrong hash_type (data) or wrong code_hash or wrong args length: not standard
+        let mut l = lock.clone();
+        l.hash_type = HASH_TYPE_DATA;
+        assert!(!l.is_standard_sighash());
+        let mut l = lock.clone();
+        l.code_hash = [0xcc; 32];
+        assert!(!l.is_standard_sighash());
+        let mut l = lock.clone();
+        l.args = vec![0xab; 21];
+        assert!(!l.is_standard_sighash());
     }
 }

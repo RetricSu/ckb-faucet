@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use address::{parse_pudge_address, LockScript};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Executor, FromRow, Row, SqlitePool};
+use sqlx::{FromRow, Row, SqlitePool};
 
 pub const CWBTC_BASE_UNIT: i64 = 100_000_000; // 1 cWBTC = 10^8 base units
 pub const CWBTC_CLAIM_BASE: i64 = 100 * CWBTC_BASE_UNIT;
@@ -115,7 +115,15 @@ impl NewClaim {
             return Err(SubmitError::InvalidRequestId(request_id.to_string()));
         }
         let lock = parse_pudge_address(address.trim())
-            .map_err(|e| SubmitError::InvalidAddress(e))?;
+            .map_err(SubmitError::InvalidAddress)?;
+        // cWBTC 首版只收 Pudge 标准 secp256k1-blake160 sighash 地址
+        // （正确 code_hash、hash_type=type、20 字节 args；legacy/CKB2021
+        // 等价编码均可）。CKB 资产维持更宽的接受范围（architecture §3）。
+        if asset == Asset::Cwbtc && !lock.is_standard_sighash() {
+            return Err(SubmitError::InvalidAddress(
+                "cwbtc requires a standard Pudge secp256k1-blake160 sighash address".into(),
+            ));
+        }
         // Exact integers only: JSON integer or a string of ASCII digits.
         let amount_units: i64 = match amount {
             serde_json::Value::Number(n) => n
@@ -248,59 +256,68 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 /// Accept a claim: idempotency lookup, quota check and insert happen in one
 /// serializable short write transaction (`BEGIN IMMEDIATE`), per architecture §4.
 /// Returns the stored row and whether this call was a deduplicated retry.
+///
+/// The transaction is a sqlx `Transaction`: it commits only after all work
+/// succeeded (including the idempotent-retry path, which returns the
+/// original row without consuming quota), and rolls back on any error or if
+/// the request future is cancelled, so a pooled connection never goes back
+/// with an open write transaction.
 pub async fn submit_claim(
     state: &FaucetState,
     source: IpAddr,
     claim: NewClaim,
 ) -> SubmitResult<(ClaimRow, bool)> {
     let now = (state.now)();
-    let q = &state.quotas;
-    let mut conn = state.pool.acquire().await?;
-    // BEGIN IMMEDIATE takes the SQLite write lock up front, so the quota
-    // reads and the insert below are serialized against all other writers.
-    conn.execute("BEGIN IMMEDIATE").await?;
-    // Straight-line flow (no inner async blocks) keeps every executor
-    // reborrow in one region so the future stays `Send`.
-    macro_rules! bail {
-        ($e:expr) => {{
-            let e = $e;
-            let _ = conn.execute("ROLLBACK").await;
-            return Err(e);
-        }};
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = claim_work(&mut tx, &claim, source, now, &state.quotas).await;
+    match result {
+        Ok(pair) => {
+            tx.commit().await?;
+            Ok(pair)
+        }
+        Err(e) => {
+            // Ends the transaction (releases the SQLite write lock) before
+            // the connection returns to the pool.
+            tx.rollback().await?;
+            Err(e)
+        }
     }
+}
 
+async fn claim_work(
+    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    claim: &NewClaim,
+    source: IpAddr,
+    now: i64,
+    quotas: &QuotaConfig,
+) -> SubmitResult<(ClaimRow, bool)> {
     // 1. Idempotency: same request_id returns the original row when all
-    //    normalized params match; conflicting params are a 409.
-    let existing: Result<Option<ClaimRow>, SubmitError> = sqlx::query_as(FIND_BY_REQUEST_ID)
+    //    normalized params match; conflicting params are a 409. The retry
+    //    path commits normally via the caller, so the transaction always
+    //    ends cleanly.
+    let existing: Option<ClaimRow> = sqlx::query_as(FIND_BY_REQUEST_ID)
         .bind(&claim.request_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(SubmitError::Internal);
-    let existing = match existing {
-        Ok(v) => v,
-        Err(e) => bail!(e),
-    };
+        .fetch_optional(&mut **tx)
+        .await?;
     if let Some(row) = existing {
         let same = row.asset == claim.asset.as_str()
             && row.lock_code_hash == claim.lock.code_hash
             && row.lock_hash_type == claim.lock.hash_type as i64
             && row.lock_args == claim.lock.args
             && row.amount_base == claim.amount_base;
-        if same {
-            let _ = conn.execute("COMMIT").await;
-            return Ok((row, true));
-        }
-        bail!(SubmitError::Conflict);
+        return if same {
+            Ok((row, true))
+        } else {
+            Err(SubmitError::Conflict)
+        };
     }
 
     // 2. Quota checks inside the same write transaction (occupation is immediate).
-    if let Err(e) = check_quota(&mut conn, &claim, source, now, q).await {
-        bail!(e);
-    }
+    check_quota(tx, claim, source, now, quotas).await?;
 
     // 3. Insert; the UNIQUE index on request_id is the backstop against
     //    duplicate queueing if a retry races past step 1.
-    let inserted = sqlx::query(
+    let id: i64 = sqlx::query(
         "INSERT INTO claims (asset, request_id, address, lock_code_hash, lock_hash_type, \
          lock_args, amount_base, source_ip, status, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
@@ -314,24 +331,11 @@ pub async fn submit_claim(
     .bind(claim.amount_base)
     .bind(source.to_string())
     .bind(now)
-    .execute(&mut *conn)
-    .await
-    .map_err(SubmitError::Internal);
-    let id: i64 = match inserted {
-        Ok(r) => r.last_insert_rowid(),
-        Err(e) => bail!(e),
-    };
+    .execute(&mut **tx)
+    .await?
+    .last_insert_rowid();
 
-    let row = sqlx::query_as(FIND_BY_ID)
-        .bind(id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(SubmitError::Internal);
-    let row = match row {
-        Ok(r) => r,
-        Err(e) => bail!(e),
-    };
-    conn.execute("COMMIT").await?;
+    let row = sqlx::query_as(FIND_BY_ID).bind(id).fetch_one(&mut **tx).await?;
     Ok((row, false))
 }
 
@@ -345,7 +349,7 @@ const FIND_BY_ID: &str =
 /// Quota consumption check for one candidate claim. Runs inside the caller's
 /// serializable write transaction; `conn` shares it so the reads are consistent.
 async fn check_quota(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
     claim: &NewClaim,
     source: IpAddr,
     now: i64,
@@ -365,7 +369,7 @@ async fn check_quota(
             .bind(&claim.lock.args[..])
             .bind(m_start)
             .bind(m_end)
-            .fetch_one(&mut **conn)
+            .fetch_one(&mut **tx)
             .await?
             .get(0);
             if month_sum + claim.amount_base > q.ckb_monthly_per_lock {
@@ -380,7 +384,7 @@ async fn check_quota(
             )
             .bind(source.to_string())
             .bind(now - DAY)
-            .fetch_one(&mut **conn)
+            .fetch_one(&mut **tx)
             .await?
             .get(0);
             if ip_sum + claim.amount_base > q.ckb_ip_24h {
@@ -401,7 +405,7 @@ async fn check_quota(
             .bind(&lock.code_hash[..])
             .bind(&lock.args[..])
             .bind(now - q.cwbtc_address_cooldown)
-            .fetch_one(&mut **conn)
+            .fetch_one(&mut **tx)
             .await?
             .get(0);
             if recent_addr > 0 {
@@ -415,7 +419,7 @@ async fn check_quota(
             )
             .bind(source.to_string())
             .bind(now - q.cwbtc_ip_cooldown)
-            .fetch_one(&mut **conn)
+            .fetch_one(&mut **tx)
             .await?
             .get(0);
             if recent_ip > 0 {
@@ -430,7 +434,7 @@ async fn check_quota(
             .bind(&lock.code_hash[..])
             .bind(&lock.args[..])
             .bind(now - DAY)
-            .fetch_one(&mut **conn)
+            .fetch_one(&mut **tx)
             .await?
             .get(0);
             if addr_24h + 1 > q.cwbtc_addr_24h {
@@ -443,7 +447,7 @@ async fn check_quota(
             )
             .bind(source.to_string())
             .bind(now - DAY)
-            .fetch_one(&mut **conn)
+            .fetch_one(&mut **tx)
             .await?
             .get(0);
             if ip_24h + 1 > q.cwbtc_ip_24h {
@@ -455,7 +459,7 @@ async fn check_quota(
                 "SELECT COUNT(*) FROM claims WHERE asset = 'cwbtc' AND created_at > ?",
             )
             .bind(now - DAY)
-            .fetch_one(&mut **conn)
+            .fetch_one(&mut **tx)
             .await?
             .get(0);
             if global_24h + 1 > q.cwbtc_global_24h {

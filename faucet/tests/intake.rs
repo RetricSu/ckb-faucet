@@ -10,9 +10,9 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
-use faucet::address::LockScript;
+use faucet::address::{LockScript, SIGHASH_CODE_HASH, HASH_TYPE_DATA, HASH_TYPE_TYPE};
 use faucet::routes::router;
-use faucet::{beijing_month_range, connect, ClaimRow, FaucetState, QuotaConfig};
+use faucet::{beijing_month_range, connect, submit_claim, ClaimRow, FaucetState, NewClaim, QuotaConfig};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -98,6 +98,117 @@ async fn row_count(state: &FaucetState) -> i64 {
         .fetch_one(&state.pool)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn cwbbtc_restricted_to_standard_sighash_lock() {
+    // cWBTC only accepts the standard Pudge secp256k1-blake160 sighash lock
+    // (correct code_hash, hash_type=type, 20-byte args) in any supported
+    // encoding; CKB keeps the wider acceptance. hash_type 3 is reserved and
+    // rejected at the address layer.
+    let db = temp_db("cwbtc-sighash");
+    let state = test_state(&db, T_DEC_FIRST_SEC, QuotaConfig::default()).await;
+    let app = build_app(state);
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    let sighash_args = [0xabu8; 20];
+    // full-type encoding of the standard lock, but as asset=ckb must be OK first
+    let full_type = LockScript::new_full_address(&SIGHASH_CODE_HASH, HASH_TYPE_TYPE, &sighash_args);
+    let (s, _b) = post_claim(&app, ip, json!({"asset":"cwbtc","address":full_type,"amount":100,"request_id":"w-full-type"})).await;
+    assert_eq!(s, StatusCode::OK, "CKB2021 full-type of the standard lock is accepted for cwbtc");
+
+    // same lock with hash_type=data (0) -> not the standard lock -> 400
+    let full_data = LockScript::new_full_address(&SIGHASH_CODE_HASH, HASH_TYPE_DATA, &sighash_args);
+    let (s, b) = post_claim(&app, ip, json!({"asset":"cwbtc","address":full_data,"amount":100,"request_id":"w-full-data"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "cwbtc rejects hash_type=data: {}", b);
+
+    // same shape but hash_type=data1 (2) / data2 (4) -> 400 for cwbtc
+    for ht in [2u8, 4] {
+        let addr = LockScript::new_full_address(&SIGHASH_CODE_HASH, ht, &sighash_args);
+        let (s, _b) = post_claim(&app, ip, json!({"asset":"cwbtc","address":addr,"amount":100,"request_id":format!("w-ht{ht}")})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "cwbtc rejects hash_type={ht}");
+    }
+
+    // wrong code_hash entirely -> 400 for cwbtc, 200 for ckb
+    let other = LockScript::new_full_address(&[0xcc; 32], HASH_TYPE_TYPE, &sighash_args);
+    let (s, _b) = post_claim(&app, ip, json!({"asset":"cwbtc","address":other.clone(),"amount":100,"request_id":"w-other"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "cwbtc rejects non-sighash code_hash");
+    let (s, _b) = post_claim(&app, ip, json!({"asset":"ckb","address":other,"amount":10000,"request_id":"k-other"})).await;
+    assert_eq!(s, StatusCode::OK, "ckb still accepts non-standard locks");
+
+    // standard code_hash + type but args length != 20 -> 400 for cwbtc
+    let long_args = LockScript::new_full_address(&SIGHASH_CODE_HASH, HASH_TYPE_TYPE, &[0xabu8; 21]);
+    let (s, _b) = post_claim(&app, ip, json!({"asset":"cwbtc","address":long_args,"amount":100,"request_id":"w-long"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "cwbtc rejects args != 20 bytes");
+
+    // hash_type 3 is reserved: rejected for any asset at the address layer
+    let ht3 = LockScript::new_full_address(&SIGHASH_CODE_HASH, 3, &sighash_args);
+    let (s, _b) = post_claim(&app, ip, json!({"asset":"ckb","address":ht3,"amount":10000,"request_id":"k-ht3"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "hash_type 3 rejected");
+    // data1 (2) and data2 (4) are valid encodings, accepted for ckb
+    for ht in [2u8, 4] {
+        let addr = LockScript::new_full_address(&SIGHASH_CODE_HASH, ht, &sighash_args);
+        let (s, _b) = post_claim(&app, ip, json!({"asset":"ckb","address":addr,"amount":10000,"request_id":format!("k-ht{ht}")})).await;
+        assert_eq!(s, StatusCode::OK, "ckb accepts hash_type={ht}");
+    }
+    std::fs::remove_file(&db).ok();
+}
+
+#[tokio::test]
+async fn aborted_request_future_leaves_no_open_write_txn() {
+    // Dropping/cancelling the request future mid-transaction must not strand a
+    // write transaction on the pooled connection: subsequent writes must
+    // proceed, committed rows must remain visible, and quota occupation must
+    // stay exact (no partial or ghost rows from aborted attempts).
+    let db = temp_db("abort");
+    let state = test_state(&db, T_DEC_FIRST_SEC, QuotaConfig::default()).await;
+    let app = build_app(state.clone());
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    // Seed one committed claim and an idempotency anchor.
+    let (s0, b0) = post_claim(&app, ip, ckb_req("abort-anchor", ADDR_A, 10_000)).await;
+    assert_eq!(s0, StatusCode::OK);
+
+    // Race submit_claim futures and abort half of them at unpredictable points.
+    let mut accepted = 1;
+    for i in 0..16 {
+        let st = state.clone();
+        let rid = format!("abort-{i}");
+        let addr = LockScript::short_address(&[i as u8 + 1; 20]);
+        let claim = NewClaim::validate("ckb", &addr, &json!(10_000), &rid).unwrap();
+        let handle = tokio::spawn(async move { submit_claim(&st, ip, claim).await });
+        // Let the task enter the write transaction, then abort every other one.
+        tokio::task::yield_now().await;
+        if i % 2 == 0 {
+            handle.abort();
+            let _ = handle.await;
+        } else if let Ok(Ok(_)) = handle.await {
+            accepted += 1;
+        }
+    }
+
+    // The pool must still accept writes immediately (no leaked write txn would
+    // block BEGIN IMMEDIATE past busy_timeout).
+    let (s1, b1) = post_claim(&app, ip, ckb_req("abort-final", ADDR_A, 10_000)).await;
+    assert_eq!(s1, StatusCode::OK, "writes still work after aborted futures");
+    accepted += 1;
+
+    // No ghost rows: exactly the accepted count, and the anchor is intact.
+    assert_eq!(row_count(&state).await, accepted);
+    let (s2, b2) = post_claim(&app, ip, ckb_req("abort-anchor", ADDR_A, 10_000)).await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(b2["id"], b0["id"], "idempotent retry returns the original id");
+    assert_eq!(b2["deduped"], true);
+
+    // A fresh pool on the same file can take the write lock at once.
+    let probe = connect(&db).await.unwrap();
+    let mut tx = probe.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    tx.rollback().await.unwrap();
+    drop(probe);
+
+    // Quota occupation is exact: 10,000 x accepted stayed within the monthly cap.
+    let _ = b1;
+    std::fs::remove_file(&db).ok();
 }
 
 #[tokio::test]

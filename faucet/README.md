@@ -20,7 +20,7 @@ cargo run -- --db faucet.db --addr 127.0.0.1:3000
 
 幂等与冲突：`request_id` 全局唯一。相同 `request_id` + 相同规范化参数（资产 + 规范化 lock script + 金额）返回原记录（`deduped:true`，不重复占额度）；参数不同返回 `409 request_conflict`。收款身份是**规范化 lock script**：同一私钥的 legacy 短地址与 CKB2021 全地址视为同一收款人，共享额度。
 
-错误：`400 invalid_request`（非法资产 / 非 Pudge 地址 / 非法金额 / 空 request_id）、`409 request_conflict`、`429 quota_exceeded`、`404 not_found`。
+错误：`400 invalid_request`（非法资产 / 非 Pudge 地址 / 非法金额 / 空 request_id）、`409 request_conflict`、`429 quota_exceeded`、`404 not_found`。公共响应不返回 `source_ip`（库内照常用于额度计算）。
 
 ## 额度规则（architecture §3，默认配置）
 
@@ -35,17 +35,20 @@ cargo run -- --db faucet.db --addr 127.0.0.1:3000
 
 ## 事务与并发
 
-`POST /api/claims` 的全部校验和写入在一个 `BEGIN IMMEDIATE` 短写事务内完成
-（architecture §4：写事务只做本地校验、写记录和占用）。SQLite `WAL` +
-`synchronous=FULL` + `busy_timeout(5s)`；写者由数据库串行化，并发重试只会写一行。
+`POST /api/claims` 的全部校验和写入在一个短写事务内完成（architecture §4：写事务只做本地校验、写记录和占用），
+事务用 SQLx `pool.begin_with("BEGIN IMMEDIATE")` 开启：SQLite `WAL` + `synchronous=FULL` +
+`busy_timeout(5s)` 下写者由数据库串行化，并发重试只会写一行；`Transaction::commit/rollback`
+保证请求 future 被取消时连接不会带着未结束的写事务回到连接池（幂等重试返回原 ID 的路径同样正常提交）。
 `request_id` 上的唯一索引是最后一道防线。
 
 ## 地址支持
 
 自包含的 bech32/bech32m + CKB 地址解码（`src/address.rs`），测试向量由根 crate 的
-ckb-sdk 5.1.0 交叉验证。接受：CKB2021 全格式（bech32m）、legacy 短地址
-（secp256k1-blake160 sighash）、legacy full-data / full-type。拒绝主网（`ckb1…`）与
-legacy multisig / anyone-can-pay 短索引（后续版本可加常量放开）。
+ckb-sdk 5.1.0 交叉验证。接受：CKB2021 全格式（bech32m，hash_type 限 0/1/2/4，3 为保留值拒绝）、
+legacy 短地址（secp256k1-blake160 sighash）、legacy full-data / full-type。拒绝主网（`ckb1…`）与
+legacy multisig / anyone-can-pay 短索引（后续版本可加常量放开）。cWBTC 资产进一步只收
+标准 Pudge secp256k1 sighash lock（正确 code_hash、hash_type=type、20 字节 args，
+legacy/CKB2021 等价编码均可）；CKB 资产维持上述较宽范围。
 
 ## 测试
 

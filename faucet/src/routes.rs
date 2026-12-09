@@ -109,7 +109,6 @@ fn claim_json(row: &ClaimRow) -> serde_json::Value {
         "amount_base": row.amount_base,
         "status": row.status,
         "request_id": row.request_id,
-        "source_ip": row.source_ip,
         "created_at": row.created_at,
     })
 }
