@@ -1,2 +1,5 @@
 /target
 /secrets
+/faucet/target
+/faucet/*.db
+/faucet/*.db-*
