@@ -1,6 +1,10 @@
 # cWBTC 验证任务（main）：根级 Rust target 与 secrets
 /target
 /secrets
+# 本地接单服务 faucet/：构建产物与本地数据库
+/faucet/target
+/faucet/*.db
+/faucet/*.db-*
 # 本任务（CKB 批量验证）：本地秘密配置、工具 target、临时/复跑证据目录
 .secrets/
 verify/target/

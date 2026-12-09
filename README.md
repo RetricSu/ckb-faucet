@@ -4,6 +4,7 @@ CKB Pudge 测试网水龙头的重构项目。目标是在 `faucet.nervos.org` �
 
 [完整重构方案与接手指南](docs/architecture.md)
 
-当前交付为方案文档。实现从 Pudge 上的原生 CKB 批量转账与现有 cWBTC 多收款转账验证开始。
+当前交付为方案文档与两项链上验证工具。实现从 Pudge 上的原生 CKB 批量转账与现有 cWBTC 多收款转账验证开始。
 
 - 原生 CKB 批量发放 Pudge 链上验证已完成（两批互不重叠输入背靠背广播并上链）：[验证报告](docs/pudge-native-ckb-batch-verification.md)，工具在 `verify/`，逐笔证据在 `verify/evidence/`。
+- `faucet/` — 本地可运行的最小接单服务（Rust/Axum + SQLite 队列）：双资产申请 API、`request_id` 幂等、额度占用与状态查询，详见 [faucet/README.md](faucet/README.md)。
