@@ -1,0 +1,13 @@
+[package]
+name = "cwbtc-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Pudge cWBTC multi-recipient transfer verification (task 164a0d6c70)"
+
+[dependencies]
+ckb-sdk = "=5.1.0"
+ckb-types = "1.0"
+ckb-jsonrpc-types = "1.0"
+secp256k1 = { version = "0.30", features = ["rand"] }
+anyhow = "1"
+serde_json = "1"
