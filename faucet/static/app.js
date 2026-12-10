@@ -37,26 +37,34 @@
 
   let currentAsset = "ckb";
   let pollTimer = null;
+  let pollGen = 0; // 查询代际：只有最新一代可更新 UI 并安排下一轮
+  let inflight = false; // 提交防重入
 
   /* ---------- storage ---------- */
 
-  function readStore() {
+  // 内存缓存兜底：localStorage 不可用时，request_id 复用与申请 ID 记录
+  // 仍在本页面生命周期内有效（刷新后无法恢复，属预期退化）。
+  const cache = { apps: {} };
+
+  function readApps() {
     try {
       const raw = localStorage.getItem(STORE_KEY);
       const parsed = raw ? JSON.parse(raw) : null;
-      if (parsed && parsed.apps && typeof parsed.apps === "object") return parsed;
+      if (parsed && parsed.apps && typeof parsed.apps === "object") {
+        cache.apps = parsed.apps;
+      }
     } catch {
-      /* fallthrough */
+      /* 存储不可用时沿用内存缓存 */
     }
-    return { apps: {} };
+    return cache.apps;
   }
 
-  function writeStore(patch) {
+  function writeApps(apps) {
+    cache.apps = apps;
     try {
-      const next = Object.assign({}, readStore(), patch);
-      localStorage.setItem(STORE_KEY, JSON.stringify(next));
+      localStorage.setItem(STORE_KEY, JSON.stringify({ apps }));
     } catch {
-      /* 存储不可用时页面功能不受影响 */
+      /* 仅内存生效 */
     }
   }
 
@@ -69,7 +77,7 @@
   }
 
   function findAppByClaimId(id) {
-    const apps = readStore().apps;
+    const apps = readApps();
     const keys = Object.keys(apps);
     for (let i = keys.length - 1; i >= 0; i--) {
       if (apps[keys[i]].claimId === id) return keys[i];
@@ -95,11 +103,11 @@
     return { asset: currentAsset, address: addressInput.value.trim(), amount };
   }
 
-  // 同一逻辑申请复用原 request_id；修改任一参数才换新 ID 并开启新申请。
-  // 各逻辑申请并存（如先 CKB 再 cWBTC 再回 CKB），互不覆盖。
-  function requestIdForCurrent() {
-    const key = appKey(currentParams());
-    const apps = readStore().apps;
+  // 同一逻辑申请（资产+地址+金额）复用原 request_id；修改任一参数才换新
+  // ID 开启新申请。各逻辑申请并存（如先 CKB 再 cWBTC 再回 CKB），互不覆盖。
+  function requestIdForParams(p) {
+    const key = appKey(p);
+    const apps = readApps();
     if (apps[key] && apps[key].requestId) {
       return apps[key].requestId;
     }
@@ -108,17 +116,18 @@
     const keys = Object.keys(next);
     if (keys.length >= MAX_TRACKED_APPS) delete next[keys[0]];
     next[key] = { requestId, claimId: null };
-    writeStore({ apps: next });
+    writeApps(next);
     return requestId;
   }
 
-  // 受理成功：把申请 ID 记到对应逻辑申请名下，供刷新后恢复查询。
+  // 受理成功：把申请 ID 记到提交快照的参数名下（不是当前表单值），供
+  // 刷新后恢复查询。
   function recordClaimId(params, claimId) {
-    const apps = Object.assign({}, readStore().apps);
+    const apps = Object.assign({}, readApps());
     const key = appKey(params);
     const prev = apps[key] || {};
     apps[key] = Object.assign({}, prev, { claimId });
-    writeStore({ apps });
+    writeApps(apps);
   }
 
   /* ---------- tabs ---------- */
@@ -134,8 +143,9 @@
     amountCkb.hidden = asset !== "ckb";
     amountCwbtc.hidden = asset !== "cwbtc";
     if (updateUrl) {
-      const url = asset === "ckb" ? "/" : "/?asset=cwbtc";
-      history.replaceState(null, "", url);
+      // 更新查询参数时保留 #claim= 哈希，刷新恢复不丢申请 ID
+      const base = asset === "ckb" ? "/" : "/?asset=cwbtc";
+      history.replaceState(null, "", base + location.hash);
     }
   }
 
@@ -223,45 +233,48 @@
     }
   }
 
-  /* ---------- polling ---------- */
+  /* ---------- polling ----------
+   *
+   * 代际守卫：每个被跟踪的申请持有代际号 gen；只有 gen === pollGen 的查询
+   * 响应可以更新 UI 并安排下一轮。startPolling（新提交或刷新恢复）自增
+   * pollGen，使旧申请的迟到响应整体失效。 */
 
-  function stopPolling() {
-    if (pollTimer !== null) {
-      clearTimeout(pollTimer);
+  function schedulePoll(id, gen) {
+    if (pollTimer !== null) clearTimeout(pollTimer);
+    pollTimer = setTimeout(() => {
       pollTimer = null;
-    }
+      poll(id, gen);
+    }, POLL_MS);
   }
 
-  function schedulePoll(id) {
-    stopPolling();
-    pollTimer = setTimeout(() => poll(id), POLL_MS);
-  }
-
-  async function poll(id) {
-    pollTimer = null;
+  async function poll(id, gen) {
+    if (gen !== pollGen) return; // 已被更新的跟踪取代
     let res;
     try {
       res = await fetch(`/api/claims/${id}`, { headers: { accept: "application/json" } });
     } catch {
+      if (gen !== pollGen) return;
       renderClaimNote(id, "网络暂时不可用，自动重试中…");
-      schedulePoll(id);
+      schedulePoll(id, gen);
       return;
     }
+    if (gen !== pollGen) return;
     if (res.status === 404) {
       renderClaimNote(id, "未找到该申请，可能来自另一个数据库文件。");
       return;
     }
     if (!res.ok) {
       renderClaimNote(id, `查询暂时失败（HTTP ${res.status}），自动重试中…`);
-      schedulePoll(id);
+      schedulePoll(id, gen);
       return;
     }
     const data = await res.json();
+    if (gen !== pollGen) return;
     renderClaim(data);
     if (data.batch_status === "rejected" || TERMINAL.has(data.status)) {
       return; // 终态：停止轮询
     }
-    schedulePoll(id);
+    schedulePoll(id, gen);
   }
 
   function renderClaimNote(id, note) {
@@ -282,8 +295,10 @@
   }
 
   function startPolling(id) {
+    pollGen += 1; // 使旧申请的迟到响应失效
+    const gen = pollGen;
     renderClaimNote(id, "正在查询申请状态…");
-    poll(id);
+    poll(id, gen);
   }
 
   /* ---------- submit ---------- */
@@ -307,8 +322,13 @@
       addressInput.focus();
       return;
     }
+    if (inflight) return; // in-flight 防重入：连续点击/重复提交只发一次 POST
 
-    const requestId = requestIdForCurrent();
+    // 提交快照：本次 POST 的归属凭据。等待响应期间用户切 Tab、改地址或
+    // 改金额，都不影响受理结果记到这组参数名下。
+    const snapshot = currentParams();
+    const requestId = requestIdForParams(snapshot);
+    inflight = true;
     setBusy(true);
     let res;
     try {
@@ -319,18 +339,19 @@
           accept: "application/json",
         },
         body: JSON.stringify({
-          asset: currentAsset,
-          address,
-          amount: currentParams().amount,
+          asset: snapshot.asset,
+          address: snapshot.address,
+          amount: snapshot.amount,
           request_id: requestId,
         }),
       });
     } catch {
-      setBusy(false);
       showError("网络暂时不可用，本次未确认是否受理。请重试：相同参数会复用原 request_id，不会重复占额度。");
       return;
+    } finally {
+      inflight = false;
+      setBusy(false);
     }
-    setBusy(false);
 
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
@@ -356,10 +377,10 @@
       showError("服务响应无法解析，请稍后重试。");
       return;
     }
-    // 受理成功：记录 ID（按逻辑申请），刷新后可通过 URL hash 或
-    // 本机存储恢复查询。
-    recordClaimId(currentParams(), data.id);
-    history.replaceState(null, "", `#claim=${data.id}`);
+    // 受理成功：把申请 ID 记到提交快照的参数名下，刷新后可经 URL hash
+    // 或本机存储恢复查询。保留当前查询参数（?asset= 深链）。
+    recordClaimId(snapshot, data.id);
+    history.replaceState(null, "", `${location.search}#claim=${data.id}`);
     startPolling(data.id);
   }
 
@@ -376,22 +397,20 @@
     setAsset(queryAsset, false);
   }
 
-  // 刷新后恢复：优先 URL hash（#claim=<id>），否则用本机记录里最近一次
-  // 提交的申请。申请数据以服务端为准回填表单，再开始轮询。
+  // 刷新后恢复：以“最近实际受理的申请 ID”为准（本机记录中最大的
+  // claimId）；无记录（含存储不可用）时退回 URL hash。申请数据以服务端
+  // 为准回填表单，再开始轮询。
   const hashMatch = location.hash.match(/^#claim=(\d+)$/);
-  const apps = readStore().apps;
-  const lastAppKey = (() => {
-    const keys = Object.keys(apps);
-    for (let i = keys.length - 1; i >= 0; i--) {
-      if (apps[keys[i]].claimId) return keys[i];
+  const restoreId = (() => {
+    const apps = readApps();
+    let last = null;
+    for (const key of Object.keys(apps)) {
+      const id = apps[key].claimId;
+      if (typeof id === "number" && (last === null || id > last)) last = id;
     }
-    return null;
+    if (last !== null) return last;
+    return hashMatch ? Number(hashMatch[1]) : null;
   })();
-  const restoreId = hashMatch
-    ? Number(hashMatch[1])
-    : lastAppKey
-      ? apps[lastAppKey].claimId
-      : null;
 
   if (restoreId !== null) {
     renderClaimNote(restoreId, "已恢复上次提交的申请，继续查询状态…");
@@ -414,14 +433,14 @@
           }
           renderClaim(data);
           if (data.batch_status !== "rejected" && !TERMINAL.has(data.status)) {
-            schedulePoll(restoreId);
+            schedulePoll(restoreId, pollGen);
           }
           return;
         }
       } catch {
         /* 网络不可用时按 renderClaimNote 的提示继续轮询 */
       }
-      poll(restoreId);
+      poll(restoreId, pollGen);
     })();
   }
 })();

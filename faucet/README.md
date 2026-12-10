@@ -47,14 +47,24 @@ cargo run -- --db faucet.db --addr 127.0.0.1:3000 --no-sender
   直达 cWBTC（旧入口/Fiber 文档深链）；切换保留地址输入（architecture §3）。
 - CKB 金额 10,000 / 100,000 / 300,000 单选，cWBTC 固定 100。
 - 复用 `POST /api/claims` 与 `GET /api/claims/{id}`：相同资产+地址+金额的重试
-  （连续点击、网络未知）复用同一 request_id（本机按参数记录，互不覆盖），
-  修改参数才生成新 request_id；受理后展示申请 ID 并轮询
-  queued → batched → broadcast → confirmed / failed（batch_status rejected
-  附原因），终态停止，网络失败自动恢复查询。
-- 刷新后经 URL hash（`#claim=<id>`）或本机存储恢复查询，表单以服务端记录回填。
+  （连续点击、网络未知）复用同一 request_id（本机按参数记录，互不覆盖；
+  页面存储不可用时退化为本次页面生命周期内的内存记录），修改参数才生成
+  新 request_id；提交时捕获参数快照，等待响应期间切 Tab/改地址不影响受理
+  结果的归属；提交有 in-flight 防重入。
+- 受理后展示申请 ID 并轮询 queued → batched → broadcast → confirmed /
+  failed（batch_status rejected 附原因），终态停止，网络失败自动恢复查询；
+  只有当前跟踪的申请可更新 UI 并安排下一轮（代际守卫，迟到响应失效）。
+- 刷新后经 URL hash（`#claim=<id>`）或本机存储恢复，恢复对象以最近实际
+  受理的 ID 为准，表单以服务端记录回填；Tab 切换更新 `?asset=` 时保留
+  `#claim=`，显式深链不被恢复逻辑覆盖。
 - 页面显著标注本地模拟：mock 哈希可复制核对，不生成链上链接；不回显申请人 IP。
 - 浏览器仅做基本输入检查（ckt1 前缀/字符集/长度），400/409/429 与网络错误的
   提示文案区分展示，服务端校验为准。
+
+浏览器自动化验证（无头 Chromium，playwright-core）见
+[`tests-browser/README.md`](tests-browser/README.md)：`page-check.js` 覆盖
+基础行为 28 项断言，`async-check.js` 覆盖提交快照归属、in-flight 防重入、
+存储不可用退化、旧查询迟到失效与恢复优先级等 13 项异步竞态断言。
 
 ## 接口
 
