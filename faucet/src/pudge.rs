@@ -276,7 +276,9 @@ pub fn tx_weight(size: usize, cycles: u64) -> u64 {
     std::cmp::max(size as u64, (cycles as f64 * DEFAULT_BYTES_PER_CYCLES) as u64)
 }
 
-/// Fee for a weight at 1000 shannons/KW, rounded up to whole KWs.
+/// Fee for a weight at the testnet rate of 1000 shannons/KW = 1 shannon
+/// per weight byte, so the fee equals the weight (whole-KW rounding is a
+/// no-op at this rate).
 pub fn fee_for_weight(weight: u64) -> u64 {
     (weight * FEE_RATE_PER_KB).div_ceil(1000) * 1000 / FEE_RATE_PER_KB
 }

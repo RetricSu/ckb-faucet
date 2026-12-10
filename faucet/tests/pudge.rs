@@ -545,6 +545,9 @@ struct CountingNode {
     sent: Mutex<Vec<(String, Vec<u8>)>>,
     send_outcome: Mutex<RpcOutcome>,
     status_of_known: Mutex<RpcOutcome>,
+    /// Scripted one-shot status answers (popped first), so a test can give
+    /// the reconcile query and the rejection re-check different results.
+    status_script: Mutex<Vec<RpcOutcome>>,
 }
 
 impl CountingNode {
@@ -553,7 +556,11 @@ impl CountingNode {
             sent: Mutex::new(Vec::new()),
             send_outcome: Mutex::new(send_outcome),
             status_of_known: Mutex::new(status_of_known),
+            status_script: Mutex::new(Vec::new()),
         }
+    }
+    fn script_status(&self, outcomes: Vec<RpcOutcome>) {
+        *self.status_script.lock().unwrap() = outcomes;
     }
     fn send_count(&self) -> usize {
         self.sent.lock().unwrap().len()
@@ -579,6 +586,17 @@ impl MockNode for CountingNode {
             .iter()
             .any(|(h, _)| h == tx_hash);
         if known {
+            let scripted = {
+                let mut script = self.status_script.lock().unwrap();
+                if script.is_empty() {
+                    None
+                } else {
+                    Some(script.remove(0))
+                }
+            };
+            if let Some(outcome) = scripted {
+                return outcome;
+            }
             return self.status_of_known.lock().unwrap().clone();
         }
         RpcOutcome::NotFound("never sent".into())
@@ -827,9 +845,20 @@ async fn rejection_with_unclear_recheck_keeps_state_and_occupancy() {
     // Node rejected the send, but the hash re-check is unclear (timeout):
     // keep the batch state, the original hash and the occupancy, and only
     // record the outcome for manual review — no terminal rejection
-    // (Manager review).
+    // (Manager review). The re-check also advances the replay backoff, so
+    // an immediately following NotFound must NOT trigger an unspaced replay
+    // (incremental re-review F-A).
     let db = temp_db("real-f1c");
-    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state = Arc::new(FaucetState {
+        pool: connect(&db).await.unwrap(),
+        now: {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        },
+        quotas: QuotaConfig::default(),
+        mode: ServiceMode::PudgeReal,
+    });
     let app = router(state.clone());
     let addr = LockScript::short_address(&[0x93; 20]);
     let (_, b) = post_claim(&app, ckb_req("f1c-1", &addr, 10_000)).await;
@@ -852,6 +881,7 @@ async fn rejection_with_unclear_recheck_keeps_state_and_occupancy() {
     assert_eq!(r.batches_rejected, 0);
     assert_eq!(r.batches_confirmed, 0);
     assert_eq!(r.batches_broadcast, 0);
+    assert_eq!(r.rejections_deferred, 1);
     assert_eq!(
         count(&state, "SELECT COUNT(*) FROM batches WHERE status = 'batched'").await,
         1,
@@ -883,6 +913,98 @@ async fn rejection_with_unclear_recheck_keeps_state_and_occupancy() {
             .await
             .unwrap();
     assert!(rejected_at.is_none(), "no terminal marker while unverified");
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT tx_hex FROM batches")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+
+    // Backoff gating: the unverified rejection advanced the replay backoff,
+    // so a NotFound on the very next tick must NOT resend the bytes.
+    *node.status_of_known.lock().unwrap() = RpcOutcome::NotFound("gone".into());
+    let r2 = sender.tick().await.unwrap();
+    assert_eq!(r2.replays, 0, "unverified rejection backs off the next replay");
+    assert_eq!(node.send_count(), 1, "no unspaced resend");
+
+    // Once the backoff elapses, the SAME persisted bytes replay and succeed.
+    *node.send_outcome.lock().unwrap() = RpcOutcome::Accepted;
+    clock.store(T0 + 100, Ordering::SeqCst);
+    let r3 = sender.tick().await.unwrap();
+    assert_eq!(r3.replays, 1);
+    assert_eq!(node.send_count(), 2);
+    assert_eq!(node.sent_bytes()[1], stored, "replay sends the same persisted bytes");
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM batches WHERE status = 'broadcast'").await,
+        1
+    );
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM input_occupancies").await,
+        2,
+        "still no double occupancy"
+    );
+    std::fs::remove_file(&db).ok();
+}
+
+#[tokio::test]
+async fn replay_entry_rejection_with_unclear_recheck_keeps_broadcast() {
+    // Same classify_rejection path via the REPLAY entry point: a broadcast
+    // batch whose replay is rejected goes through the hash re-check; an
+    // unclear re-check keeps the batch broadcast with occupancy intact.
+    let db = temp_db("real-f1d");
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state = Arc::new(FaucetState {
+        pool: connect(&db).await.unwrap(),
+        now: {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        },
+        quotas: QuotaConfig::default(),
+        mode: ServiceMode::PudgeReal,
+    });
+    let app = router(state.clone());
+    let addr = LockScript::short_address(&[0x94; 20]);
+    let (_, b) = post_claim(&app, ckb_req("f1d-1", &addr, 10_000)).await;
+    let claim_id = b["id"].as_i64().unwrap();
+
+    let node = Arc::new(CountingNode::new(
+        RpcOutcome::Accepted,
+        RpcOutcome::Accepted,
+    ));
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(CkbOnlyEngine {
+            built: fake_built_tx(2),
+            raw: false,
+        }),
+        sender_cfg(),
+    );
+    let r1 = sender.tick().await.unwrap();
+    assert_eq!(r1.batches_broadcast, 1);
+
+    // Node definitively loses the tx (reconcile query); the replay is
+    // rejected; the re-check (second query) is unclear -> keep broadcast,
+    // keep occupancy, no failure.
+    node.script_status(vec![
+        RpcOutcome::NotFound("gone".into()),
+        RpcOutcome::Unclear("status timeout".into()),
+    ]);
+    *node.send_outcome.lock().unwrap() = RpcOutcome::Rejected("Dead(OutPoint)".into());
+    clock.store(T0 + 100, Ordering::SeqCst); // replay backoff elapsed
+    let r2 = sender.tick().await.unwrap();
+    assert_eq!(r2.replays, 1);
+    assert_eq!(r2.batches_rejected, 0);
+    assert_eq!(r2.rejections_deferred, 1);
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM batches WHERE status = 'broadcast'").await,
+        1
+    );
+    assert_eq!(count(&state, "SELECT COUNT(*) FROM input_occupancies").await, 2);
+    let status: String = sqlx::query_scalar("SELECT status FROM claims WHERE id = ?")
+        .bind(claim_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "broadcast", "claim stays broadcast, not failed");
     std::fs::remove_file(&db).ok();
 }
 

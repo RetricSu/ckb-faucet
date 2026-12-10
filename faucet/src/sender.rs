@@ -173,6 +173,12 @@ struct PendingBatch {
     last_send_at: Option<i64>,
 }
 
+/// After this many (re)send attempts with the tx still not verifiably on
+/// chain, a rejected batch is parked as terminal-for-review instead of
+/// retrying forever at the capped backoff interval (review finding F-A /
+/// incremental re-review).
+const MAX_SEND_ATTEMPTS_BEFORE_PARK: i64 = 50;
+
 /// Outcome of one (re)send attempt, recorded as evidence on the batch row.
 const OUTCOME_ACCEPTED: &str = "send accepted by node";
 
@@ -185,6 +191,9 @@ pub struct TickReport {
     pub batches_rejected: usize,
     /// Unclear batches that were due for a spaced replay this tick.
     pub replays: usize,
+    /// Rejections whose hash re-check was unclear: state, hash and
+    /// occupancy kept for manual review (no state change).
+    pub rejections_deferred: usize,
 }
 
 /// Runs one sender tick against the database. Safe to call concurrently and
@@ -356,6 +365,19 @@ impl Sender {
         reason: &str,
         report: &mut TickReport,
     ) -> Result<(), SenderError> {
+        if b.send_attempts >= MAX_SEND_ATTEMPTS_BEFORE_PARK {
+            self.record_rejection(
+                b.id,
+                &format!(
+                    "{reason}; parked after {} send attempts without a verifiable \
+                     on-chain result; needs manual review",
+                    b.send_attempts
+                ),
+            )
+            .await?;
+            report.batches_rejected += 1;
+            return Ok(());
+        }
         match rpc_status(&self.node, &b.tx_hash).await {
             RpcOutcome::Confirmed => {
                 self.confirm_batch(b.id).await?;
@@ -379,7 +401,13 @@ impl Sender {
                 }
             }
             RpcOutcome::Unclear(why) => {
-                self.note_outcome(
+                // Advance the replay backoff bookkeeping (note_send bumps
+                // send_attempts/last_send_at) so a node that alternates
+                // unclear/not-found across queries cannot drive an unspaced
+                // reject-replay cycle (review finding F-A). After a bounded
+                // number of unverified rejections, park the batch as
+                // terminal-for-review instead of retrying forever.
+                self.note_send(
                     b.id,
                     &format!(
                         "rejected by node ({reason}) but re-check unclear: {why}; \
@@ -387,6 +415,12 @@ impl Sender {
                     ),
                 )
                 .await?;
+                report.rejections_deferred += 1;
+                eprintln!(
+                    "faucet sender: batch {} rejected ({reason}) but the hash re-check is \
+                     unclear ({why}); state, hash and occupancy kept for manual review",
+                    b.id
+                );
             }
             RpcOutcome::NotFound(why) => {
                 self.record_rejection(b.id, &format!("{reason}; re-check not found: {why}"))
@@ -446,7 +480,7 @@ impl Sender {
             sqlx::query(
                 "UPDATE batches SET status = 'confirmed', confirmed_at = ?, \
                  last_rpc_outcome = 'confirmed by node' \
-                 WHERE id = ? AND status IN ('batched','broadcast')",
+                 WHERE id = ? AND status IN ('batched','broadcast') AND rejected_at IS NULL",
             )
             .bind(now)
             .bind(batch_id)
@@ -524,7 +558,7 @@ impl Sender {
         let result = async {
             sqlx::query(
                 "UPDATE batches SET rejected_at = ?, rejection_reason = ?, last_rpc_outcome = ? \
-                 WHERE id = ?",
+                 WHERE id = ? AND rejected_at IS NULL",
             )
             .bind(now)
             .bind(reason)
