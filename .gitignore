@@ -10,3 +10,5 @@
 verify/target/
 verify/evidence-mock/
 verify/evidence-rerun/
+# 本任务（task_b3e1e94651 原生 CKB 实模式）：复跑证据目录
+verify/evidence-task-b3e1e94651/

@@ -27,7 +27,8 @@ use faucet::routes::router;
 use faucet::sender::{
     seed_mock_inputs, LocalNode, MockNode, RpcOutcome, Sender, SenderConfig, MOCK_FEE_BASE,
 };
-use faucet::{connect, FaucetState, QuotaConfig};
+use faucet::mock_engine::MockEngine;
+use faucet::{connect, FaucetState, QuotaConfig, ServiceMode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -55,6 +56,7 @@ async fn test_state(db: &str) -> Arc<FaucetState> {
             Arc::new(move || clock.load(Ordering::SeqCst))
         },
         quotas: QuotaConfig::default(),
+        mode: ServiceMode::Mock,
     })
 }
 
@@ -109,6 +111,7 @@ async fn sender_for(state: Arc<FaucetState>) -> Sender {
     Sender::new(
         state,
         node,
+        Arc::new(MockEngine::new()),
         SenderConfig {
             max_recipients: 100,
             poll_interval: Duration::from_millis(50),
@@ -360,6 +363,7 @@ async fn unclear_rpc_keeps_hash_and_occupancy() {
     let sender = Sender::new(
         state.clone(),
         Arc::new(UnclearNode),
+        Arc::new(MockEngine::new()),
         SenderConfig {
             max_recipients: 100,
             poll_interval: Duration::from_millis(50),
@@ -419,6 +423,7 @@ async fn state_with_clock(db: &str, clock: Arc<AtomicI64>) -> Arc<FaucetState> {
             Arc::new(move || clock.load(Ordering::SeqCst))
         },
         quotas: QuotaConfig::default(),
+        mode: ServiceMode::Mock,
     })
 }
 
@@ -426,6 +431,7 @@ fn recovery_sender(state: Arc<FaucetState>, node: Arc<dyn MockNode>) -> Sender {
     Sender::new(
         state,
         node,
+        Arc::new(MockEngine::new()),
         SenderConfig {
             max_recipients: 100,
             poll_interval: Duration::from_millis(50),
@@ -918,7 +924,14 @@ async fn definite_rejection_and_input_conflict_are_terminal() {
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
-        assert_eq!(kept, reason, "{name}: reason preserved verbatim");
+        // The original rejection reason is preserved verbatim at the head,
+        // followed by the hash re-check evidence that authorized going
+        // terminal (rejection classification re-queries before terminal).
+        assert!(kept.starts_with(reason), "{name}: reason preserved: {kept}");
+        assert!(
+            kept.contains("re-check"),
+            "{name}: terminal rejection records the re-check evidence: {kept}"
+        );
 
         // --- restart against a HEALTHY node, backoff long elapsed
         drop(sender);

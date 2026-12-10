@@ -12,7 +12,10 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use faucet::address::{LockScript, SIGHASH_CODE_HASH, HASH_TYPE_DATA, HASH_TYPE_TYPE};
 use faucet::routes::router;
-use faucet::{beijing_month_range, connect, submit_claim, ClaimRow, FaucetState, NewClaim, QuotaConfig};
+use faucet::{
+    beijing_month_range, connect, submit_claim, ClaimRow, FaucetState, NewClaim, QuotaConfig,
+    ServiceMode,
+};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -45,6 +48,7 @@ async fn test_state(db: &str, now_secs: i64, quotas: QuotaConfig) -> Arc<FaucetS
             Arc::new(move || clock.load(Ordering::SeqCst))
         },
         quotas,
+        mode: ServiceMode::Mock,
     })
 }
 
@@ -438,6 +442,7 @@ async fn cwbtc_cooldown_concurrent_and_rolling_windows() {
             Arc::new(move || clock.load(Ordering::SeqCst))
         },
         quotas: QuotaConfig::default(),
+        mode: ServiceMode::Mock,
     });
     let app = build_app(state);
     for i in 0..3u8 {
@@ -489,6 +494,7 @@ async fn cwbtc_cooldown_concurrent_and_rolling_windows() {
             Arc::new(move || clock.load(Ordering::SeqCst))
         },
         quotas: small,
+        mode: ServiceMode::Mock,
     });
     let app = build_app(state);
     let mut oks = 0;

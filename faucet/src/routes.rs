@@ -36,6 +36,7 @@ pub fn router(state: Arc<FaucetState>) -> Router {
     Router::new()
         .route("/api/claims", post(submit_claim_handler))
         .route("/api/claims/{id}", get(get_claim_handler))
+        .route("/api/config", get(get_config_handler))
         .with_state(state)
         .merge(static_files::router())
 }
@@ -48,6 +49,10 @@ fn error_response(err: &SubmitError) -> Response {
         | SubmitError::InvalidRequestId(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
         SubmitError::Conflict => (StatusCode::CONFLICT, "request_conflict"),
         SubmitError::QuotaExceeded(_) => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
+        SubmitError::AssetUnavailable(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "asset_unavailable",
+        ),
         SubmitError::Internal(e) => {
             tracing_or_log(e);
             (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
@@ -86,6 +91,26 @@ async fn submit_claim_handler(
         }
         Err(e) => error_response(&e),
     }
+}
+
+async fn get_config_handler(State(state): State<Arc<FaucetState>>) -> Response {
+    // Mode disclosure for the claim page: the mock keeps its local-mock
+    // wording everywhere; real mode only labels actually confirmed CKB
+    // transactions as the real Pudge network.
+    let explorer = if state.mode == crate::ServiceMode::PudgeReal {
+        Some("https://testnet.explorer.nervos.org")
+    } else {
+        None
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "mode": state.mode.as_str(),
+            "network": state.mode.network_label(),
+            "explorer": explorer,
+        })),
+    )
+        .into_response()
 }
 
 async fn get_claim_handler(

@@ -24,6 +24,33 @@
   };
   const TERMINAL = new Set(["confirmed", "failed"]);
 
+  // 服务模式（GET /api/config）：mock 保留原文案；真实 Pudge 模式仅把
+  // 实际链上确认显示为「已上链」，并提供区块浏览器链接。配置拉取失败
+  // 时保持默认 mock 文案（与后端默认一致）。
+  const service = { mode: "mock", network: "local-mock", explorer: null };
+
+  function applyServiceConfig() {
+    if (service.mode !== "pudge-real") return;
+    STATUS_LABELS.confirmed = "已上链";
+    STATUS_LABELS.broadcast = "已广播（Pudge 交易池）";
+    const banner = $("#mode-banner");
+    if (banner) {
+      banner.textContent = "当前为 Pudge 测试网真实发放模式（ckb_testnet）：交易为真实链上交易，确认后可通过交易哈希在区块浏览器核对。";
+    }
+  }
+
+  fetch("/api/config")
+    .then((res) => (res.ok ? res.json() : null))
+    .then((cfg) => {
+      if (cfg && typeof cfg.mode === "string") {
+        service.mode = cfg.mode;
+        service.network = cfg.network || cfg.mode;
+        service.explorer = cfg.explorer || null;
+        applyServiceConfig();
+      }
+    })
+    .catch(() => { /* 保持默认 mock 文案 */ });
+
   const $ = (sel) => document.querySelector(sel);
   const tabs = [...document.querySelectorAll('[role="tab"]')];
   const panel = $("#claim-panel");
@@ -204,10 +231,14 @@
     html += `<dt>收款地址</dt><dd class="mono">${escapeHtml(data.address)}</dd>`;
     html += `<dt>状态</dt><dd><span class="state" data-state="${escapeHtml(stateKey)}">${escapeHtml(label)}</span></dd>`;
     if (data.tx_hash) {
+      const link = service.explorer
+        ? `${service.explorer}/transaction/${encodeURIComponent(data.tx_hash)}`
+        : null;
       html += `<dt>交易哈希</dt><dd><div class="hash-row">` +
         `<span class="mono">${escapeHtml(data.tx_hash)}</span>` +
         `<button type="button" class="secondary" data-copy="${escapeHtml(data.tx_hash)}">复制</button>` +
-        `</div><p class="hint">本地模拟哈希，仅可复制核对，无链上链接。</p></dd>`;
+        (link ? `<a class="secondary" href="${escapeHtml(link)}" target="_blank" rel="noopener">区块浏览器</a>` : "") +
+        `</div><p class="hint">${link ? "Pudge（ckb_testnet）链上交易，可在区块浏览器核对。" : "本地模拟哈希，仅可复制核对，无链上链接。"}</p></dd>`;
     }
     if (rejected && data.rejection_reason) {
       html += `<dt>原因</dt><dd class="reason">${escapeHtml(data.rejection_reason)}</dd>`;

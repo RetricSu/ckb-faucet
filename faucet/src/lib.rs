@@ -17,9 +17,19 @@
 //! Sender integration: `status` carries queued/batched/broadcast/confirmed,
 //! `batch_id` references `batches` (migration 2), and `sender::Sender` is the
 //! batching loop entry point used by `main` (disable with `--no-sender`).
+//!
+//! Service mode (task 接入原生 CKB 真实发放): `ServiceMode::Mock` is the
+//! default local-mock behaviour. `ServiceMode::PudgeReal` is the explicit
+//! real Pudge CKB mode: it rejects cWBTC intake (real mode never marks
+//! cWBTC claims on-chain), labels the network as `ckb_testnet` for the UI,
+//! and its sender database must be a dedicated file claimed by the mode
+//! guard (`claim_sender_mode`) so mock inventory and real sends never mix.
 
 pub mod address;
 pub mod bech32;
+pub mod engine;
+pub mod mock_engine;
+pub mod pudge;
 pub mod routes;
 pub mod sender;
 pub mod static_files;
@@ -182,17 +192,49 @@ pub enum SubmitError {
     Conflict,
     #[error("quota exceeded: {0}")]
     QuotaExceeded(&'static str),
+    #[error("asset unavailable in current service mode: {0}")]
+    AssetUnavailable(&'static str),
     #[error(transparent)]
     Internal(#[from] sqlx::Error),
 }
 
 pub type SubmitResult<T> = Result<T, SubmitError>;
 
+/// How the service runs (task 接入原生 CKB 真实发放). Drives intake
+/// restriction (real Pudge CKB mode takes CKB only), UI network labels and
+/// the database mode guard. Default is the local mock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceMode {
+    #[default]
+    Mock,
+    PudgeReal,
+}
+
+impl ServiceMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ServiceMode::Mock => "mock",
+            ServiceMode::PudgeReal => "pudge-real",
+        }
+    }
+    /// Network label for the claim page / API. Real mode only ever reports
+    /// the actual Pudge network for actually confirmed transactions; the
+    /// mock keeps its local-mock wording.
+    pub fn network_label(&self) -> &'static str {
+        match self {
+            ServiceMode::Mock => "local-mock",
+            ServiceMode::PudgeReal => "ckb_testnet",
+        }
+    }
+}
+
 pub struct FaucetState {
     pub pool: SqlitePool,
     /// Injectable clock (unix seconds) so tests can verify quota windows.
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub quotas: QuotaConfig,
+    /// Service mode: real Pudge CKB mode rejects cWBTC intake.
+    pub mode: ServiceMode,
 }
 
 fn system_now() -> i64 {
@@ -216,10 +258,19 @@ pub async fn connect(db: &str) -> Result<SqlitePool, sqlx::Error> {
 
 impl FaucetState {
     pub async fn new(db: &str, quotas: QuotaConfig) -> Result<Arc<Self>, sqlx::Error> {
+        Self::new_with_mode(db, quotas, ServiceMode::Mock).await
+    }
+
+    pub async fn new_with_mode(
+        db: &str,
+        quotas: QuotaConfig,
+        mode: ServiceMode,
+    ) -> Result<Arc<Self>, sqlx::Error> {
         Ok(Arc::new(Self {
             pool: connect(db).await?,
             now: Arc::new(system_now),
             quotas,
+            mode,
         }))
     }
 }
@@ -275,7 +326,7 @@ pub async fn submit_claim(
 ) -> SubmitResult<(ClaimRow, bool)> {
     let now = (state.now)();
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let result = claim_work(&mut tx, &claim, source, now, &state.quotas).await;
+    let result = claim_work(&mut tx, &claim, source, now, &state.quotas, state.mode).await;
     match result {
         Ok(pair) => {
             tx.commit().await?;
@@ -296,7 +347,15 @@ async fn claim_work(
     source: IpAddr,
     now: i64,
     quotas: &QuotaConfig,
+    mode: ServiceMode,
 ) -> SubmitResult<(ClaimRow, bool)> {
+    // 0. Service-mode intake restriction: real Pudge CKB mode accepts CKB
+    //    claims only. cWBTC claims can never be marked on-chain there.
+    if mode == ServiceMode::PudgeReal && claim.asset == Asset::Cwbtc {
+        return Err(SubmitError::AssetUnavailable(
+            "this faucet runs in real Pudge CKB mode: cWBTC claims are not accepted",
+        ));
+    }
     // 1. Idempotency: same request_id returns the original row when all
     //    normalized params match; conflicting params are a 409. The retry
     //    path commits normally via the caller, so the transaction always
@@ -497,4 +556,108 @@ pub async fn pending_claims(state: &FaucetState) -> SubmitResult<Vec<ClaimRow>> 
     )
     .fetch_all(&state.pool)
     .await?)
+}
+
+// ---------------------------------------------------------------------------
+// Sender mode guard (migration 0004): a database is either a local-mock
+// sender DB or a real Pudge CKB sender DB, never both.
+// ---------------------------------------------------------------------------
+
+pub const META_SENDER_MODE: &str = "sender_mode";
+/// Mode marker value for the real Pudge CKB sender.
+pub const SENDER_MODE_PUDGE_REAL: &str = "pudge-ckb-real";
+/// Mode marker value for the local mock sender.
+pub const SENDER_MODE_MOCK: &str = "mock";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ModeError {
+    #[error("database sender mode conflict: already claimed for {existing:?}, refusing {requested:?}")]
+    Conflict {
+        existing: String,
+        requested: String,
+    },
+    #[error("database already holds mock input inventory ({0} mock_inputs rows); refusing real Pudge CKB mode")]
+    MockInventory(i64),
+    #[error("database already holds {0} claim/batch rows from another service mode; refusing real Pudge CKB mode on a foreign database")]
+    ForeignRows(i64),
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+}
+
+/// The sender mode marker stored in `meta`, if any.
+pub async fn sender_mode(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+        .bind(META_SENDER_MODE)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Claim this database for `requested` sender mode, refusing any mix:
+/// real mode additionally refuses a database that already holds mock input
+/// inventory (a mock sender DB), and any database already claimed for the
+/// other mode is refused in both directions. Idempotent for same-mode claims.
+pub async fn claim_sender_mode(pool: &SqlitePool, requested: &str) -> Result<(), ModeError> {
+    if requested == SENDER_MODE_PUDGE_REAL {
+        let mock_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mock_inputs")
+            .fetch_one(pool)
+            .await?;
+        if mock_rows > 0 {
+            return Err(ModeError::MockInventory(mock_rows));
+        }
+        // Foreign database: without a stored marker, real mode refuses any
+        // DB that already holds claim/batch rows — e.g. a mock-era
+        // intake-only database (--no-sender seeds neither the marker nor
+        // mock inventory, so the checks above alone would pass it).
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+                .bind(META_SENDER_MODE)
+                .fetch_optional(pool)
+                .await?;
+        if existing.is_none() {
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT (SELECT COUNT(*) FROM claims) + (SELECT COUNT(*) FROM batches)",
+            )
+            .fetch_one(pool)
+            .await?;
+            if rows > 0 {
+                return Err(ModeError::ForeignRows(rows));
+            }
+        }
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = async {
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+                .bind(META_SENDER_MODE)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match existing {
+            None => {
+                sqlx::query("INSERT INTO meta (key, value) VALUES (?, ?)")
+                    .bind(META_SENDER_MODE)
+                    .bind(requested)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Some(value) if value == requested => {}
+            Some(existing) => {
+                return Err(ModeError::Conflict {
+                    existing,
+                    requested: requested.to_string(),
+                })
+            }
+        }
+        Ok::<_, ModeError>(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            tx.commit().await?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
 }
