@@ -12,6 +12,15 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+# Real Pudge CKB sender (explicit opt-in mode only; default stays local mock).
+ckb-sdk = "=5.1.0"
+ckb-types = "1"
+ckb-jsonrpc-types = "1"
+ckb-hash = "1"
+secp256k1 = { version = "0.30", features = ["rand", "recovery"] }
 
 [dev-dependencies]
 tower = "0.5"
+jsonrpc-core = "18"
+ckb-types = "1"
+anyhow = "1"

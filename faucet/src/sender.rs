@@ -1,7 +1,7 @@
-//! Local mock sender (docs/architecture.md §5/§6): batches queued claims per
-//! asset, builds a deterministic mock transaction, persists tx + membership +
-//! input occupancy BEFORE calling the mock RPC (the call runs outside the
-//! write transaction), then drives claims through
+//! Batch sender state machine (docs/architecture.md §5/§6): batches queued
+//! claims per asset through a pluggable `TxEngine`, persists tx + membership
+//! + input occupancy BEFORE calling the node adapter (the call runs outside
+//! the write transaction), then drives claims through
 //! queued -> batched -> broadcast -> confirmed.
 //!
 //! Restart / broadcast-fault recovery: persisted batches in `batched` or
@@ -17,28 +17,47 @@
 //! The original hash and transaction bytes are never rewritten and claims
 //! are never regrouped into a second batch.
 //!
-//! Deterministic mock RPC only: no real node, wallet, funds, signatures or
-//! deployment.
-//!
-//! The mock transaction hash is `sha256(JSON(tx))` — reviewable: re-serialize
-//! the stored `tx_hex` bytes and re-hash. A production sender would use CKB's
-//! blake2b-256 over real transaction bytes.
+//! Engines (`engine::TxEngine`) own asset-specific transaction construction
+//! and signing — the deterministic local mock (`mock_engine`, sha256 over
+//! canonical mock JSON, reviewable) or the real Pudge CKB adapter (`pudge`,
+//! ckb-sdk signed molecule bytes). The node adapter (`MockNode`) is a thin
+//! side-effect-free mapping from node RPC results to `RpcOutcome`.
 
-use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
-use sha2::{Digest, Sha256};
+use crate::engine::{BuiltTx, EngineError, TxEngine};
+use crate::{Asset, FaucetState};
 
-use crate::{Asset, ClaimRow, FaucetState};
+#[derive(Debug)]
+pub enum SenderError {
+    Sqlx(sqlx::Error),
+    Engine(EngineError),
+}
 
-/// Mock fee per batch, in CKB units (capacity bookkeeping only).
-pub const MOCK_FEE_BASE: i64 = 1_000;
-/// Each seeded CKB mock input carries 500,000 CKB units.
-pub const CKB_INPUT_CAPACITY: i64 = 500_000;
-/// Each seeded cWBTC mock input carries 1,000 cWBTC (8-decimal base units).
-pub const CWBTC_INPUT_AMOUNT: i64 = 1_000 * crate::CWBTC_BASE_UNIT;
+impl fmt::Display for SenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SenderError::Sqlx(e) => write!(f, "{e}"),
+            SenderError::Engine(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SenderError {}
+
+impl From<sqlx::Error> for SenderError {
+    fn from(e: sqlx::Error) -> Self {
+        SenderError::Sqlx(e)
+    }
+}
+
+impl From<EngineError> for SenderError {
+    fn from(e: EngineError) -> Self {
+        SenderError::Engine(e)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SenderConfig {
@@ -73,7 +92,7 @@ impl Default for SenderConfig {
 pub enum RpcOutcome {
     /// send: node accepted the tx; status: tx is accepted but not confirmed.
     Accepted,
-    /// status: tx reached the mock confirmation threshold.
+    /// status: tx reached the node's confirmation threshold.
     Confirmed,
     /// status ONLY: the node definitively reports it has no transaction with
     /// this hash (neither mempool nor chain). This — and only this — is the
@@ -88,9 +107,13 @@ pub enum RpcOutcome {
     Unclear(String),
 }
 
-/// Deterministic mock RPC. Implementations must be side-effect-free apart from
-/// their own bookkeeping: the sender persists everything before calling in.
+/// Node adapter. Implementations must be side-effect-free apart from their
+/// own bookkeeping: the sender persists everything before calling in.
 /// `send_transaction` never returns `NotFound` (that is a status-only result).
+///
+/// Implementations: `LocalNode` (deterministic built-in mock),
+/// `pudge::PudgeNode` (real Pudge JSON-RPC). Node I/O happens inside
+/// `spawn_blocking` so blocking RPC clients never stall the async executor.
 pub trait MockNode: Send + Sync {
     fn send_transaction(&self, tx_hash: &str, tx_hex: &[u8]) -> RpcOutcome;
     /// Query by hash. `Unclear` means timeout / temporarily unavailable;
@@ -102,14 +125,14 @@ pub trait MockNode: Send + Sync {
 /// confirms exactly `confirm_after` after acceptance.
 pub struct LocalNode {
     confirm_after: Duration,
-    accepted: Mutex<HashMap<String, Instant>>,
+    accepted: Mutex<std::collections::HashMap<String, Instant>>,
 }
 
 impl LocalNode {
     pub fn new(confirm_after: Duration) -> Self {
         Self {
             confirm_after,
-            accepted: Mutex::new(HashMap::new()),
+            accepted: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -134,16 +157,11 @@ impl MockNode for LocalNode {
     }
 }
 
-/// A mock outpoint: `(tx_hash, output_index)` uniquely identifies a simulated
-/// input; the occupancy table enforces it (architecture §6).
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
-pub struct MockInput {
-    pub id: i64,
-    pub asset: String,
-    pub tx_hash: Vec<u8>,
-    pub output_index: i64,
-    pub amount_base: i64,
-}
+// Re-exports so existing entry points and tests keep their import paths.
+pub use crate::mock_engine::{
+    build_mock_tx, hex_encode, mock_tx_hash, seed_mock_inputs, MockInput, MockOutPoint,
+    MockOutput, MockTx, CKB_INPUT_CAPACITY, CWBTC_INPUT_AMOUNT, MOCK_FEE_BASE,
+};
 
 #[derive(Debug, sqlx::FromRow)]
 struct PendingBatch {
@@ -153,116 +171,6 @@ struct PendingBatch {
     tx_hex: Vec<u8>,
     send_attempts: i64,
     last_send_at: Option<i64>,
-}
-
-/// Deterministic mock transaction. Field order is stable, so the serde_json
-/// encoding and its sha256 hash are reproducible for review.
-#[derive(Debug, Clone, Serialize)]
-pub struct MockTx {
-    pub version: u32,
-    pub asset: String,
-    pub inputs: Vec<MockOutPoint>,
-    pub outputs: Vec<MockOutput>,
-    pub fee_base: i64,
-    pub note: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MockOutPoint {
-    pub tx_hash: String, // hex, for a readable, reviewable JSON form
-    pub output_index: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MockOutput {
-    pub address: String,
-    pub amount_base: i64,
-}
-
-pub fn build_mock_tx(asset: &str, claims: &[ClaimRow], inputs: &[MockInput]) -> MockTx {
-    MockTx {
-        version: 0,
-        asset: asset.to_string(),
-        inputs: inputs
-            .iter()
-            .map(|i| MockOutPoint {
-                tx_hash: hex_encode(&i.tx_hash),
-                output_index: i.output_index,
-            })
-            .collect(),
-        outputs: claims
-            .iter()
-            .map(|c| MockOutput {
-                address: c.address.clone(),
-                amount_base: c.amount_base,
-            })
-            .collect(),
-        fee_base: MOCK_FEE_BASE,
-        note: "faucet-local-mock-tx",
-    }
-}
-
-/// Deterministic mock hash: sha256 over the canonical JSON bytes.
-pub fn mock_tx_hash(tx: &MockTx) -> (String, Vec<u8>) {
-    let bytes = serde_json::to_vec(tx).expect("mock tx serializes");
-    let digest = Sha256::digest(&bytes);
-    (hex_encode(&digest), bytes)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
-
-fn seeded_outpoint(seed: &str, asset: &str, index: u32) -> Vec<u8> {
-    // Deterministic per (seed, asset, index): sha256(seed | asset | index).
-    let mut h = Sha256::new();
-    h.update(seed.as_bytes());
-    h.update(b"|");
-    h.update(asset.as_bytes());
-    h.update(b"|");
-    h.update(index.to_le_bytes());
-    h.finalize().to_vec()
-}
-
-/// Seed the per-asset mock input inventory (only if empty, so restarts do not
-/// duplicate inputs). Deterministic outpoints from `seed`.
-pub async fn seed_mock_inputs(
-    state: &FaucetState,
-    seed: &str,
-    ckb_inputs: u32,
-    cwbtc_inputs: u32,
-) -> Result<(), sqlx::Error> {
-    let now = (state.now)();
-    for (asset, count, amount_base) in [
-        ("ckb", ckb_inputs, CKB_INPUT_CAPACITY),
-        ("cwbtc", cwbtc_inputs, CWBTC_INPUT_AMOUNT),
-    ] {
-        let existing: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM mock_inputs WHERE asset = ?")
-                .bind(asset)
-                .fetch_one(&state.pool)
-                .await?;
-        if existing > 0 {
-            continue;
-        }
-        for i in 0..count {
-            sqlx::query(
-                "INSERT INTO mock_inputs (asset, tx_hash, output_index, amount_base, created_at) \
-                 VALUES (?, ?, 0, ?, ?)",
-            )
-            .bind(asset)
-            .bind(seeded_outpoint(seed, asset, i))
-            .bind(amount_base)
-            .bind(now)
-            .execute(&state.pool)
-            .await?;
-        }
-    }
-    Ok(())
 }
 
 /// Outcome of one (re)send attempt, recorded as evidence on the batch row.
@@ -286,21 +194,36 @@ pub struct TickReport {
 pub struct Sender {
     pub state: Arc<FaucetState>,
     pub node: Arc<dyn MockNode>,
+    pub engine: Arc<dyn TxEngine>,
     pub cfg: SenderConfig,
 }
 
 impl Sender {
-    pub fn new(state: Arc<FaucetState>, node: Arc<dyn MockNode>, cfg: SenderConfig) -> Self {
-        Self { state, node, cfg }
+    pub fn new(
+        state: Arc<FaucetState>,
+        node: Arc<dyn MockNode>,
+        engine: Arc<dyn TxEngine>,
+        cfg: SenderConfig,
+    ) -> Self {
+        Self {
+            state,
+            node,
+            engine,
+            cfg,
+        }
     }
 
-    pub async fn tick(&self) -> Result<TickReport, sqlx::Error> {
+    pub async fn tick(&self) -> Result<TickReport, SenderError> {
         let mut report = TickReport::default();
         self.reconcile(&mut report).await?;
         // Build one new batch per asset, oldest queued claims first. Claims of
         // a rejected batch are 'failed', never 'queued', so they cannot be
         // regrouped into a second transaction.
         for asset in [Asset::Ckb, Asset::Cwbtc] {
+            if !self.engine.supports(asset) {
+                // e.g. real Pudge CKB mode never touches cWBTC claims.
+                continue;
+            }
             if self.build_batch(asset, &mut report).await? {
                 report.batches_created += 1;
             }
@@ -311,7 +234,7 @@ impl Sender {
     /// Recovery for every persisted batch still in flight (`batched` or
     /// `broadcast`, not terminally rejected), architecture §6: query the node
     /// for the persisted hash FIRST and act on what is verifiable.
-    async fn reconcile(&self, report: &mut TickReport) -> Result<(), sqlx::Error> {
+    async fn reconcile(&self, report: &mut TickReport) -> Result<(), SenderError> {
         // Reads outside the write transaction (architecture §4); the original
         // tx_hash and tx_hex are the only things ever (re)sent.
         let pending: Vec<PendingBatch> = sqlx::query_as(
@@ -321,7 +244,7 @@ impl Sender {
         .fetch_all(&self.state.pool)
         .await?;
         for b in pending {
-            match self.node.tx_status(&b.tx_hash) {
+            match rpc_status(&self.node, &b.tx_hash).await {
                 RpcOutcome::Confirmed => {
                     // Applies to both 'batched' (the node accepted the tx even
                     // though our send result was lost) and 'broadcast'.
@@ -383,8 +306,8 @@ impl Sender {
         b: &PendingBatch,
         why: &str,
         report: &mut TickReport,
-    ) -> Result<(), sqlx::Error> {
-        match self.node.send_transaction(&b.tx_hash, &b.tx_hex) {
+    ) -> Result<(), SenderError> {
+        match rpc_send(&self.node, &b.tx_hash, &b.tx_hex).await {
             RpcOutcome::Accepted => {
                 if b.status == "batched" {
                     self.mark_broadcast(b.id, &format!("{why}; replay accepted"), true)
@@ -453,7 +376,7 @@ impl Sender {
     /// A persisted batch reached the node's confirmation threshold: advance
     /// the whole batch and its members. Works from both 'batched' (send
     /// result lost but the node accepted) and 'broadcast'.
-    async fn confirm_batch(&self, batch_id: i64) -> Result<(), sqlx::Error> {
+    async fn confirm_batch(&self, batch_id: i64) -> Result<(), SenderError> {
         let now = (self.state.now)();
         let mut tx = self.state.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = async {
@@ -476,7 +399,8 @@ impl Sender {
             Ok::<_, sqlx::Error>(())
         }
         .await;
-        finish_tx(tx, result).await
+        finish_tx(tx, result).await?;
+        Ok(())
     }
 
     /// Adopt the broadcast state. `sent` additionally records a (re)send
@@ -486,7 +410,7 @@ impl Sender {
         batch_id: i64,
         evidence: &str,
         sent: bool,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), SenderError> {
         let now = (self.state.now)();
         let mut tx = self.state.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = async {
@@ -522,7 +446,8 @@ impl Sender {
             Ok::<_, sqlx::Error>(())
         }
         .await;
-        finish_tx(tx, result).await
+        finish_tx(tx, result).await?;
+        Ok(())
     }
 
     /// Definite rejection or input conflict: terminal for the recovery loop
@@ -530,7 +455,7 @@ impl Sender {
     /// kept as evidence. The original hash, bytes and input occupancy stay
     /// untouched for human review; members become 'failed' and are never
     /// regrouped into a new batch.
-    async fn record_rejection(&self, batch_id: i64, reason: &str) -> Result<(), sqlx::Error> {
+    async fn record_rejection(&self, batch_id: i64, reason: &str) -> Result<(), SenderError> {
         let now = (self.state.now)();
         let mut tx = self.state.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = async {
@@ -554,11 +479,12 @@ impl Sender {
             Ok::<_, sqlx::Error>(())
         }
         .await;
-        finish_tx(tx, result).await
+        finish_tx(tx, result).await?;
+        Ok(())
     }
 
     /// Record the observed RPC outcome as evidence without touching state.
-    async fn note_outcome(&self, batch_id: i64, outcome: &str) -> Result<(), sqlx::Error> {
+    async fn note_outcome(&self, batch_id: i64, outcome: &str) -> Result<(), SenderError> {
         sqlx::query("UPDATE batches SET last_rpc_outcome = ? WHERE id = ?")
             .bind(outcome)
             .bind(batch_id)
@@ -569,7 +495,7 @@ impl Sender {
 
     /// Record a (re)send attempt whose outcome did not change the state
     /// (unclear), advancing the replay backoff bookkeeping.
-    async fn note_send(&self, batch_id: i64, outcome: &str) -> Result<(), sqlx::Error> {
+    async fn note_send(&self, batch_id: i64, outcome: &str) -> Result<(), SenderError> {
         let now = (self.state.now)();
         sqlx::query(
             "UPDATE batches SET send_attempts = send_attempts + 1, last_send_at = ?, \
@@ -584,66 +510,32 @@ impl Sender {
     }
 
     /// Try to build one batch for `asset`. Returns true if a batch was created
-    /// (and its send attempted). Insufficient inventory leaves claims queued.
-    async fn build_batch(&self, asset: Asset, report: &mut TickReport) -> Result<bool, sqlx::Error> {
+    /// (and its send attempted). Engines signal insufficient funds by
+    /// returning `Ok(None)`, which leaves claims queued.
+    async fn build_batch(&self, asset: Asset, report: &mut TickReport) -> Result<bool, SenderError> {
         // Reads outside the write transaction (architecture §4: only local
         // validation and short writes hold the SQLite write lock).
         let claims = self.oldest_queued(asset).await?;
         if claims.is_empty() {
             return Ok(false);
         }
-        // Input-limited batching: take the longest id-ordered prefix the
-        // unoccupied inventory can still cover; the rest stays queued.
-        let total_available: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(mi.amount_base), 0) FROM mock_inputs mi \
-             WHERE mi.asset = ? AND NOT EXISTS (\
-                 SELECT 1 FROM input_occupancies io \
-                 WHERE io.tx_hash = mi.tx_hash AND io.output_index = mi.output_index)",
-        )
-        .bind(asset.as_str())
-        .fetch_one(&self.state.pool)
-        .await?;
-        let fee = if asset == Asset::Ckb { MOCK_FEE_BASE } else { 0 };
-        let mut acc = 0i64;
-        let mut take = 0usize;
-        for c in &claims {
-            if acc + c.amount_base + fee > total_available {
-                break;
-            }
-            acc += c.amount_base;
-            take += 1;
-        }
-        if take == 0 {
-            return Ok(false); // inventory exhausted: keep claims queued
-        }
-        let claims = &claims[..take];
-        let needed = acc + fee;
-        let inputs = self
-            .pick_inputs(asset, needed)
-            .await?
-            .expect("prefix covered => inputs exist");
-
-        // Deterministic mock tx; built before the txn, reproducible after.
-        let tx = build_mock_tx(asset.as_str(), claims, &inputs);
-        let (tx_hash, tx_hex) = mock_tx_hash(&tx);
+        let Some(built) = self.engine.build_tx(&self.state, &claims).await? else {
+            return Ok(false); // engine cannot fund them now: keep queued
+        };
 
         // Short write transaction: create the batch, atomically claim the
         // queued rows, occupy the inputs. Any race (concurrent tick took the
         // claims, or an input) aborts the whole batch — nothing partial.
-        let claim_ids: Vec<i64> = claims.iter().map(|c| c.id).collect();
-        let batch_id = match self
-            .persist_batch(asset, &tx_hash, &tx_hex, &claim_ids, &inputs)
-            .await
-        {
+        let batch_id = match self.persist_batch(asset, &built).await {
             Ok(id) => id,
             Err(BatchError::Race) => return Ok(false), // someone else got them first
-            Err(BatchError::Sqlx(e)) => return Err(e),
+            Err(BatchError::Sqlx(e)) => return Err(e.into()),
         };
 
-        // Mock RPC call OUTSIDE the write transaction (architecture §4/§6):
+        // Node RPC OUTSIDE the write transaction (architecture §4/§6):
         // persistence already happened, so only the already-stored bytes are
         // ever "sent". Every outcome is recorded as evidence on the batch.
-        match self.node.send_transaction(&tx_hash, &tx_hex) {
+        match rpc_send(&self.node, &built.tx_hash, &built.tx_hex).await {
             RpcOutcome::Accepted => {
                 self.mark_broadcast(batch_id, OUTCOME_ACCEPTED, true).await?;
                 report.batches_broadcast += 1;
@@ -679,8 +571,8 @@ impl Sender {
         }
     }
 
-    async fn oldest_queued(&self, asset: Asset) -> Result<Vec<ClaimRow>, sqlx::Error> {
-        sqlx::query_as(
+    async fn oldest_queued(&self, asset: Asset) -> Result<Vec<crate::ClaimRow>, SenderError> {
+        Ok(sqlx::query_as(
             "SELECT id, asset, request_id, address, lock_code_hash, lock_hash_type, lock_args, \
              amount_base, source_ip, status, created_at, batch_id \
              FROM claims WHERE status = 'queued' AND asset = ? ORDER BY id LIMIT ?",
@@ -688,46 +580,13 @@ impl Sender {
         .bind(asset.as_str())
         .bind(self.cfg.max_recipients as i64)
         .fetch_all(&self.state.pool)
-        .await
-    }
-
-    /// Select unoccupied mock inputs for `asset`, oldest first, until their
-    /// sum covers `needed`. None if the inventory cannot cover it.
-    async fn pick_inputs(
-        &self,
-        asset: Asset,
-        needed: i64,
-    ) -> Result<Option<Vec<MockInput>>, sqlx::Error> {
-        let rows: Vec<MockInput> = sqlx::query_as(
-            "SELECT mi.id, mi.asset, mi.tx_hash, mi.output_index, mi.amount_base \
-             FROM mock_inputs mi \
-             WHERE mi.asset = ? AND NOT EXISTS (\
-                 SELECT 1 FROM input_occupancies io \
-                 WHERE io.tx_hash = mi.tx_hash AND io.output_index = mi.output_index) \
-             ORDER BY mi.id",
-        )
-        .bind(asset.as_str())
-        .fetch_all(&self.state.pool)
-        .await?;
-        let mut picked = Vec::new();
-        let mut sum = 0i64;
-        for input in rows {
-            sum += input.amount_base;
-            picked.push(input);
-            if sum >= needed {
-                return Ok(Some(picked));
-            }
-        }
-        Ok(None)
+        .await?)
     }
 
     async fn persist_batch(
         &self,
         asset: Asset,
-        tx_hash: &str,
-        tx_hex: &[u8],
-        claim_ids: &[i64],
-        inputs: &[MockInput],
+        built: &BuiltTx,
     ) -> Result<i64, BatchError> {
         let now = (self.state.now)();
         let mut tx = self
@@ -742,8 +601,8 @@ impl Sender {
                  VALUES (?, ?, ?, 'batched', ?)",
             )
             .bind(asset.as_str())
-            .bind(tx_hash)
-            .bind(tx_hex)
+            .bind(&built.tx_hash)
+            .bind(&built.tx_hex)
             .bind(now)
             .execute(&mut *tx)
             .await?
@@ -753,7 +612,7 @@ impl Sender {
             // members. A concurrent tick that got there first makes this
             // update touch fewer rows -> whole batch aborts.
             let mut marks = 0u64;
-            for &claim_id in claim_ids {
+            for &claim_id in &built.claim_ids {
                 marks += sqlx::query(
                     "UPDATE claims SET status = 'batched', batch_id = ? \
                      WHERE id = ? AND status = 'queued'",
@@ -764,13 +623,13 @@ impl Sender {
                 .await?
                 .rows_affected();
             }
-            if marks != claim_ids.len() as u64 {
+            if marks != built.claim_ids.len() as u64 {
                 return Err(BatchError::Race);
             }
 
             // Occupy every input; the outpoint PRIMARY KEY backstops this even
             // if two ticks somehow picked the same input.
-            for input in inputs {
+            for input in &built.inputs {
                 sqlx::query(
                     "INSERT INTO input_occupancies (batch_id, tx_hash, output_index, created_at) \
                      VALUES (?, ?, ?, ?)",
@@ -800,6 +659,29 @@ impl Sender {
                 Err(e)
             }
         }
+    }
+}
+
+/// Node `send_transaction` on a blocking thread, so real RPC adapters do not
+/// stall the async executor. A join failure is "unclear" (timeout semantics:
+/// the node may have received bytes we never heard back about).
+async fn rpc_send(node: &Arc<dyn MockNode>, tx_hash: &str, tx_hex: &[u8]) -> RpcOutcome {
+    let node = node.clone();
+    let tx_hash = tx_hash.to_string();
+    let tx_hex = tx_hex.to_vec();
+    match tokio::task::spawn_blocking(move || node.send_transaction(&tx_hash, &tx_hex)).await {
+        Ok(outcome) => outcome,
+        Err(e) => RpcOutcome::Unclear(format!("rpc task failed to complete: {e}")),
+    }
+}
+
+/// Node `tx_status` on a blocking thread (see `rpc_send`).
+async fn rpc_status(node: &Arc<dyn MockNode>, tx_hash: &str) -> RpcOutcome {
+    let node = node.clone();
+    let tx_hash = tx_hash.to_string();
+    match tokio::task::spawn_blocking(move || node.tx_status(&tx_hash)).await {
+        Ok(outcome) => outcome,
+        Err(e) => RpcOutcome::Unclear(format!("rpc task failed to complete: {e}")),
     }
 }
 

@@ -2,6 +2,9 @@
 
 对应 `docs/architecture.md` 第 3–7 节的本地演示实现：接单、查询、状态、额度占用，
 加上**确定性的模拟批量发送器**（SQLite + 本地 mock RPC；不接真实节点、钱包、资金、部署、签名）。
+另有**显式 opt-in 的真实 Pudge CKB 模式**（`--real-ckb`，仅 CKB）：用 ckb-sdk 构造并
+签名真实原生 CKB 交易，先持久化签名交易/哈希/成员/输入占用再广播，恢复沿用原字节
+原哈希重播；cWBTC 申请在该模式直接被拒，绝不标为链上发放。
 请求来源一律取连接对端 IP，不信任转发头。
 
 ## 快速启动
@@ -21,6 +24,29 @@ cargo run -- --db faucet.db --addr 127.0.0.1:3000
 ```sh
 cargo run -- --db faucet.db --addr 127.0.0.1:3000 --no-sender
 ```
+
+**真实 Pudge CKB 模式**（显式 opt-in，仅 CKB；默认仍为本地 mock）：
+
+```sh
+cargo run -- --real-ckb --db pudge-real.db --addr 127.0.0.1:3000 \
+  --pudge-secrets ../.secrets/faucet-pudge.json
+```
+
+| 实模式要求 | 说明 |
+| --- | --- |
+| 专用 SQLite 库 | 必须显式 `--db`；`meta.sender_mode` 标记(mock↔实模式互斥)，含 mock 输入库存的库拒绝启动实模式 |
+| 密钥文件 | `--pudge-secrets` JSON（`{"private_key","address"}`），权限 0600 且不可被组/其他读取，gitignored；私钥不进日志/错误/证据 |
+| Pudge 门禁 | 启动与每次广播前校验 `chain=ckb_testnet` 与创世哈希（钉死 0x10639e08…3f9606）；不匹配拒绝广播 |
+| 输入选择 | 仅本热钱包的已确认（默认 ≥4 确认）、无 type、空 data 的 live cell，经索引器+节点 `get_live_cell` 双重复核，且不在 `input_occupancies` 中 |
+| 手续费 | 节点重量公式 max(体积, cycles×0.0001705714)×1000 shannons/KW + 1000 shannons 余量，硬上限 `--pudge-max-fee-ckb`（默认 0.01）；恒有 输入−输出−找零 == 手续费 |
+| cWBTC | 实模式 intake 直接拒绝（503 asset_unavailable）；发送器引擎只支持 CKB |
+
+发送安全语义与 mock 完全一致（先持久化后广播、超时保持状态、节点明确查无才按退避
+重播原字节、明确拒绝/输入冲突停在可查状态）；节点 RPC 全部在 SQLite 写事务之外、
+阻塞线程上执行。页面经 `GET /api/config` 感知模式：mock 保留「本地模拟」原文案，
+实模式把节点实际确认显示为「已上链」并附区块浏览器链接。2026-12-10 真实试发证据：
+`../evidence/task-b3e1e94651-real-ckb-batch.json`（脱敏：哈希、输入输出金额、费用、
+找零、确认状态与复跑命令）。
 
 发送器相关配置（均有默认值）：
 

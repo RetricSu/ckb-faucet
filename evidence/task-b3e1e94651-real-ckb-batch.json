@@ -1,0 +1,81 @@
+{
+  "task": "task_b3e1e94651 接入原生 CKB 真实发放（真实 Pudge CKB 模式试发）",
+  "date": "2026-12-10",
+  "chain": "ckb_testnet (Pudge)",
+  "rpc": "https://testnet.ckb.dev",
+  "indexer": "https://testnet.ckb.dev/indexer",
+  "sdk": "ckb-sdk 5.1 / ckb-types 1.x（faucet 实模式适配器 faucet/src/pudge.rs）",
+  "hot_wallet_address": "ckt1qyqzqymsx02lqjyj2tw8lp5sszkp8axqys8sg4qwut",
+  "secrets": {
+    "location": "工作区 .secrets/（0600，gitignored，未打印、未提交）",
+    "files": [".secrets/task-b3e1e94651.toml", ".secrets/faucet-pudge.json", ".secrets/offckb-deposit.log"]
+  },
+  "funding": {
+    "steps": [
+      {
+        "source": "offckb deposit --network testnet <热钱包> 10000",
+        "result": "公开水龙头领取成功（HTTP 200），经 offckb 随机中转地址自动转入",
+        "intermediate_address": "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqvuxg2uzmmzf8ktzdd7njxk93xl6upmhnsh887dw",
+        "landing_tx_hash": "0x488a4cea9defc821269b7c16b85b7d0fd910fa419206e2403fb2057b66530c99",
+        "landing_outpoint": "0xb6652e604b89b4662c84f616eb75488ef92b00b7162738545f96907cf9192019:0",
+        "amount_ckb": 9999.999,
+        "note": "offckb 打印的临时中转私钥只留存于 .secrets/offckb-deposit.log（0600），此处脱敏"
+      },
+      {
+        "source": "https://faucet.nervos.org/ 正常领取流程（POST /claim_events，10,000 CKB 档）",
+        "claim_event_id": "708962",
+        "tx_hash": "0x12cef36127c203486b6b2a951700d7838e92d758e02febb21702f46fdb23126a",
+        "tx_status": "committed",
+        "outpoint": "0x12cef36127c203486b6b2a951700d7838e92d758e02febb21702f46fdb23126a:0",
+        "amount_ckb": 10000.0,
+        "fee_ckb": 0.00000464
+      }
+    ],
+    "wallet_total_before_batch_ckb": 19999.999
+  },
+  "real_batch": {
+    "delivery_path": "faucet 服务以 --real-ckb 运行，经现有 POST /api/claims 入队，发送器自动组批、签名、广播",
+    "claim_request_ids": ["task-b3e1e94651-r1"],
+    "claim_id": 1,
+    "recipient_address": "ckt1qyqz0sgu6r3kn9tascuqtcwwtmk8fkaeckfslnz30q",
+    "recipient_lock_args": "0x27c11cd0e369957d863805e1ce5eec74dbb9c593",
+    "tx_hash": "0x15be07d7ae3e21ea521963a28a25d7958e9a01478bc36b4c096cfeb094b263e0",
+    "tx_status": "committed",
+    "confirmed_block": 23338880,
+    "submitted_at_unix": 1796887042,
+    "inputs": [
+      {"outpoint": "0xb6652e604b89b4662c84f616eb75488ef92b00b7162738545f96907cf9192019:0", "capacity_ckb": 9999.999},
+      {"outpoint": "0x12cef36127c203486b6b2a951700d7838e92d758e02febb21702f46fdb23126a:0", "capacity_ckb": 10000.0}
+    ],
+    "input_total_ckb": 19999.999,
+    "outputs": [
+      {"role": "recipient", "lock_args": "0x27c11cd0e369957d863805e1ce5eec74dbb9c593", "capacity_ckb": 10000.0},
+      {"role": "change", "lock_args": "0x20137033d5f0489252dc7f869080ac13f4c0240f", "capacity_ckb": 9999.99898488}
+    ],
+    "fee_shannons": 1512,
+    "fee_ckb": 0.00001512,
+    "fee_invariant": "19999.999 - 10000.0 - 9999.99898488 = 0.00001512 CKB = 1512 shannons（节点 RPC 独立复核一致）",
+    "tx_bytes_signed": 512,
+    "cycles_onchain": 1642163,
+    "onchain_recipient_cell": "0x15be07d7ae3e21ea521963a28a25d7958e9a01478bc36b4c096cfeb094b263e0:0 (10,000 CKB, live)",
+    "onchain_change_cell": "0x15be07d7ae3e21ea521963a28a25d7958e9a01478bc36b4c096cfeb094b263e0:1 (9,999.99898488 CKB, live)"
+  },
+  "second_claim_limitation": {
+    "claim_request_id": "task-b3e1e94651-r2",
+    "claim_id": 2,
+    "status": "queued（余额不足以再覆盖一笔 10,000 CKB + 费用 + 找零，发送器按前缀资金量安全停在单笔）",
+    "note": "一次领取名义 10,000 CKB；钱包合计 19,999.999 CKB，只够安全发放一笔最低档申请。任务要求允许此时交付并说明限制。"
+  },
+  "isolation_checks": {
+    "cwbtc_claim_via_api": "拒绝：503 asset_unavailable（实模式不收 cWBTC 申请，更不会标为链上发放）",
+    "mode_guard": "数据库 meta.sender_mode=pudge-ckb-real；含 mock 库存或已标 mock 的库拒绝启动实模式",
+    "pudge_gate": "启动与每次广播前均校验 chain=ckb_testnet 与创世哈希 0x10639e08…3f9606"
+  },
+  "rerun_commands": [
+    "cd faucet && cargo build",
+    "faucet --real-ckb --db <独立非 mock 库> --addr 127.0.0.1:13000 --pudge-secrets ../.secrets/faucet-pudge.json --sender-poll-ms 5000",
+    "curl -X POST http://127.0.0.1:13000/api/claims -H 'content-type: application/json' -d '{\"asset\":\"ckb\",\"address\":\"<ckt1 收款>\",\"amount\":10000,\"request_id\":\"<唯一 id>\"}'",
+    "curl http://127.0.0.1:13000/api/claims/<id>  # queued -> batched -> broadcast -> confirmed",
+    "链上复核：get_transaction 0x15be07d7…63e0（输入/输出/费用与本文件一致）"
+  ]
+}

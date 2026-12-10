@@ -1,0 +1,724 @@
+//! Targeted tests for the real Pudge CKB adapter (task 接入原生 CKB 真实
+//! 发放). Covers, without touching a real node:
+//!   * sender mode guard: mock database can never be reused for real mode;
+//!   * Pudge gating: a wrong network name or genesis hash refuses startup;
+//!   * secrets injection: permission check, address/key match, no key leakage;
+//!   * recipient output validation (capacity vs occupied capacity, CKB only);
+//!   * node RPC -> RpcOutcome mapping (rejection vs unclear vs duplicate vs
+//!     not-found), including the pre-broadcast gate mapping;
+//!   * real-mode CKB/cWBTC isolation at intake and in the sender loop;
+//!   * persistence-before-broadcast and same-bytes replay without double
+//!     occupancy, through the engine-agnostic sender state machine;
+//!   * /api/config exposes the mode for the claim page.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{Request, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+use faucet::address::{LockScript, SIGHASH_CODE_HASH};
+use faucet::engine::{BuiltTx, EngineError, OccupiedInput, TxEngine};
+use faucet::pudge::{
+    fee_for_weight, load_secrets, map_gate_error, map_send_result, map_status_result,
+    recipient_outputs, tx_weight, PudgeEngine, PudgeError, CKB_SHANNONS, FEE_MARGIN_SHANNONS,
+};
+use faucet::routes::router;
+use faucet::sender::{MockNode, RpcOutcome, Sender, SenderConfig};
+use faucet::{
+    claim_sender_mode, connect, ClaimRow, FaucetState, QuotaConfig, ServiceMode,
+    SENDER_MODE_MOCK, SENDER_MODE_PUDGE_REAL,
+};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use ckb_types::prelude::Unpack;
+
+const T0: i64 = 1_796_054_400;
+
+fn temp_db(name: &str) -> String {
+    let path = std::env::temp_dir().join(format!(
+        "faucet-pudge-{name}-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    path.to_string_lossy().into_owned()
+}
+
+async fn test_state(db: &str, mode: ServiceMode) -> Arc<FaucetState> {
+    let clock = Arc::new(AtomicI64::new(T0));
+    Arc::new(FaucetState {
+        pool: connect(db).await.unwrap(),
+        now: {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        },
+        quotas: QuotaConfig::default(),
+        mode,
+    })
+}
+
+fn claim_row(id: i64, asset: &str, amount_base: i64, args: &[u8; 20]) -> ClaimRow {
+    ClaimRow {
+        id,
+        asset: asset.to_string(),
+        request_id: format!("req-{id}"),
+        address: LockScript::short_address(args),
+        lock_code_hash: SIGHASH_CODE_HASH.to_vec(),
+        lock_hash_type: 1,
+        lock_args: args.to_vec(),
+        amount_base,
+        source_ip: "192.0.2.1".to_string(),
+        status: "queued".to_string(),
+        created_at: T0,
+        batch_id: None,
+    }
+}
+
+fn sender_cfg() -> SenderConfig {
+    SenderConfig {
+        max_recipients: 100,
+        poll_interval: std::time::Duration::from_millis(50),
+        confirm_after: std::time::Duration::ZERO,
+        replay_base: std::time::Duration::from_secs(2),
+        replay_max: std::time::Duration::from_secs(10),
+    }
+}
+
+async fn count(state: &FaucetState, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(&state.pool).await.unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Sender mode guard
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn mode_guard_refuses_mock_real_mixing() {
+    let db = temp_db("guard-mix");
+    let state = test_state(&db, ServiceMode::Mock).await;
+    // Same mode claim is idempotent.
+    claim_sender_mode(&state.pool, SENDER_MODE_MOCK).await.unwrap();
+    claim_sender_mode(&state.pool, SENDER_MODE_MOCK).await.unwrap();
+    // A real sender must refuse a mock database.
+    let err = claim_sender_mode(&state.pool, SENDER_MODE_PUDGE_REAL)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("conflict"),
+        "unexpected error: {err}"
+    );
+    std::fs::remove_file(&db).ok();
+
+    // Mock inventory in the database refuses real mode even without a marker.
+    let db = temp_db("guard-inventory");
+    let state = test_state(&db, ServiceMode::Mock).await;
+    faucet::mock_engine::seed_mock_inputs(&state, "guard", 2, 0)
+        .await
+        .unwrap();
+    let err = claim_sender_mode(&state.pool, SENDER_MODE_PUDGE_REAL)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("mock input inventory"),
+        "unexpected error: {err}"
+    );
+    // And once claimed for real, the mock sender refuses it too.
+    let db = temp_db("guard-reverse");
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    claim_sender_mode(&state.pool, SENDER_MODE_PUDGE_REAL)
+        .await
+        .unwrap();
+    let err = claim_sender_mode(&state.pool, SENDER_MODE_MOCK).await.unwrap_err();
+    assert!(err.to_string().contains("conflict"), "unexpected error: {err}");
+    std::fs::remove_file(&db).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Secrets file injection
+// ---------------------------------------------------------------------------
+
+fn write_secrets(dir: &std::path::Path, name: &str, mode: u32, body: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    path
+}
+
+#[test]
+fn secrets_require_restricted_permissions_and_match() {
+    let dir = std::env::temp_dir().join(format!("faucet-pudge-secrets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key_hex = "42".repeat(32);
+    let body = format!(r#"{{"private_key": "0x{key_hex}", "address": ""}}"#);
+
+    // Group-readable file: refused, and the error never contains the key.
+    let loose = write_secrets(&dir, "loose.json", 0o644, &body);
+    let err = load_secrets(&loose).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("chmod 600"), "unexpected: {msg}");
+    assert!(!msg.contains(&key_hex), "key leaked into error: {msg}");
+
+    // 0600 but address mismatch: refused.
+    let mismatched = write_secrets(
+        &dir,
+        "mismatched.json",
+        0o600,
+        r#"{"private_key": "0x4242424242424242424242424242424242424242424242424242424242424242", "address": "ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz"}"#,
+    );
+    let err = load_secrets(&mismatched).unwrap_err();
+    assert!(err.to_string().contains("does not match"), "unexpected: {err}");
+
+    // 0600 with matching derived address (empty = derive): accepted, and the
+    // loaded struct exposes only the address.
+    let ok = write_secrets(&dir, "ok.json", 0o600, &body);
+    let secrets = load_secrets(&ok).unwrap();
+    assert!(secrets.address.starts_with("ckt1"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Recipient output validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn recipient_outputs_validate_capacity_and_asset() {
+    let good = claim_row(1, "ckb", 10_000, &[0x11; 20]);
+    let outs = recipient_outputs(&[good]).unwrap();
+    assert_eq!(outs.len(), 1);
+    let cap: u64 = outs[0].capacity().unpack();
+    assert_eq!(cap, 10_000 * CKB_SHANNONS);
+
+    // Below the secp256k1 output occupied capacity (61 CKB): rejected.
+    let tiny = claim_row(2, "ckb", 10, &[0x22; 20]);
+    let err = recipient_outputs(&[tiny]).unwrap_err();
+    assert!(err.to_string().contains("occupied capacity"), "unexpected: {err}");
+
+    // Real mode sends CKB only.
+    let cwbtc = claim_row(3, "cwbtc", 100, &[0x33; 20]);
+    let err = recipient_outputs(&[cwbtc]).unwrap_err();
+    assert!(err.to_string().contains("CKB only"), "unexpected: {err}");
+}
+
+// ---------------------------------------------------------------------------
+// Pudge gating against a scripted JSON-RPC endpoint
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct StubChain {
+    name: String,
+    genesis: String,
+}
+
+async fn rpc_server(chain: StubChain) -> (String, tokio::task::JoinHandle<()>) {
+    async fn handler(State(chain): State<StubChain>, Json(req): Json<Value>) -> Json<Value> {
+        let result = match req["method"].as_str().unwrap_or("") {
+            "get_blockchain_info" => json!({
+                "chain": chain.name,
+                "alerts": [],
+                "difficulty": "0x1",
+                "epoch": "0x1",
+                "is_initial_block_download": false,
+                "median_time": "0x1"
+            }),
+            "get_block_hash" => json!(chain.genesis),
+            other => json!({"error": format!("unexpected method {other}")}),
+        };
+        Json(json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": result}))
+    }
+    let app = Router::new().route("/", post(handler)).with_state(chain);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn pudge_gate_rejects_wrong_network_and_wrong_genesis() {
+    // Wrong chain name.
+    let (url, h) = rpc_server(StubChain {
+        name: "ckb".to_string(),
+        genesis: faucet::pudge::PUDGE_GENESIS_HASH.to_string(),
+    })
+    .await;
+    let cfg = faucet::pudge::PudgeConfig {
+        rpc: url.clone(),
+        indexer: url.clone(),
+        ..Default::default()
+    };
+    // Blocking RPC client: run the connect off the async executor.
+    let err = tokio::task::spawn_blocking(move || PudgeEngine::connect(&cfg))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, PudgeError::NetworkMismatch { .. }), "unexpected: {err}");
+    h.abort();
+
+    // Right name, wrong genesis hash.
+    let (url, h) = rpc_server(StubChain {
+        name: faucet::pudge::PUDGE_CHAIN_NAME.to_string(),
+        genesis: "0x0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+    })
+    .await;
+    let cfg = faucet::pudge::PudgeConfig {
+        rpc: url.clone(),
+        indexer: url,
+        ..Default::default()
+    };
+    let err = tokio::task::spawn_blocking(move || PudgeEngine::connect(&cfg))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, PudgeError::GenesisMismatch { .. }), "unexpected: {err}");
+    h.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Node RPC outcome mapping
+// ---------------------------------------------------------------------------
+
+#[test]
+fn send_result_mapping() {
+    use ckb_types::H256;
+    let hash = H256::from([0xabu8; 32]);
+    let hash_hex = format!("0x{}", "ab".repeat(32));
+
+    // Accepted only when the node returns the exact persisted hash.
+    assert_eq!(
+        map_send_result(Ok(hash), &hash_hex),
+        RpcOutcome::Accepted
+    );
+    let other = format!("0x{}", "cd".repeat(32));
+    assert!(matches!(
+        map_send_result(Ok(H256::from([0xcdu8; 32])), &hash_hex),
+        RpcOutcome::Rejected(_)
+    ));
+    let _ = other;
+
+    // Duplicate / already known = submitted.
+    let dup = Err(ckb_sdk::rpc::RpcError::Rpc(jsonrpc_core::Error {
+        code: jsonrpc_core::ErrorCode::ServerError(-1102),
+        message: "Duplicate(0xab)".to_string(),
+        data: None,
+    }));
+    assert_eq!(map_send_result(dup, &hash_hex), RpcOutcome::Accepted);
+
+    // Definite JSON-RPC rejection.
+    let rej = Err(ckb_sdk::rpc::RpcError::Rpc(jsonrpc_core::Error {
+        code: jsonrpc_core::ErrorCode::ServerError(-1107),
+        message: "MalformedTx".to_string(),
+        data: None,
+    }));
+    assert!(matches!(map_send_result(rej, &hash_hex), RpcOutcome::Rejected(_)));
+
+    // Transport failure = unclear.
+    let transport: Result<H256, ckb_sdk::rpc::RpcError> =
+        Err(ckb_sdk::rpc::RpcError::Other(anyhow_like()));
+    assert!(matches!(map_send_result(transport, &hash_hex), RpcOutcome::Unclear(_)));
+}
+
+fn anyhow_like() -> anyhow::Error {
+    // Build a transport-style error without a real HTTP stack.
+    anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::TimedOut, "mock timeout"))
+}
+
+#[test]
+fn status_result_mapping() {
+    use ckb_jsonrpc_types as json;
+    use ckb_types::H256;
+    let committed = json::TransactionWithStatusResponse {
+        transaction: None,
+        cycles: None,
+        time_added_to_pool: None,
+        tx_status: json::TxStatus::committed(
+            100u64.into(),
+            H256::from([0u8; 32]),
+            0u32.into(),
+        ),
+        fee: None,
+        min_replace_fee: None,
+    };
+    assert_eq!(
+        map_status_result(Ok(Some(committed))),
+        RpcOutcome::Confirmed
+    );
+    let pending = json::TransactionWithStatusResponse {
+        tx_status: json::TxStatus::pending(),
+        ..status_template()
+    };
+    assert_eq!(map_status_result(Ok(Some(pending))), RpcOutcome::Accepted);
+    // Definitively unknown to the node: replayable not-found.
+    assert!(matches!(
+        map_status_result(Ok(None)),
+        RpcOutcome::NotFound(_)
+    ));
+    let transport: Result<Option<json::TransactionWithStatusResponse>, ckb_sdk::rpc::RpcError> =
+        Err(ckb_sdk::rpc::RpcError::Other(anyhow_like()));
+    assert!(matches!(map_status_result(transport), RpcOutcome::Unclear(_)));
+}
+
+fn status_template() -> ckb_jsonrpc_types::TransactionWithStatusResponse {
+    ckb_jsonrpc_types::TransactionWithStatusResponse {
+        transaction: None,
+        cycles: None,
+        time_added_to_pool: None,
+        tx_status: ckb_jsonrpc_types::TxStatus::unknown(),
+        fee: None,
+        min_replace_fee: None,
+    }
+}
+
+#[test]
+fn gate_error_mapping() {
+    let mismatch = PudgeError::NetworkMismatch {
+        reported: "ckb".to_string(),
+    };
+    assert!(matches!(map_gate_error(&mismatch), RpcOutcome::Rejected(_)));
+    let down = PudgeError::NodeUnavailable("timeout".to_string());
+    assert!(matches!(map_gate_error(&down), RpcOutcome::Unclear(_)));
+}
+
+#[test]
+fn fee_math_sanity() {
+    assert_eq!(tx_weight(569, 1_641_862), 569);
+    assert_eq!(fee_for_weight(569) + FEE_MARGIN_SHANNONS, 1_569);
+}
+
+// ---------------------------------------------------------------------------
+// Real-mode CKB/cWBTC isolation + sender persistence boundaries
+// ---------------------------------------------------------------------------
+
+async fn post_claim(app: &Router, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/claims")
+        .header("content-type", "application/json")
+        .extension(ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 0)))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn real_mode_rejects_cwbtc_intake_and_discloses_mode() {
+    let db = temp_db("real-intake");
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    let app = router(state.clone());
+
+    let cfg: Router = app.clone();
+    let req = Request::builder()
+        .uri("/api/config")
+        .body(Body::empty())
+        .unwrap();
+    let resp = cfg.oneshot(req).await.unwrap();
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["mode"], "pudge-real");
+    assert_eq!(body["network"], "ckb_testnet");
+    assert!(body["explorer"].as_str().unwrap().contains("explorer"));
+
+    // CKB claim accepted...
+    let addr = LockScript::short_address(&[0x51; 20]);
+    let (s, b) = post_claim(&app, ckb_req("rc-1", &addr, 10_000)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // ...cWBTC claim refused with a clear service-mode error.
+    let (s, b) = post_claim(&app, cwbtc_req("rc-2", &addr)).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(b["error"], "asset_unavailable");
+    std::fs::remove_file(&db).ok();
+}
+
+fn ckb_req(request_id: &str, address: &str, amount: i64) -> Value {
+    json!({"asset": "ckb", "address": address, "amount": amount, "request_id": request_id})
+}
+
+fn cwbtc_req(request_id: &str, address: &str) -> Value {
+    json!({"asset": "cwbtc", "address": address, "amount": 100, "request_id": request_id})
+}
+
+/// Engine that supports CKB only, like the real Pudge engine. By default it
+/// claims exactly the claims the sender offers; `raw` returns the scripted
+/// BuiltTx unchanged (to simulate persistence races).
+struct CkbOnlyEngine {
+    built: BuiltTx,
+    raw: bool,
+}
+
+impl TxEngine for CkbOnlyEngine {
+    fn supports(&self, asset: faucet::Asset) -> bool {
+        asset == faucet::Asset::Ckb
+    }
+
+    fn build_tx<'a>(
+        &'a self,
+        _state: &'a FaucetState,
+        claims: &'a [ClaimRow],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<BuiltTx>, EngineError>> + Send + 'a>,
+    > {
+        let mut built = self.built.clone();
+        if !self.raw {
+            built.claim_ids = claims.iter().map(|c| c.id).collect();
+        }
+        Box::pin(async move { Ok(Some(built)) })
+    }
+}
+
+fn fake_built_tx(n_inputs: usize) -> BuiltTx {
+    let inputs: Vec<OccupiedInput> = (0..n_inputs)
+        .map(|i| OccupiedInput {
+            tx_hash: vec![i as u8 + 1; 32],
+            output_index: 0,
+        })
+        .collect();
+    BuiltTx {
+        claim_ids: vec![],
+        tx_hash: format!("0x{}", "ef".repeat(32)),
+        tx_hex: vec![0xde, 0xad, 0xbe, 0xef],
+        inputs,
+    }
+}
+
+/// Node fixture: records every send, scripts both the send outcome and the
+/// status outcome for hashes it has seen.
+struct CountingNode {
+    sent: Mutex<Vec<(String, Vec<u8>)>>,
+    send_outcome: Mutex<RpcOutcome>,
+    status_of_known: Mutex<RpcOutcome>,
+}
+
+impl CountingNode {
+    fn new(send_outcome: RpcOutcome, status_of_known: RpcOutcome) -> Self {
+        Self {
+            sent: Mutex::new(Vec::new()),
+            send_outcome: Mutex::new(send_outcome),
+            status_of_known: Mutex::new(status_of_known),
+        }
+    }
+    fn send_count(&self) -> usize {
+        self.sent.lock().unwrap().len()
+    }
+    fn sent_bytes(&self) -> Vec<Vec<u8>> {
+        self.sent.lock().unwrap().iter().map(|(_, b)| b.clone()).collect()
+    }
+}
+
+impl MockNode for CountingNode {
+    fn send_transaction(&self, tx_hash: &str, tx_hex: &[u8]) -> RpcOutcome {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((tx_hash.to_string(), tx_hex.to_vec()));
+        self.send_outcome.lock().unwrap().clone()
+    }
+    fn tx_status(&self, tx_hash: &str) -> RpcOutcome {
+        let known = self
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(h, _)| h == tx_hash);
+        if known {
+            return self.status_of_known.lock().unwrap().clone();
+        }
+        RpcOutcome::NotFound("never sent".into())
+    }
+}
+
+#[tokio::test]
+async fn real_mode_sender_never_batches_cwbtc() {
+    let db = temp_db("real-isolate");
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    let app = router(state.clone());
+
+    let ckb_addr = LockScript::short_address(&[0x61; 20]);
+    let cwbtc_addr = LockScript::short_address(&[0x62; 20]);
+    let (_, b1) = post_claim(&app, ckb_req("iso-1", &ckb_addr, 10_000)).await;
+    let (_, b2) = post_claim(&app, cwbtc_req("iso-2", &cwbtc_addr)).await;
+    assert_eq!(b2["error"], "asset_unavailable", "cwbtc should fail at intake, got {b2}");
+
+    let node = Arc::new(CountingNode::new(
+        RpcOutcome::Accepted,
+        RpcOutcome::NotFound("unknown".into()),
+    ));
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(CkbOnlyEngine {
+            built: fake_built_tx(2),
+            raw: false,
+        }),
+        sender_cfg(),
+    );
+    let report = sender.tick().await.unwrap();
+    assert_eq!(report.batches_created, 1);
+    // cWBTC was refused at intake: no cWBTC claim exists, and no cWBTC batch
+    // can ever be marked on-chain in this mode.
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM claims WHERE asset = 'cwbtc'").await,
+        0,
+        "cwbtc intake is rejected in real mode"
+    );
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM batches WHERE asset = 'cwbtc'").await,
+        0
+    );
+    let claim_id = b1["id"].as_i64().unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM claims WHERE id = ?")
+        .bind(claim_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "broadcast", "CKB claim broadcast by the real-path sender");
+    std::fs::remove_file(&db).ok();
+}
+
+#[tokio::test]
+async fn persist_before_broadcast_and_replay_without_double_occupancy() {
+    let db = temp_db("real-persist");
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state = Arc::new(FaucetState {
+        pool: connect(&db).await.unwrap(),
+        now: {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        },
+        quotas: QuotaConfig::default(),
+        mode: ServiceMode::PudgeReal,
+    });
+    let app = router(state.clone());
+    let addr = LockScript::short_address(&[0x71; 20]);
+    let (_, b) = post_claim(&app, ckb_req("pp-1", &addr, 10_000)).await;
+    let claim_id = b["id"].as_i64().unwrap();
+
+    // Node loses the send response (unclear): the batch must already be
+    // fully persisted (tx, hash, membership, occupancy) before any outcome.
+    let node = Arc::new(CountingNode::new(
+        RpcOutcome::Unclear("timeout".into()),
+        RpcOutcome::Unclear("timeout".into()),
+    ));
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(CkbOnlyEngine {
+            built: fake_built_tx(2),
+            raw: false,
+        }),
+        sender_cfg(),
+    );
+    let r = sender.tick().await.unwrap();
+    assert_eq!(r.batches_created, 1);
+    assert_eq!(node.send_count(), 1, "exactly one send attempt");
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM batches WHERE status = 'batched'").await,
+        1,
+        "batch persisted before/without a clear send outcome"
+    );
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM input_occupancies").await,
+        2,
+        "every input occupied exactly once"
+    );
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM claims WHERE status = 'batched'").await,
+        1
+    );
+    // Persisted bytes are the exact bytes the node saw.
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT tx_hex FROM batches")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(node.sent_bytes()[0], stored);
+
+    // A status timeout on the next tick keeps everything untouched: no
+    // resend, no state change (architecture §6).
+    let r1b = sender.tick().await.unwrap();
+    assert_eq!(r1b.replays, 0);
+    assert_eq!(node.send_count(), 1, "status timeout never grounds a resend");
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM batches WHERE status = 'batched'").await,
+        1
+    );
+
+    // The node definitively has no such hash -> spaced replay of the SAME
+    // bytes once the backoff has elapsed.
+    *node.status_of_known.lock().unwrap() = RpcOutcome::NotFound("gone".into());
+    *node.send_outcome.lock().unwrap() = RpcOutcome::Accepted;
+    clock.store(T0 + 100, Ordering::SeqCst); // backoff elapsed
+    let r2 = sender.tick().await.unwrap();
+    assert_eq!(r2.replays, 1);
+    assert_eq!(node.send_count(), 2);
+    assert_eq!(node.sent_bytes()[1], stored, "replay sends the same persisted bytes");
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM input_occupancies").await,
+        2,
+        "no double occupancy after replay"
+    );
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM batches").await,
+        1,
+        "no replacement batch"
+    );
+
+    // The node now confirms -> the batch advances on the real confirmation signal.
+    *node.status_of_known.lock().unwrap() = RpcOutcome::Confirmed;
+    let r3 = sender.tick().await.unwrap();
+    assert_eq!(r3.batches_confirmed, 1);
+    let status: String = sqlx::query_scalar("SELECT status FROM claims WHERE id = ?")
+        .bind(claim_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "confirmed");
+    std::fs::remove_file(&db).ok();
+}
+
+#[tokio::test]
+async fn failed_persistence_never_broadcasts() {
+    let db = temp_db("real-race");
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    let app = router(state.clone());
+    let addr = LockScript::short_address(&[0x81; 20]);
+    post_claim(&app, ckb_req("race-1", &addr, 10_000)).await;
+
+    // Engine claims a member id that is not queued: the persist transaction
+    // aborts whole, and the node must never see a send.
+    let mut built = fake_built_tx(1);
+    built.claim_ids = vec![999_999];
+    let node = Arc::new(CountingNode::new(
+        RpcOutcome::Accepted,
+        RpcOutcome::NotFound("unknown".into()),
+    ));
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(CkbOnlyEngine { built, raw: true }),
+        sender_cfg(),
+    );
+    let r = sender.tick().await.unwrap();
+    assert_eq!(r.batches_created, 0);
+    assert_eq!(node.send_count(), 0, "no broadcast without persistence");
+    assert_eq!(count(&state, "SELECT COUNT(*) FROM batches").await, 0);
+    assert_eq!(count(&state, "SELECT COUNT(*) FROM input_occupancies").await, 0);
+    std::fs::remove_file(&db).ok();
+}
