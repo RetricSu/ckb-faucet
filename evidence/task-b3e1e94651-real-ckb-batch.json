@@ -16,8 +16,11 @@
         "source": "offckb deposit --network testnet <热钱包> 10000",
         "result": "公开水龙头领取成功（HTTP 200），经 offckb 随机中转地址自动转入",
         "intermediate_address": "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqvuxg2uzmmzf8ktzdd7njxk93xl6upmhnsh887dw",
-        "landing_tx_hash": "0x488a4cea9defc821269b7c16b85b7d0fd910fa419206e2403fb2057b66530c99",
+        "intermediate_claim_tx_hash": "0x488a4cea9defc821269b7c16b85b7d0fd910fa419206e2403fb2057b66530c99",
+        "intermediate_claim_note": "0x488a…0c99 是水龙头发给中转地址的领取交易，不是到账本热钱包的交易",
+        "landing_tx_hash": "0xb6652e604b89b4662c84f616eb75488ef92b00b7162738545f96907cf9192019",
         "landing_outpoint": "0xb6652e604b89b4662c84f616eb75488ef92b00b7162738545f96907cf9192019:0",
+        "landing_note": "0xb665…2019 是 offckb 中转私钥签名、把 9,999.999 CKB 发到本热钱包的实际到账交易",
         "amount_ckb": 9999.999,
         "note": "offckb 打印的临时中转私钥只留存于 .secrets/offckb-deposit.log（0600），此处脱敏"
       },

@@ -924,7 +924,14 @@ async fn definite_rejection_and_input_conflict_are_terminal() {
                 .fetch_one(&state.pool)
                 .await
                 .unwrap();
-        assert_eq!(kept, reason, "{name}: reason preserved verbatim");
+        // The original rejection reason is preserved verbatim at the head,
+        // followed by the hash re-check evidence that authorized going
+        // terminal (rejection classification re-queries before terminal).
+        assert!(kept.starts_with(reason), "{name}: reason preserved: {kept}");
+        assert!(
+            kept.contains("re-check"),
+            "{name}: terminal rejection records the re-check evidence: {kept}"
+        );
 
         // --- restart against a HEALTHY node, backoff long elapsed
         drop(sender);

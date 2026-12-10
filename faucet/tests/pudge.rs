@@ -324,13 +324,24 @@ fn send_result_mapping() {
     ));
     let _ = other;
 
-    // Duplicate / already known = submitted.
+    // EXACT duplicate-pool semantics = submitted (node already holds the
+    // identical bytes)...
+    let pool_dup = Err(ckb_sdk::rpc::RpcError::Rpc(jsonrpc_core::Error {
+        code: jsonrpc_core::ErrorCode::ServerError(-1102),
+        message: "Transaction(0xabab) already exists in transaction_pool".to_string(),
+        data: None,
+    }));
+    assert_eq!(map_send_result(pool_dup, &hash_hex), RpcOutcome::Accepted);
+
+    // ...while a merely "Duplicate"-containing error is ambiguous: unclear,
+    // so the sender reconciles by the persisted hash instead of assuming
+    // the node knows the tx (Manager review).
     let dup = Err(ckb_sdk::rpc::RpcError::Rpc(jsonrpc_core::Error {
         code: jsonrpc_core::ErrorCode::ServerError(-1102),
         message: "Duplicate(0xab)".to_string(),
         data: None,
     }));
-    assert_eq!(map_send_result(dup, &hash_hex), RpcOutcome::Accepted);
+    assert!(matches!(map_send_result(dup, &hash_hex), RpcOutcome::Unclear(_)));
 
     // Definite JSON-RPC rejection.
     let rej = Err(ckb_sdk::rpc::RpcError::Rpc(jsonrpc_core::Error {
@@ -766,6 +777,112 @@ async fn rejection_of_already_committed_tx_confirms_instead() {
             .is_none(),
         "no terminal rejection marker on a landed tx"
     );
+    std::fs::remove_file(&db).ok();
+}
+
+#[tokio::test]
+async fn rejection_with_tx_pending_in_pool_adopts_broadcast() {
+    // Node rejected the SEND but the re-check shows the tx pending in its
+    // pool (racy admission): adopt broadcast and keep tracking — never
+    // mark the claims failed (Manager review).
+    let db = temp_db("real-f1b");
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    let app = router(state.clone());
+    let addr = LockScript::short_address(&[0x92; 20]);
+    let (_, b) = post_claim(&app, ckb_req("f1b-1", &addr, 10_000)).await;
+    let claim_id = b["id"].as_i64().unwrap();
+
+    let node = Arc::new(CountingNode::new(
+        RpcOutcome::Rejected("PoolRejectedRBF".into()),
+        RpcOutcome::Accepted,
+    ));
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(CkbOnlyEngine {
+            built: fake_built_tx(1),
+            raw: false,
+        }),
+        sender_cfg(),
+    );
+    let r = sender.tick().await.unwrap();
+    assert_eq!(r.batches_rejected, 0);
+    assert_eq!(r.batches_broadcast, 1, "pending-in-pool tx adopted as broadcast");
+    let status: String = sqlx::query_scalar("SELECT status FROM claims WHERE id = ?")
+        .bind(claim_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "broadcast");
+    let hash: String = sqlx::query_scalar("SELECT tx_hash FROM batches")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(hash, fake_built_tx(1).tx_hash, "original hash preserved");
+    std::fs::remove_file(&db).ok();
+}
+
+#[tokio::test]
+async fn rejection_with_unclear_recheck_keeps_state_and_occupancy() {
+    // Node rejected the send, but the hash re-check is unclear (timeout):
+    // keep the batch state, the original hash and the occupancy, and only
+    // record the outcome for manual review — no terminal rejection
+    // (Manager review).
+    let db = temp_db("real-f1c");
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    let app = router(state.clone());
+    let addr = LockScript::short_address(&[0x93; 20]);
+    let (_, b) = post_claim(&app, ckb_req("f1c-1", &addr, 10_000)).await;
+    let claim_id = b["id"].as_i64().unwrap();
+
+    let node = Arc::new(CountingNode::new(
+        RpcOutcome::Rejected("PoolRejectedMalformed".into()),
+        RpcOutcome::Unclear("status timeout".into()),
+    ));
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(CkbOnlyEngine {
+            built: fake_built_tx(2),
+            raw: false,
+        }),
+        sender_cfg(),
+    );
+    let r = sender.tick().await.unwrap();
+    assert_eq!(r.batches_rejected, 0);
+    assert_eq!(r.batches_confirmed, 0);
+    assert_eq!(r.batches_broadcast, 0);
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM batches WHERE status = 'batched'").await,
+        1,
+        "batch keeps its pre-rejection state"
+    );
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM input_occupancies").await,
+        2,
+        "occupancy kept"
+    );
+    let outcome: String =
+        sqlx::query_scalar("SELECT last_rpc_outcome FROM batches")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(
+        outcome.contains("manual review"),
+        "outcome must note the rejected-but-unverified state: {outcome}"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM claims WHERE id = ?")
+        .bind(claim_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "batched", "claim not failed on an unverified rejection");
+    let rejected_at: Option<i64> =
+        sqlx::query_scalar("SELECT rejected_at FROM batches")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(rejected_at.is_none(), "no terminal marker while unverified");
     std::fs::remove_file(&db).ok();
 }
 

@@ -897,8 +897,14 @@ pub fn map_send_result(
         }
         Err(ckb_sdk::rpc::RpcError::Rpc(e)) => {
             let msg = e.message;
-            if msg.contains("Duplicate") || msg.contains("already") {
+            // Only the node's EXACT duplicate-pool semantics count as
+            // "already known"; any other error that merely happens to
+            // contain "Duplicate"/"already" stays unclear so the sender
+            // reconciles by the persisted hash instead (Manager review).
+            if msg.contains("already exists in transaction_pool") {
                 RpcOutcome::Accepted
+            } else if msg.contains("Duplicate") {
+                RpcOutcome::Unclear(format!("ambiguous duplicate-class error: {msg}"))
             } else {
                 RpcOutcome::Rejected(format!("node rejected: {msg}"))
             }

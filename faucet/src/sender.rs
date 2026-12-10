@@ -263,7 +263,7 @@ impl Sender {
                     }
                 }
                 RpcOutcome::Rejected(reason) => {
-                    self.reject_or_confirm(&b, &reason, report).await?;
+                    self.classify_rejection(&b, &reason, report).await?;
                 }
                 RpcOutcome::NotFound(why) => {
                     // The one signal that permits replaying the persisted
@@ -324,7 +324,7 @@ impl Sender {
                 report.batches_confirmed += 1;
             }
             RpcOutcome::Rejected(reason) => {
-                self.reject_or_confirm(b, &reason, report).await?;
+                self.classify_rejection(b, &reason, report).await?;
             }
             RpcOutcome::Unclear(reason) => {
                 self.note_send(b.id, &format!("{why}; replay unclear: {reason}"))
@@ -339,12 +339,18 @@ impl Sender {
         Ok(())
     }
 
-    /// A definite rejection must never make an already-landed transaction
-    /// look failed: an input-conflict / `Dead(OutPoint)` rejection is exactly
-    /// what replaying an ALREADY-COMMITTED tx looks like to the node. Re-query
-    /// by the persisted hash first; only go terminal when the node
-    /// definitively does not hold the tx (review finding F1).
-    async fn reject_or_confirm(
+    /// A definite rejection must never make an already-landed (or still
+    /// pending) transaction look failed. An input-conflict / `Dead`
+    /// rejection is exactly what replaying an ALREADY-COMMITTED tx looks
+    /// like to the node. Re-query by the persisted hash and act on what is
+    /// verifiable (review findings F1 + Manager review):
+    ///   Confirmed          -> advance the whole batch;
+    ///   Accepted (pool)    -> adopt `broadcast` / keep tracking;
+    ///   Unclear (timeout)  -> keep state, hash and occupancy, note the
+    ///                         rejected-but-unverified outcome for review;
+    ///   NotFound (definite)-> only now go terminal with the reason kept.
+    /// The original hash, bytes and occupancy are never touched.
+    async fn classify_rejection(
         &self,
         b: &PendingBatch,
         reason: &str,
@@ -355,8 +361,43 @@ impl Sender {
                 self.confirm_batch(b.id).await?;
                 report.batches_confirmed += 1;
             }
-            _ => {
-                self.record_rejection(b.id, reason).await?;
+            RpcOutcome::Accepted => {
+                if b.status == "batched" {
+                    self.mark_broadcast(
+                        b.id,
+                        "rejected by node but re-check shows the tx in pool; adopted broadcast",
+                        false,
+                    )
+                    .await?;
+                    report.batches_broadcast += 1;
+                } else {
+                    self.note_outcome(
+                        b.id,
+                        "rejected by node but re-check shows the tx in pool; still tracking",
+                    )
+                    .await?;
+                }
+            }
+            RpcOutcome::Unclear(why) => {
+                self.note_outcome(
+                    b.id,
+                    &format!(
+                        "rejected by node ({reason}) but re-check unclear: {why}; \
+                         keeping state, hash and occupancy for manual review"
+                    ),
+                )
+                .await?;
+            }
+            RpcOutcome::NotFound(why) => {
+                self.record_rejection(b.id, &format!("{reason}; re-check not found: {why}"))
+                    .await?;
+                report.batches_rejected += 1;
+            }
+            // The status query itself reports the tx rejected: both signals
+            // agree, so this is a definite rejection.
+            RpcOutcome::Rejected(status_reason) => {
+                self.record_rejection(b.id, &format!("{reason}; re-check: {status_reason}"))
+                    .await?;
                 report.batches_rejected += 1;
             }
         }
@@ -572,21 +613,18 @@ impl Sender {
                 Ok(true)
             }
             RpcOutcome::Rejected(reason) => {
-                // First-send rejection of a freshly built batch: inputs were
-                // live moments ago, so this is a genuine conflict (or a
-                // concurrent writer on the same wallet) — still, re-check by
-                // hash before going terminal: an already-committed identical
-                // tx must never be marked failed (review finding F1).
-                match rpc_status(&self.node, &built.tx_hash).await {
-                    RpcOutcome::Confirmed => {
-                        self.confirm_batch(batch_id).await?;
-                        report.batches_confirmed += 1;
-                    }
-                    _ => {
-                        self.record_rejection(batch_id, &reason).await?;
-                        report.batches_rejected += 1;
-                    }
-                }
+                // Re-check by the persisted hash before anything terminal:
+                // an already-landed tx (or a racy pool rejection) must not
+                // mark paid claims failed (classify_rejection).
+                let pending = PendingBatch {
+                    id: batch_id,
+                    status: "batched".to_string(),
+                    tx_hash: built.tx_hash.clone(),
+                    tx_hex: built.tx_hex.clone(),
+                    send_attempts: 0,
+                    last_send_at: None,
+                };
+                self.classify_rejection(&pending, &reason, report).await?;
                 Ok(true)
             }
             // Unclear (timeout / unknown): keep tx_hash, membership and
