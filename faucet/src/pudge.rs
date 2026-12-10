@@ -224,7 +224,7 @@ pub fn load_secrets(path: &Path) -> Result<PudgeSecrets, PudgeError> {
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     s.as_bytes()
@@ -278,7 +278,7 @@ pub fn tx_weight(size: usize, cycles: u64) -> u64 {
 
 /// Fee for a weight at 1000 shannons/KW, rounded up to whole KWs.
 pub fn fee_for_weight(weight: u64) -> u64 {
-    ((weight * FEE_RATE_PER_KB + 999) / 1000) * 1000 / FEE_RATE_PER_KB
+    (weight * FEE_RATE_PER_KB).div_ceil(1000) * 1000 / FEE_RATE_PER_KB
 }
 
 fn provisional_fee() -> u64 {
@@ -310,7 +310,7 @@ fn sign_tx(tx: TransactionView, key: &SecretKey) -> Result<TransactionView, Pudg
         .lock(Some(Bytes::from(lock_bytes.to_vec())).pack())
         .build();
     let mut witnesses: Vec<packed::Bytes> = vec![signed_witness.as_bytes().pack()];
-    witnesses.extend(std::iter::repeat(Bytes::new().pack()).take(input_count - 1));
+    witnesses.extend(std::iter::repeat_n(Bytes::new().pack(), input_count - 1));
     Ok(tx
         .as_advanced_builder()
         .set_witnesses(witnesses)
@@ -481,7 +481,7 @@ impl PudgeInner {
                 }
                 let outpoint = OutPoint::new_builder()
                     .tx_hash(cell.out_point.tx_hash.pack())
-                    .index(cell.out_point.index.value() as u32)
+                    .index(cell.out_point.index.value())
                     .build();
                 if occupied.contains(&outpoint_id(&outpoint)) {
                     continue;
@@ -853,7 +853,7 @@ pub fn map_send_result(
 ) -> RpcOutcome {
     match result {
         Ok(returned) => {
-            let returned = format!("0x{}", hex_encode(&returned.as_bytes()));
+            let returned = format!("0x{}", hex_encode(returned.as_bytes()));
             if returned == expected_hash {
                 RpcOutcome::Accepted
             } else {

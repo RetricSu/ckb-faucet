@@ -203,8 +203,9 @@ pub type SubmitResult<T> = Result<T, SubmitError>;
 /// How the service runs (task 接入原生 CKB 真实发放). Drives intake
 /// restriction (real Pudge CKB mode takes CKB only), UI network labels and
 /// the database mode guard. Default is the local mock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ServiceMode {
+    #[default]
     Mock,
     PudgeReal,
 }
@@ -224,12 +225,6 @@ impl ServiceMode {
             ServiceMode::Mock => "local-mock",
             ServiceMode::PudgeReal => "ckb_testnet",
         }
-    }
-}
-
-impl Default for ServiceMode {
-    fn default() -> Self {
-        ServiceMode::Mock
     }
 }
 
@@ -589,12 +584,10 @@ pub enum ModeError {
 
 /// The sender mode marker stored in `meta`, if any.
 pub async fn sender_mode(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
-    Ok(
-        sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
-            .bind(META_SENDER_MODE)
-            .fetch_optional(pool)
-            .await?,
-    )
+    sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+        .bind(META_SENDER_MODE)
+        .fetch_optional(pool)
+        .await
 }
 
 /// Claim this database for `requested` sender mode, refusing any mix:
@@ -643,7 +636,7 @@ pub async fn claim_sender_mode(pool: &SqlitePool, requested: &str) -> Result<(),
         }
         Err(e) => {
             let _ = tx.rollback().await;
-            Err(e.into())
+            Err(e)
         }
     }
 }

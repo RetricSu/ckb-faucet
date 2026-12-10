@@ -1,8 +1,8 @@
 //! Batch sender state machine (docs/architecture.md §5/§6): batches queued
-//! claims per asset through a pluggable `TxEngine`, persists tx + membership
-//! + input occupancy BEFORE calling the node adapter (the call runs outside
-//! the write transaction), then drives claims through
-//! queued -> batched -> broadcast -> confirmed.
+//! claims per asset through a pluggable `TxEngine`, persists tx, membership
+//! and input occupancy BEFORE calling the node adapter (the call runs
+//! outside the write transaction), then drives claims through
+//! `queued -> batched -> broadcast -> confirmed`.
 //!
 //! Restart / broadcast-fault recovery: persisted batches in `batched` or
 //! `broadcast` are reconciled against the node by hash FIRST. Confirmed ->
