@@ -43,7 +43,7 @@ use ckb_jsonrpc_types as json;
 use ckb_sdk::{
     constants::SIGHASH_TYPE_HASH,
     rpc::{
-        ckb_indexer::{Order, ScriptType, SearchKey},
+        ckb_indexer::{Order, ScriptType, SearchKey, SearchMode},
         CkbRpcClient, IndexerRpcClient,
     },
     traits::DefaultCellDepResolver,
@@ -454,7 +454,7 @@ impl PudgeInner {
             let search_key = SearchKey {
                 script: json::Script::from(self.lock.clone()),
                 script_type: ScriptType::Lock,
-                script_search_mode: None,
+                script_search_mode: Some(SearchMode::Exact),
                 filter: None,
                 with_data: Some(true),
                 group_by_transaction: None,
@@ -532,8 +532,9 @@ impl PudgeInner {
     }
 
     /// Two-phase construction + signing (see module docs). Funds the longest
-    /// claim prefix coverable by confirmed wallet inputs; `None` if even the
-    /// first claim cannot be funded.
+    /// fundable run of claims, skipping an unpayable head (a single whale
+    /// claim must not stall the whole queue, and a stale candidate input
+    /// must not abort the build); `None` if nothing can be funded now.
     fn build_tx_blocking(
         &self,
         claims: &[ClaimRow],
@@ -541,46 +542,38 @@ impl PudgeInner {
     ) -> Result<Option<BuiltTx>, PudgeError> {
         let outputs_needed = recipient_outputs(claims)?;
         let cells = self.live_cells(occupied)?;
-
-        // Longest fundable prefix: inputs must cover outputs + provisional
-        // fee + the change output's occupied capacity.
-        let mut chosen: Option<(usize, Vec<LiveCell>, u64)> = None;
-        for k in (1..=claims.len()).rev() {
-            let out_total: u64 = outputs_needed[..k]
-                .iter()
-                .map(|o| {
-                    let c: u64 = o.capacity().unpack();
-                    c
-                })
-                .sum();
-            let mut picked = Vec::new();
-            let mut sum = 0u64;
-            for cell in &cells {
-                if occupied.contains(&outpoint_id(&cell.outpoint)) {
-                    continue;
-                }
-                picked.push(cell.clone());
-                sum += cell.capacity;
-                if sum >= out_total + provisional_fee() + MIN_OCCUPIED_CAPACITY {
-                    break;
-                }
-            }
-            if sum >= out_total + provisional_fee() + MIN_OCCUPIED_CAPACITY {
-                chosen = Some((k, picked, sum));
-                break;
+        // Node-side liveness/lock re-check: drop candidates that fail instead
+        // of aborting the whole build (review finding); a stale indexer
+        // entry simply stops being a candidate.
+        let mut verified = Vec::new();
+        for cell in &cells {
+            if self.verify_input_live(cell).is_ok() {
+                verified.push(cell.clone());
             }
         }
-        let (k, picked, input_total) = match chosen {
-            Some(c) => c,
-            None => return Ok(None),
+
+        let out_totals: Vec<u64> = outputs_needed
+            .iter()
+            .map(|o| {
+                let c: u64 = o.capacity().unpack();
+                c
+            })
+            .collect();
+        let cell_caps: Vec<u64> = verified.iter().map(|c| c.capacity).collect();
+        let Some((s, k, used)) = select_fundable_run(
+            &out_totals,
+            &cell_caps,
+            provisional_fee(),
+            MIN_OCCUPIED_CAPACITY,
+        ) else {
+            return Ok(None);
         };
-        let claims = &claims[..k];
-        let outputs = &outputs_needed[..k];
+        let picked: Vec<LiveCell> = verified[..used].to_vec();
+        let input_total: u64 = cell_caps[..used].iter().sum();
+        let claims = &claims[s..k];
+        let outputs = &outputs_needed[s..k];
 
-        // Node-side verification of every selected input before any signing.
-        for cell in &picked {
-            self.verify_input_live(cell)?;
-        }
+        // (Inputs were node-verified before selection.)
 
         let assemble = |fee: u64| -> Result<(TransactionView, Vec<CellOutput>), PudgeError> {
             let out_total: u64 = outputs
@@ -670,6 +663,36 @@ impl PudgeInner {
                 .collect(),
         }))
     }
+}
+
+/// Pick the fundable run of claims: the oldest start whose longest fundable
+/// prefix is covered by the smallest-first cell list (outputs + provisional
+/// fee + change minimum). An unpayable head claim is SKIPPED so one whale
+/// claim cannot stall the whole queue (review finding); `None` if nothing
+/// is fundable. Returns `(start, end, used_cells)` with claims[start..end]
+/// funded by cells[..used_cells]. Pure and offline-testable.
+fn select_fundable_run(
+    out_totals: &[u64],
+    cells: &[u64],
+    fee: u64,
+    min_change: u64,
+) -> Option<(usize, usize, usize)> {
+    let n = out_totals.len();
+    for s in 0..n {
+        for k in (s + 1..=n).rev() {
+            let need: u64 = out_totals[s..k].iter().sum::<u64>() + fee + min_change;
+            let mut sum = 0u64;
+            let mut used = 0usize;
+            for cap in cells {
+                sum += cap;
+                used += 1;
+                if sum >= need {
+                    return Some((s, k, used));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn estimate_cycles(client: &CkbRpcClient, tx: &TransactionView) -> Result<u64, PudgeError> {
@@ -1031,5 +1054,33 @@ mod tests {
             );
         }
     }
-}
 
+    #[test]
+    fn select_fundable_run_skips_unpayable_head() {
+        // Whale claim (300k) at the head must not stall payable claims
+        // behind it (review finding): the run starts at index 1.
+        let outs = [300_000 * CKB_SHANNONS, 10_000 * CKB_SHANNONS, 10_000 * CKB_SHANNONS];
+        let cells = [999_999_900_000u64, 1_000_000_000_000u64]; // 19,999.999 CKB
+        let (s, k, used) = select_fundable_run(&outs, &cells, 1_000, 61 * CKB_SHANNONS)
+            .expect("payable tail must be fundable");
+        assert_eq!((s, k), (1, 2), "head whale claim skipped, one 10k claim paid");
+        assert_eq!(used, 2);
+
+        // Two payable claims behind the whale both fit when funded.
+        let cells2 = [1_000_000_000_000u64, 1_010_000_000_000u64];
+        let (s2, k2, _) = select_fundable_run(&outs, &cells2, 1_000, 61 * CKB_SHANNONS).unwrap();
+        assert_eq!((s2, k2), (1, 3), "both tail claims paid");
+
+        // Everything unpayable -> None (stay queued, no stall, no error).
+        assert!(select_fundable_run(&outs, &cells2, 1_000, 61 * CKB_SHANNONS).is_some());
+        assert!(
+            select_fundable_run(
+                &[300_000 * CKB_SHANNONS],
+                &[10_000_000_000_000u64],
+                1_000,
+                61 * CKB_SHANNONS
+            )
+            .is_none()
+        );
+    }
+}
