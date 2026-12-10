@@ -83,7 +83,25 @@ async fn get_claim_handler(
     Path(id): Path<i64>,
 ) -> Response {
     match get_claim(&state, id).await {
-        Ok(Some(row)) => (StatusCode::OK, Json(claim_json(&row))).into_response(),
+        Ok(Some(row)) => {
+            // For batched claims, expose the shared batch tx hash (the whole
+            // batch shares one mock transaction; architecture §6). source_ip
+            // stays private to the library.
+            let batch: Result<Option<(String, String)>, sqlx::Error> = match row.batch_id {
+                Some(batch_id) => sqlx::query_as(
+                    "SELECT tx_hash, status FROM batches WHERE id = ?",
+                )
+                .bind(batch_id)
+                .fetch_optional(&state.pool)
+                .await,
+                None => Ok(None),
+            };
+            let batch = match batch {
+                Ok(b) => b,
+                Err(e) => return error_response(&SubmitError::Internal(e)),
+            };
+            (StatusCode::OK, Json(claim_json(&row, batch.as_ref()))).into_response()
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "not_found", "detail": format!("no claim with id {id}") })),
@@ -93,13 +111,17 @@ async fn get_claim_handler(
     }
 }
 
-fn claim_json(row: &ClaimRow) -> serde_json::Value {
+fn claim_json(row: &ClaimRow, batch: Option<&(String, String)>) -> serde_json::Value {
     // amount is reported in API units (CKB units / whole cWBTC) as the exact
     // integer it was submitted in; amount_base holds the stored integer form.
     let amount = if row.asset == "cwbtc" {
         row.amount_base / crate::CWBTC_BASE_UNIT
     } else {
         row.amount_base
+    };
+    let (tx_hash, batch_status) = match batch {
+        Some((hash, status)) => (Some(hash.clone()), Some(status.clone())),
+        None => (None, None),
     };
     json!({
         "id": row.id,
@@ -110,5 +132,8 @@ fn claim_json(row: &ClaimRow) -> serde_json::Value {
         "status": row.status,
         "request_id": row.request_id,
         "created_at": row.created_at,
+        "batch_id": row.batch_id,
+        "tx_hash": tx_hash,
+        "batch_status": batch_status,
     })
 }

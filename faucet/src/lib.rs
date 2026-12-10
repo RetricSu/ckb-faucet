@@ -2,7 +2,9 @@
 //!
 //! Scope (docs/architecture.md §3/§4/§6): accept claims, check quotas and
 //! occupy them in one serializable short write transaction, expose claim
-//! status. No web UI, no signing, no on-chain sending.
+//! status. The local mock sender (`sender`) batches queued claims per asset
+//! and drives them queued -> batched -> broadcast -> confirmed against a
+//! deterministic mock RPC; no real node, wallet, funds or signing.
 //!
 //! Quotas (architecture §3):
 //!   CKB   — amounts {10_000, 100_000, 300_000} CKB; per-lock natural month
@@ -12,12 +14,14 @@
 //!           base units); per-address cooldown 10 min; per-IP cooldown 60 s;
 //!           rolling 24h: 3 per address, 30 per IP, 200 global.
 //!
-//! Extension points for the sender task: `status` column (`queued`), the
-//! `pending_claims` query, and `ClaimRow.batch_id` slot (added in migration 2).
+//! Sender integration: `status` carries queued/batched/broadcast/confirmed,
+//! `batch_id` references `batches` (migration 2), and `sender::Sender` is the
+//! batching loop entry point used by `main` (disable with `--no-sender`).
 
 pub mod address;
 pub mod bech32;
 pub mod routes;
+pub mod sender;
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -96,6 +100,7 @@ pub struct ClaimRow {
     pub source_ip: String,
     pub status: String,
     pub created_at: i64,
+    pub batch_id: Option<i64>,
 }
 
 /// Validated submission parameters.
@@ -341,10 +346,10 @@ async fn claim_work(
 
 const FIND_BY_REQUEST_ID: &str =
     "SELECT id, asset, request_id, address, lock_code_hash, lock_hash_type, lock_args, \
-     amount_base, source_ip, status, created_at FROM claims WHERE request_id = ?";
+     amount_base, source_ip, status, created_at, batch_id FROM claims WHERE request_id = ?";
 const FIND_BY_ID: &str =
     "SELECT id, asset, request_id, address, lock_code_hash, lock_hash_type, lock_args, \
-     amount_base, source_ip, status, created_at FROM claims WHERE id = ?";
+     amount_base, source_ip, status, created_at, batch_id FROM claims WHERE id = ?";
 
 /// Quota consumption check for one candidate claim. Runs inside the caller's
 /// serializable write transaction; `conn` shares it so the reads are consistent.
@@ -476,7 +481,7 @@ async fn check_quota(
 pub async fn get_claim(state: &FaucetState, id: i64) -> SubmitResult<Option<ClaimRow>> {
     Ok(sqlx::query_as(
         "SELECT id, asset, request_id, address, lock_code_hash, lock_hash_type, lock_args, \
-         amount_base, source_ip, status, created_at FROM claims WHERE id = ?",
+         amount_base, source_ip, status, created_at, batch_id FROM claims WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.pool)
@@ -487,7 +492,7 @@ pub async fn get_claim(state: &FaucetState, id: i64) -> SubmitResult<Option<Clai
 pub async fn pending_claims(state: &FaucetState) -> SubmitResult<Vec<ClaimRow>> {
     Ok(sqlx::query_as(
         "SELECT id, asset, request_id, address, lock_code_hash, lock_hash_type, lock_args, \
-         amount_base, source_ip, status, created_at FROM claims WHERE status = 'queued' ORDER BY id",
+         amount_base, source_ip, status, created_at, batch_id FROM claims WHERE status = 'queued' ORDER BY id",
     )
     .fetch_all(&state.pool)
     .await?)
