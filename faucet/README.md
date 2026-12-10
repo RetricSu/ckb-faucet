@@ -72,9 +72,11 @@ cargo run -- --db faucet.db --addr 127.0.0.1:3000 --no-sender
   持久化哈希向 mock RPC 查询，再按可核查结果处置——已确认就更新整批与成员（含“发送结果丢失
   但节点已接受/已确认”的 `batched` 批次）；已接受就转为或保持 `broadcast` 继续跟踪，不补发；
   明确拒绝或输入冲突记入终态标记 `rejected_at` + 原因，成员转 `failed`，原哈希、交易字节与
-  输入占用全部保留供排查，绝不重新组批；暂时查不到则保持原状态，按退避间隔
-  （`replay_base` 起、翻倍至 `replay_max`）重播**同一份存库字节**，退避期内短轮询不会重复提交，
-  每次观测结果都记录在批次的 `last_rpc_outcome`/`send_attempts`/`last_send_at` 证据列上。
+  输入占用全部保留供排查，绝不重新组批；**节点明确查无原哈希（`NotFound`）**才允许按退避间隔
+  （`replay_base` 起、翻倍至 `replay_max`）重播**同一份存库字节**，退避期内短轮询不会重复提交；
+  **状态查询超时/暂时不可用（`Unclear`）只记录证据并保持原状态、原哈希与输入占用**，继续按原哈希
+  查状态，绝不因此重发。发送响应不明同样按原哈希对账。每次观测都记录在批次的
+  `last_rpc_outcome`/`send_attempts`/`last_send_at` 证据列上。
 - **迁移 `0003_sender_recovery.sql`**：给 `batches` 追加恢复证据列（`send_attempts`、
   `last_send_at`、`last_rpc_outcome`、`rejected_at`、`rejection_reason`）。不重建表、不改
   已应用迁移；终态拒绝用 `rejected_at IS NOT NULL` 标记，`status` 保留原值作证据。
@@ -115,24 +117,26 @@ cargo test
 8 个并发 tick + 重复 tick 不重领申请、不重复占用输入、无孤儿成员；库存不足
 （1 个 cWBTC 输入 vs 11 笔申请）时 10 笔成批、1 笔保留 `queued`；mock RPC 不确定时保留原哈希与占用。
 
-发送器恢复 4 项（同文件，确定性模拟 RPC + 文件 SQLite，均通过关闭重开数据库、构造新发送器复现重启）：
+发送器恢复 5 项（同文件，确定性模拟 RPC + 文件 SQLite，均通过关闭重开数据库、构造新发送器复现重启）：
 
 | 测试 | 复现的窗口 | 关键断言 |
 | --- | --- | --- |
 | `restart_recovers_unsent_batch_via_spaced_replay` | 批次持久化后、发送结果未知即中止 | 退避期内不重复提交；退避后重播的是原存库字节（逐位相等）；最终整批 `confirmed`；全程只有一个批次、哈希与字节不改写、输入占用不翻倍 |
 | `node_accepted_but_response_lost_recovers_without_resend` | 节点已接受但发送响应丢失后重启 | 恢复时先按哈希查询，直接采纳 `broadcast`，全程只发送过一次（不重发）；随后收敛 `confirmed` |
-| `broadcast_lost_across_new_node_instance_replays_same_bytes` | 应用已标 `broadcast`，重启后连 mock 节点也是新实例、查不到哈希 | 保持 `broadcast` 继续跟踪、不重建交易；退避后用同一份字节对账并最终 `confirmed` |
+| `broadcast_lost_across_new_node_instance_replays_same_bytes` | 应用已标 `broadcast`，重启后连 mock 节点也是新实例、明确查无此哈希 | 保持 `broadcast` 继续跟踪、不重建交易；退避后用同一份字节对账并最终 `confirmed` |
+| `status_timeout_never_replays_then_notfound_replays` | 状态查询持续超时（远过退避时间），随后节点恢复并明确返回查无 | 超时期间发送计数不增、状态/哈希/占用不变且证据留痕；只有明确 `NotFound` 才触发原字节重播并收敛 |
 | `definite_rejection_and_input_conflict_are_terminal` | 明确拒绝 / 输入冲突（CKB 与 cWBTC 各一例） | 终态标记 + 原因保留；换成健康节点、退避过后也不会被当已确认、不会重新发放或重新组批；成员 `failed`，占用与字节保留，API 可见 `batch_status:"rejected"` 与原因 |
 
 可复跑命令：
 
 ```sh
 cd faucet
-cargo test                                   # 全部 24 项（20 项原有 + 4 项恢复窗口）
-cargo test --test sender                     # 发送器 9 项
+cargo test                                   # 全部 25 项（20 项原有 + 5 项恢复窗口）
+cargo test --test sender                     # 发送器 10 项
 cargo test --test sender restart_recovers    # 窗口 1：批次写入后未发送就中止
 cargo test --test sender node_accepted       # 窗口 2：节点已接受但响应断掉
-cargo test --test sender broadcast_lost      # 窗口 3：broadcast 后新节点实例查不到
+cargo test --test sender broadcast_lost      # 窗口 3：broadcast 后新节点实例查无
+cargo test --test sender status_timeout      # 回归：超时永不重发，查无才重播
 cargo test --test sender definite_rejection  # 拒绝 / 输入冲突终态
 ```
 

@@ -445,6 +445,9 @@ struct CountingNode {
     reject_reason: Option<String>,
     /// tx_status reports Confirmed (not merely Accepted) for known hashes.
     auto_confirm: AtomicBool,
+    /// What tx_status returns for a hash the node does not hold: NotFound
+    /// ("definitely unknown", the default) or Unclear ("status timeout").
+    unknown_status: Mutex<RpcOutcome>,
 }
 
 struct Counting {
@@ -462,6 +465,7 @@ impl CountingNode {
             send_reports_unclear: false,
             reject_reason: None,
             auto_confirm: AtomicBool::new(true),
+            unknown_status: Mutex::new(RpcOutcome::NotFound("unknown tx".into())),
         }
     }
 
@@ -476,6 +480,11 @@ impl CountingNode {
     /// Let tx_status start confirming known hashes (mimics confirm_after=0).
     fn enable_confirm(&self) {
         self.auto_confirm.store(true, Ordering::SeqCst);
+    }
+
+    /// Script what a status query returns for hashes the node never accepted.
+    fn set_unknown_status(&self, outcome: RpcOutcome) {
+        *self.unknown_status.lock().unwrap() = outcome;
     }
 }
 
@@ -499,7 +508,9 @@ impl MockNode for CountingNode {
     fn tx_status(&self, tx_hash: &str) -> RpcOutcome {
         let c = self.inner.lock().unwrap();
         if !c.accepted.contains(tx_hash) {
-            return RpcOutcome::Unclear("unknown tx".into());
+            // Scriptable per fixture: a definite NotFound, or a status timeout
+            // / temporary outage (Unclear).
+            return self.unknown_status.lock().unwrap().clone();
         }
         if self.auto_confirm.load(Ordering::SeqCst) {
             RpcOutcome::Confirmed
@@ -757,6 +768,98 @@ async fn broadcast_lost_across_new_node_instance_replays_same_bytes() {
     assert_eq!(body["status"], "confirmed");
     assert_eq!(body["tx_hash"], hash0);
 
+    assert_eq!(count(&state2, "SELECT COUNT(*) FROM batches").await, 1);
+    occupancy_unchanged(&state2, 1, 1).await;
+
+    drop(sender2);
+    drop(app2);
+    drop(state2);
+    std::fs::remove_file(&db).ok();
+}
+
+/// Regression: a status TIMEOUT must never trigger a replay, even long past
+/// the backoff — the sender records it and keeps the original state, hash and
+/// occupancy while it keeps polling. Only when the node then reports the hash
+/// as definitively NOT FOUND does the spaced replay of the original bytes
+/// happen. (Before the NotFound/Unclear split, both cases replayed.)
+#[tokio::test]
+async fn status_timeout_never_replays_then_notfound_replays() {
+    let db = temp_db("recover-timeout");
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state = state_with_clock(&db, clock.clone()).await;
+    seed_mock_inputs(&state, "recover-timeout", 2, 0).await.unwrap();
+    let app = build_app(state.clone());
+
+    let addr = LockScript::short_address(&[0xa5; 20]);
+    let (s, b) = post_claim(&app, ip(74), ckb_req("to-1", &addr, 10_000)).await;
+    assert_eq!(s, StatusCode::OK);
+    let claim_id = b["id"].as_i64().unwrap();
+
+    // First process: normal broadcast against node A.
+    let node_a = Arc::new(CountingNode::accepting());
+    let sender = recovery_sender(state.clone(), node_a.clone());
+    let r1 = sender.tick().await.unwrap();
+    assert_eq!(r1.batches_broadcast, 1);
+    let (hash0, hex0, status0) = batch_snapshot(&state, 1).await;
+    assert_eq!(status0, "broadcast");
+
+    // --- restart; node B's STATUS endpoint is down (every query times out)
+    drop(sender);
+    drop(app);
+    reopen(state).await;
+    let node_b = Arc::new(CountingNode::accepting());
+    node_b.enable_confirm();
+    node_b.set_unknown_status(RpcOutcome::Unclear("mock status timeout".into()));
+    let state2 = state_with_clock(&db, clock.clone()).await;
+    let app2 = build_app(state2.clone());
+    let sender2 = recovery_sender(state2.clone(), node_b.clone());
+
+    // Far past the backoff, but the status query keeps timing out: keep the
+    // original state/hash/occupancy, record the outcome, send NOTHING.
+    for round in 0..3 {
+        clock.store(T0 + 3600 * (round + 1), Ordering::SeqCst);
+        let r = sender2.tick().await.unwrap();
+        assert_eq!(r.replays, 0, "timeout must not replay (round {round})");
+        assert_eq!(
+            node_b.send_count(),
+            0,
+            "send counter stays put while status times out (round {round})"
+        );
+        let (hash1, hex1, status1) = batch_snapshot(&state2, 1).await;
+        assert_eq!(status1, "broadcast", "round {round}: state kept");
+        assert_eq!(hash1, hash0, "round {round}: hash kept");
+        assert_eq!(hex1, hex0, "round {round}: bytes kept");
+        occupancy_unchanged(&state2, 1, 1).await;
+        let evidence: String =
+            sqlx::query_scalar("SELECT last_rpc_outcome FROM batches WHERE id = 1")
+                .fetch_one(&state2.pool)
+                .await
+                .unwrap();
+        assert!(
+            evidence.contains("status timeout"),
+            "round {round}: timeout recorded as evidence"
+        );
+        let (_, body) = get_claim(&app2, claim_id).await;
+        assert_eq!(body["status"], "broadcast", "round {round}: claim unchanged");
+    }
+
+    // The node recovers and now answers the SAME query with a definite
+    // NOT FOUND: only now does the backoff-eligible replay of the original
+    // persisted bytes happen, and it converges.
+    node_b.set_unknown_status(RpcOutcome::NotFound("unknown tx".into()));
+    let r2 = sender2.tick().await.unwrap();
+    assert_eq!(r2.replays, 1, "not-found grounds the replay");
+    assert_eq!(node_b.send_count(), 1);
+    assert_eq!(
+        node_b.sent_bytes()[0],
+        (hash0.clone(), hex0.clone()),
+        "replay sends the original persisted bytes, bit for bit"
+    );
+    let r3 = sender2.tick().await.unwrap();
+    assert_eq!(r3.batches_confirmed, 1);
+    let (_, body2) = get_claim(&app2, claim_id).await;
+    assert_eq!(body2["status"], "confirmed");
+    assert_eq!(body2["tx_hash"], hash0);
     assert_eq!(count(&state2, "SELECT COUNT(*) FROM batches").await, 1);
     occupancy_unchanged(&state2, 1, 1).await;
 

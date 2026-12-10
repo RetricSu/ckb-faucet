@@ -9,10 +9,13 @@
 //! advance the whole batch; accepted -> adopt `broadcast` (or just keep
 //! tracking); definite rejection / input conflict -> terminal `rejected`
 //! marker with the reason kept as evidence (claims -> `failed`, occupancy
-//! kept, never re-batched); unclear -> keep the original state and replay the
-//! SAME persisted bytes only after a growing backoff, with every observed
-//! outcome recorded on the batch row. The original hash and transaction bytes
-//! are never rewritten and claims are never regrouped into a second batch.
+//! kept, never re-batched); the node definitively reporting the hash NOT
+//! FOUND -> replay the SAME persisted bytes, but only after a growing
+//! backoff (never a short-poll resubmit); a status TIMEOUT / temporarily
+//! unavailable result keeps the original state, hash and occupancy, is
+//! recorded as evidence, and only polls again — it never grounds a resend.
+//! The original hash and transaction bytes are never rewritten and claims
+//! are never regrouped into a second batch.
 //!
 //! Deterministic mock RPC only: no real node, wallet, funds, signatures or
 //! deployment.
@@ -72,16 +75,26 @@ pub enum RpcOutcome {
     Accepted,
     /// status: tx reached the mock confirmation threshold.
     Confirmed,
+    /// status ONLY: the node definitively reports it has no transaction with
+    /// this hash (neither mempool nor chain). This — and only this — is the
+    /// signal that permits replaying the persisted bytes, per the backoff.
+    NotFound(String),
     /// Definite rejection (would need human review; state is left untouched).
     Rejected(String),
-    /// Timeout / unknown: never treated as failure (architecture §6).
+    /// Timeout / temporarily unavailable: never treated as failure
+    /// (architecture §6), and never grounds for a replay of its own — the
+    /// sender keeps the original state, hash and occupancy and just polls
+    /// the status again on the next tick.
     Unclear(String),
 }
 
 /// Deterministic mock RPC. Implementations must be side-effect-free apart from
 /// their own bookkeeping: the sender persists everything before calling in.
+/// `send_transaction` never returns `NotFound` (that is a status-only result).
 pub trait MockNode: Send + Sync {
     fn send_transaction(&self, tx_hash: &str, tx_hex: &[u8]) -> RpcOutcome;
+    /// Query by hash. `Unclear` means timeout / temporarily unavailable;
+    /// `NotFound` means the node definitively has no such transaction.
     fn tx_status(&self, tx_hash: &str) -> RpcOutcome;
 }
 
@@ -114,7 +127,9 @@ impl MockNode for LocalNode {
         match self.accepted.lock().unwrap().get(tx_hash) {
             Some(t) if t.elapsed() >= self.confirm_after => RpcOutcome::Confirmed,
             Some(_) => RpcOutcome::Accepted,
-            None => RpcOutcome::Unclear("unknown tx".into()),
+            // The deterministic node keeps every tx it ever accepted, so an
+            // unknown hash is a DEFINITE not-found (never a timeout).
+            None => RpcOutcome::NotFound("unknown tx".into()),
         }
     }
 }
@@ -328,17 +343,32 @@ impl Sender {
                     self.record_rejection(b.id, &reason).await?;
                     report.batches_rejected += 1;
                 }
-                RpcOutcome::Unclear(reason) => {
+                RpcOutcome::NotFound(why) => {
+                    // The one signal that permits replaying the persisted
+                    // bytes — and only after the backoff, so a short poll
+                    // never resubmits.
                     if self.due_for_replay(b.send_attempts, b.last_send_at) {
                         report.replays += 1;
-                        self.replay(&b, &reason, report).await?;
+                        self.replay(&b, &format!("not found: {why}"), report)
+                            .await?;
                     } else {
                         self.note_outcome(
                             b.id,
-                            &format!("unclear: {reason}; replay backoff"),
+                            &format!("not found: {why}; replay backoff"),
                         )
                         .await?;
                     }
+                }
+                RpcOutcome::Unclear(reason) => {
+                    // Status timeout / temporarily unavailable: record it and
+                    // keep the original state, hash and occupancy. A timeout
+                    // never grounds a resend — keep polling the status by the
+                    // original hash; only a definite NotFound can replay.
+                    self.note_outcome(
+                        b.id,
+                        &format!("status timeout: {reason}; keeping state, no resend"),
+                    )
+                    .await?;
                 }
             }
         }
@@ -346,8 +376,8 @@ impl Sender {
     }
 
     /// Spaced replay of the SAME persisted bytes for a batch whose hash the
-    /// node cannot currently account for. Definite rejection is recorded as
-    /// terminal; another unclear result just backs off further.
+    /// node definitively reports as NOT FOUND. Definite rejection is recorded
+    /// as terminal; another unclear result just backs off further.
     async fn replay(
         &self,
         b: &PendingBatch,
@@ -377,6 +407,11 @@ impl Sender {
             }
             RpcOutcome::Unclear(reason) => {
                 self.note_send(b.id, &format!("{why}; replay unclear: {reason}"))
+                    .await?;
+            }
+            // A send must not report NotFound; treat it like an unclear result.
+            RpcOutcome::NotFound(reason) => {
+                self.note_send(b.id, &format!("{why}; replay returned not-found: {reason}"))
                     .await?;
             }
         }
@@ -632,6 +667,12 @@ impl Sender {
             // after the configured backoff, never a rebuilt tx.
             RpcOutcome::Unclear(reason) => {
                 self.note_send(batch_id, &format!("send unclear: {reason}"))
+                    .await?;
+                Ok(true)
+            }
+            // A send must not report NotFound; keep the batch as-is.
+            RpcOutcome::NotFound(reason) => {
+                self.note_send(batch_id, &format!("send returned not-found: {reason}"))
                     .await?;
                 Ok(true)
             }
