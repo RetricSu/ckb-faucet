@@ -202,7 +202,7 @@ async fn aborted_request_future_leaves_no_open_write_txn() {
 
     // A fresh pool on the same file can take the write lock at once.
     let probe = connect(&db).await.unwrap();
-    let mut tx = probe.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let tx = probe.begin_with("BEGIN IMMEDIATE").await.unwrap();
     tx.rollback().await.unwrap();
     drop(probe);
 
