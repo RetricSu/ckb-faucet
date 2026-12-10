@@ -41,6 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut db_set = false;
     let mut addr = "127.0.0.1:3000".to_string();
     let mut sender_on = true;
+    let mut poll_set = false;
     let mut cfg = SenderConfig::default();
     let mut seed = "faucet-local-demo".to_string();
     let mut ckb_inputs = 8u32;
@@ -62,7 +63,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cfg.max_recipients = args.next().ok_or("needs a value")?.parse()?
             }
             "--sender-poll-ms" => {
-                cfg.poll_interval = Duration::from_millis(args.next().ok_or("needs a value")?.parse()?)
+                cfg.poll_interval = Duration::from_millis(args.next().ok_or("needs a value")?.parse()?);
+                poll_set = true;
             }
             "--sender-confirm-ms" => {
                 cfg.confirm_after = Duration::from_millis(args.next().ok_or("needs a value")?.parse()?)
@@ -86,7 +88,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pudge.max_fee_shannons = parse_ckb(&text)?;
             }
             "--pudge-confirmations" => {
-                pudge.min_confirmations = args.next().ok_or("needs a value")?.parse()?
+                // 0 would allow spending a tip-block cell; require at least 1.
+                pudge.min_confirmations = args.next().ok_or("needs a value")?.parse::<u64>()?.max(1);
             }
             "--help" | "-h" => {
                 println!(
@@ -119,6 +122,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         ServiceMode::Mock
     };
+    // Real mode talks to a remote node: default to a 10 s poll unless the
+    // operator set --sender-poll-ms (review finding F2: the mock 500 ms
+    // default would rescan the whole wallet every tick).
+    if real_ckb && !poll_set {
+        cfg.poll_interval = Duration::from_secs(10);
+    }
     let state = FaucetState::new_with_mode(&db, QuotaConfig::default(), mode).await?;
 
     if sender_on {

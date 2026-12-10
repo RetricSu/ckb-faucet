@@ -48,6 +48,27 @@ cargo run -- --real-ckb --db pudge-real.db --addr 127.0.0.1:3000 \
 `../evidence/task-b3e1e94651-real-ckb-batch.json`（脱敏：哈希、输入输出金额、费用、
 找零、确认状态与复跑命令）。
 
+### 实模式运维：终止批次的占用复核与释放
+
+按架构 §6，被明确拒绝/输入冲突的批次保持终止状态，**输入占用默认不释放**（原哈希、
+原字节、占用全部留作人工核对证据）。只有在同时满足以下三条时才允许手工释放占用：
+
+1. 节点 `get_transaction(批次哈希)` 明确返回查无（交易绝不可能上链）；
+2. 该批每个输入 `get_live_cell` 仍返回 `live` 且仍属本热钱包（未被任何交易花掉）；
+3. 释放动作记入批次 `last_rpc_outcome` 备注（何人何时按哪条证据释放）。
+
+释放SQL（在确认 1–2 后执行，把 `批次id` 换成实际值）：
+
+```sql
+BEGIN IMMEDIATE;
+DELETE FROM input_occupancies WHERE batch_id = <批次id>;
+UPDATE batches SET last_rpc_outcome = 'inputs released manually: <证据摘要>' WHERE id = <批次id>;
+COMMIT;
+```
+
+任何一条不满足（交易已上链、或输入已被花掉）都禁止释放：输入已被花掉说明链上有以本
+钱包为付款方的交易，必须先人工核对钱包流水。
+
 发送器相关配置（均有默认值）：
 
 | 参数 | 默认 | 说明 |

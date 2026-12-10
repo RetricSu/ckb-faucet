@@ -723,6 +723,53 @@ async fn persist_before_broadcast_and_replay_without_double_occupancy() {
 }
 
 #[tokio::test]
+async fn rejection_of_already_committed_tx_confirms_instead() {
+    // F1: replaying an ALREADY-COMMITTED tx is rejected by the node with an
+    // input-conflict / Dead error. The sender must re-check by hash and
+    // confirm the batch — never mark a paid claim failed.
+    let db = temp_db("real-f1");
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    let app = router(state.clone());
+    let addr = LockScript::short_address(&[0x91; 20]);
+    let (_, b) = post_claim(&app, ckb_req("f1-1", &addr, 10_000)).await;
+    let claim_id = b["id"].as_i64().unwrap();
+
+    // Node rejects the send (input conflict shape) but DOES hold the tx as
+    // committed — exactly the replay-of-committed-tx shape.
+    let node = Arc::new(CountingNode::new(
+        RpcOutcome::Rejected("Resolve failed Dead(OutPoint)".into()),
+        RpcOutcome::Confirmed,
+    ));
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(CkbOnlyEngine {
+            built: fake_built_tx(1),
+            raw: false,
+        }),
+        sender_cfg(),
+    );
+    let r = sender.tick().await.unwrap();
+    assert_eq!(r.batches_rejected, 0, "committed tx must not be rejected");
+    assert_eq!(r.batches_confirmed, 1, "re-check by hash confirms the batch");
+    let status: String = sqlx::query_scalar("SELECT status FROM claims WHERE id = ?")
+        .bind(claim_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "confirmed");
+    assert!(
+        sqlx::query_scalar::<_, Option<i64>>("SELECT rejected_at FROM batches")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+            .is_none(),
+        "no terminal rejection marker on a landed tx"
+    );
+    std::fs::remove_file(&db).ok();
+}
+
+#[tokio::test]
 async fn failed_persistence_never_broadcasts() {
     let db = temp_db("real-race");
     let state = test_state(&db, ServiceMode::PudgeReal).await;

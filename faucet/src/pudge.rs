@@ -551,6 +551,16 @@ impl PudgeInner {
                 verified.push(cell.clone());
             }
         }
+        // Every candidate failed node verification: this looks like a node
+        // outage / index inconsistency, NOT "no funds" — surface it as an
+        // error (visible in the tick log) instead of silently queueing
+        // forever (review finding F2).
+        if !cells.is_empty() && verified.is_empty() {
+            return Err(PudgeError::NodeUnavailable(format!(
+                "all {} candidate inputs failed node liveness verification",
+                cells.len()
+            )));
+        }
 
         let out_totals: Vec<u64> = outputs_needed
             .iter()

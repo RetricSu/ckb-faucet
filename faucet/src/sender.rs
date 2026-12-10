@@ -263,8 +263,7 @@ impl Sender {
                     }
                 }
                 RpcOutcome::Rejected(reason) => {
-                    self.record_rejection(b.id, &reason).await?;
-                    report.batches_rejected += 1;
+                    self.reject_or_confirm(&b, &reason, report).await?;
                 }
                 RpcOutcome::NotFound(why) => {
                     // The one signal that permits replaying the persisted
@@ -325,8 +324,7 @@ impl Sender {
                 report.batches_confirmed += 1;
             }
             RpcOutcome::Rejected(reason) => {
-                self.record_rejection(b.id, &reason).await?;
-                report.batches_rejected += 1;
+                self.reject_or_confirm(b, &reason, report).await?;
             }
             RpcOutcome::Unclear(reason) => {
                 self.note_send(b.id, &format!("{why}; replay unclear: {reason}"))
@@ -336,6 +334,30 @@ impl Sender {
             RpcOutcome::NotFound(reason) => {
                 self.note_send(b.id, &format!("{why}; replay returned not-found: {reason}"))
                     .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A definite rejection must never make an already-landed transaction
+    /// look failed: an input-conflict / `Dead(OutPoint)` rejection is exactly
+    /// what replaying an ALREADY-COMMITTED tx looks like to the node. Re-query
+    /// by the persisted hash first; only go terminal when the node
+    /// definitively does not hold the tx (review finding F1).
+    async fn reject_or_confirm(
+        &self,
+        b: &PendingBatch,
+        reason: &str,
+        report: &mut TickReport,
+    ) -> Result<(), SenderError> {
+        match rpc_status(&self.node, &b.tx_hash).await {
+            RpcOutcome::Confirmed => {
+                self.confirm_batch(b.id).await?;
+                report.batches_confirmed += 1;
+            }
+            _ => {
+                self.record_rejection(b.id, reason).await?;
+                report.batches_rejected += 1;
             }
         }
         Ok(())
@@ -550,8 +572,21 @@ impl Sender {
                 Ok(true)
             }
             RpcOutcome::Rejected(reason) => {
-                self.record_rejection(batch_id, &reason).await?;
-                report.batches_rejected += 1;
+                // First-send rejection of a freshly built batch: inputs were
+                // live moments ago, so this is a genuine conflict (or a
+                // concurrent writer on the same wallet) — still, re-check by
+                // hash before going terminal: an already-committed identical
+                // tx must never be marked failed (review finding F1).
+                match rpc_status(&self.node, &built.tx_hash).await {
+                    RpcOutcome::Confirmed => {
+                        self.confirm_batch(batch_id).await?;
+                        report.batches_confirmed += 1;
+                    }
+                    _ => {
+                        self.record_rejection(batch_id, &reason).await?;
+                        report.batches_rejected += 1;
+                    }
+                }
                 Ok(true)
             }
             // Unclear (timeout / unknown): keep tx_hash, membership and
