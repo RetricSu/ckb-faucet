@@ -1,0 +1,30 @@
+# 领取页浏览器验证
+
+无头 Chromium（playwright-core，无浏览器下载）对同源领取页的自动化检查。
+需要本机已有 Chromium/Chrome（自动探测 `~/Library/Caches/ms-playwright`
+的 chromium-**** 或系统 Chrome）。
+
+```sh
+npm i   # 本目录一次性安装 playwright-core
+
+# 套件 1：基础行为（28 项断言）。前置：全新 db + arm 一笔 cWBTC 冷却：
+rm -f /tmp/faucet-check.db*
+cargo run -- --db /tmp/faucet-check.db --addr 127.0.0.1:3210 \
+  --sender-poll-ms 300 --sender-confirm-ms 600
+curl -s -X POST 127.0.0.1:3210/api/claims -H 'content-type: application/json' \
+  -d '{"asset":"cwbtc","address":"ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz","amount":100,"request_id":"arm-cwbtc-cooldown"}'
+node page-check.js       # 截图输出到 /tmp/faucet-wide-cwbtc.png、/tmp/faucet-narrow.png
+
+# 套件 2：异步竞态（32 项断言）。前置：另一个全新 db（不要 arm；
+# 本套件消耗 8 个 CKB 模拟输入，库存需加大到 16）：
+rm -f /tmp/faucet-async.db*
+cargo run -- --db /tmp/faucet-async.db --addr 127.0.0.1:3210 \
+  --sender-poll-ms 300 --sender-confirm-ms 600 --mock-ckb-inputs 16
+node async-check.js
+```
+
+两套件均以退出码 0/1 表示全部通过/有失败，并逐行打印 PASS/FAIL。
+
+注意：`page-check.js` 与 `async-check.js` 依赖申请 ID 从 1 开始按序分配，
+必须在**全新数据库**上各跑一遍；`4xx` 响应（如 429 展示）会出现在浏览器
+console 的 "Failed to load resource" 中，属预期，不算失败。

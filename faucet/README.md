@@ -1,4 +1,4 @@
-# faucet — 本地接单服务 + 模拟批量发送器（双资产申请 API + SQLite 队列）
+# faucet — 本地接单服务 + 模拟批量发送器（双资产申请 API + SQLite 队列 + 同源领取页）
 
 对应 `docs/architecture.md` 第 3–7 节的本地演示实现：接单、查询、状态、额度占用，
 加上**确定性的模拟批量发送器**（SQLite + 本地 mock RPC；不接真实节点、钱包、资金、部署、签名）。
@@ -35,6 +35,36 @@ cargo run -- --db faucet.db --addr 127.0.0.1:3000 --no-sender
 
 库存口径：每个 CKB 模拟输入 500,000 CKB，每个 cWBTC 模拟输入 1,000 cWBTC
 （= 10 笔申请）。库存不足时按 ID 顺序能装多少装多少，其余保留 `queued`。
+
+## 领取页面（同源静态资源）
+
+同一个 Axum 服务从 `/` 提供双资产领取页：独立静态文件 `static/index.html`、
+`static/app.css`、`static/app.js`（无前端构建链），由 `src/static_files.rs`
+在编译期 `include_str!` 嵌入并提供 `/`、`/app.css`、`/app.js`（`src/routes.rs`
+只做合并，API 与发送器边界不变）。
+
+- 两个可键盘操作的资产 Tab（方向键/Home/End 切换），默认 CKB，`/?asset=cwbtc`
+  直达 cWBTC（旧入口/Fiber 文档深链）；切换保留地址输入（architecture §3）。
+- CKB 金额 10,000 / 100,000 / 300,000 单选，cWBTC 固定 100。
+- 复用 `POST /api/claims` 与 `GET /api/claims/{id}`：相同资产+地址+金额的重试
+  （连续点击、网络未知）复用同一 request_id（本机按参数记录，互不覆盖；
+  页面存储不可用时退化为本次页面生命周期内的内存记录），修改参数才生成
+  新 request_id；提交时捕获参数快照，等待响应期间切 Tab/改地址不影响受理
+  结果的归属；提交有 in-flight 防重入。
+- 受理后展示申请 ID 并轮询 queued → batched → broadcast → confirmed /
+  failed（batch_status rejected 附原因），终态停止，网络失败自动恢复查询；
+  只有当前跟踪的申请可更新 UI 并安排下一轮（代际守卫，迟到响应失效）。
+- 刷新后经 URL hash（`#claim=<id>`）或本机存储恢复，恢复对象以最近实际
+  受理的 ID 为准，表单以服务端记录回填；Tab 切换更新 `?asset=` 时保留
+  `#claim=`，显式深链不被恢复逻辑覆盖。
+- 页面显著标注本地模拟：mock 哈希可复制核对，不生成链上链接；不回显申请人 IP。
+- 浏览器仅做基本输入检查（ckt1 前缀/字符集/长度），400/409/429 与网络错误的
+  提示文案区分展示，服务端校验为准。
+
+浏览器自动化验证（无头 Chromium，playwright-core）见
+[`tests-browser/README.md`](tests-browser/README.md)：`page-check.js` 覆盖
+基础行为 28 项断言，`async-check.js` 覆盖提交快照归属、in-flight 防重入、
+存储不可用退化、旧查询迟到失效与恢复优先级等 32 项异步竞态断言（含初始化恢复代际、慢响应体重入两例回归）。
 
 ## 接口
 
