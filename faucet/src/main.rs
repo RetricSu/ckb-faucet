@@ -47,6 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cwbtc_inputs = 8u32;
     // Real Pudge CKB mode configuration.
     let mut real_ckb = false;
+    let mut pudge_secrets_set = false;
     let mut pudge = PudgeConfig::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -77,7 +78,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--pudge-rpc" => pudge.rpc = args.next().ok_or("--pudge-rpc needs a value")?,
             "--pudge-indexer" => pudge.indexer = args.next().ok_or("--pudge-indexer needs a value")?,
             "--pudge-secrets" => {
-                pudge.secrets_path = PathBuf::from(args.next().ok_or("--pudge-secrets needs a value")?)
+                pudge.secrets_path = PathBuf::from(args.next().ok_or("--pudge-secrets needs a value")?);
+                pudge_secrets_set = true;
             }
             "--pudge-max-fee-ckb" => {
                 let text = args.next().ok_or("--pudge-max-fee-ckb needs a value")?;
@@ -107,8 +109,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "real Pudge CKB mode requires an explicit dedicated --db PATH (refusing the default faucet.db)".into(),
             );
         }
-        if pudge.secrets_path.as_os_str().is_empty() {
-            return Err("real Pudge CKB mode requires --pudge-secrets PATH".into());
+        if !pudge_secrets_set {
+            return Err("real Pudge CKB mode requires an explicit --pudge-secrets PATH (0600, gitignored)".into());
         }
     }
 

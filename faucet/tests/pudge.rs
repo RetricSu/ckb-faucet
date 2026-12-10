@@ -128,6 +128,24 @@ async fn mode_guard_refuses_mock_real_mixing() {
         err.to_string().contains("mock input inventory"),
         "unexpected error: {err}"
     );
+    // A mock-era INTAKE-ONLY database (--no-sender) has neither the marker
+    // nor mock inventory, but holds claim rows: real mode must refuse it
+    // (review finding: foreign non-empty databases were previously accepted).
+    let db = temp_db("guard-foreign");
+    let state = test_state(&db, ServiceMode::Mock).await;
+    let app = router(state.clone());
+    let addr = LockScript::short_address(&[0xb1; 20]);
+    let (s, _) = post_claim(&app, ckb_req("foreign-1", &addr, 10_000)).await;
+    assert_eq!(s, StatusCode::OK);
+    let err = claim_sender_mode(&state.pool, SENDER_MODE_PUDGE_REAL)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("foreign database"),
+        "unexpected error: {err}"
+    );
+    std::fs::remove_file(&db).ok();
+
     // And once claimed for real, the mock sender refuses it too.
     let db = temp_db("guard-reverse");
     let state = test_state(&db, ServiceMode::PudgeReal).await;
@@ -363,6 +381,17 @@ fn status_result_mapping() {
         map_status_result(Ok(None)),
         RpcOutcome::NotFound(_)
     ));
+    // Node-side REJECTED status (pool eviction / input conflict / RBF):
+    // a definite rejection — terminal, with the node reason preserved as
+    // evidence; never a replay trigger (review finding).
+    let rejected = json::TransactionWithStatusResponse {
+        tx_status: json::TxStatus::rejected("Resolve failed Dead(0xdead)".to_string()),
+        ..status_template()
+    };
+    match map_status_result(Ok(Some(rejected))) {
+        RpcOutcome::Rejected(reason) => assert!(reason.contains("Resolve failed")),
+        other => panic!("rejected status must map to Rejected, got {other:?}"),
+    }
     let transport: Result<Option<json::TransactionWithStatusResponse>, ckb_sdk::rpc::RpcError> =
         Err(ckb_sdk::rpc::RpcError::Other(anyhow_like()));
     assert!(matches!(map_status_result(transport), RpcOutcome::Unclear(_)));

@@ -578,6 +578,8 @@ pub enum ModeError {
     },
     #[error("database already holds mock input inventory ({0} mock_inputs rows); refusing real Pudge CKB mode")]
     MockInventory(i64),
+    #[error("database already holds {0} claim/batch rows from another service mode; refusing real Pudge CKB mode on a foreign database")]
+    ForeignRows(i64),
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
 }
@@ -601,6 +603,25 @@ pub async fn claim_sender_mode(pool: &SqlitePool, requested: &str) -> Result<(),
             .await?;
         if mock_rows > 0 {
             return Err(ModeError::MockInventory(mock_rows));
+        }
+        // Foreign database: without a stored marker, real mode refuses any
+        // DB that already holds claim/batch rows — e.g. a mock-era
+        // intake-only database (--no-sender seeds neither the marker nor
+        // mock inventory, so the checks above alone would pass it).
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+                .bind(META_SENDER_MODE)
+                .fetch_optional(pool)
+                .await?;
+        if existing.is_none() {
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT (SELECT COUNT(*) FROM claims) + (SELECT COUNT(*) FROM batches)",
+            )
+            .fetch_one(pool)
+            .await?;
+            if rows > 0 {
+                return Err(ModeError::ForeignRows(rows));
+            }
         }
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;

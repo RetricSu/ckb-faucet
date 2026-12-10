@@ -875,10 +875,13 @@ pub fn map_send_result(
 }
 
 /// Map `get_transaction` to the sender vocabulary: committed => Confirmed,
-/// pending/proposed => Accepted, a definitive "node has no such transaction"
-/// (None, or the node-side unknown/rejected status) => NotFound — the one
-/// signal that permits replaying the persisted bytes; transport errors stay
-/// unclear and never ground a replay.
+/// pending/proposed => Accepted, the node-side `rejected` status => a
+/// DEFINITE rejection (terminal: the node evicted the tx from the pool with
+/// a reason, e.g. input conflict / RBF — the persisted bytes are dead and
+/// the reason is kept as evidence), and a definitive "node has no such
+/// transaction" (None, or the node-side `unknown` status) => NotFound —
+/// the one signal that permits replaying the persisted bytes; transport
+/// errors stay unclear and never ground a replay.
 pub fn map_status_result(
     result: Result<Option<json::TransactionWithStatusResponse>, ckb_sdk::rpc::RpcError>,
 ) -> RpcOutcome {
@@ -886,7 +889,11 @@ pub fn map_status_result(
         Ok(Some(resp)) => match resp.tx_status.status {
             json::Status::Committed => RpcOutcome::Confirmed,
             json::Status::Pending | json::Status::Proposed => RpcOutcome::Accepted,
-            _ => RpcOutcome::NotFound(format!("node status {:?}", resp.tx_status.status)),
+            json::Status::Rejected => RpcOutcome::Rejected(format!(
+                "node rejected the transaction from its pool: {}",
+                resp.tx_status.reason.unwrap_or_else(|| "no reason given".into())
+            )),
+            json::Status::Unknown => RpcOutcome::NotFound("node status unknown".into()),
         },
         Ok(None) => RpcOutcome::NotFound("node has no such transaction".into()),
         Err(e) => RpcOutcome::Unclear(format!("status transport error: {e}")),
@@ -993,4 +1000,36 @@ mod tests {
         let msg = sighash_message(&signed);
         assert_eq!(recover_lock_args(&msg, &sig_bytes), lock.args().raw_data().to_vec());
     }
+
+    #[test]
+    fn sighash_message_matches_sdk_generate_message() {
+        // Cross-check our RFC 0026 message against ckb-sdk's canonical
+        // implementation (review finding: the offline recovery tests alone
+        // are self-referential).
+        use ckb_sdk::types::{ScriptGroup, ScriptGroupType};
+        use ckb_sdk::unlock::generate_message;
+        let key = test_key();
+        let lock = key_to_lock(&key);
+        for n in [1usize, 3] {
+            let tx = assemble(n, &lock);
+            let padded = tx
+                .as_advanced_builder()
+                .set_witnesses(vec![Bytes::new().pack(); n])
+                .build();
+            let group = ScriptGroup {
+                script: lock.clone(),
+                group_type: ScriptGroupType::Lock,
+                input_indices: (0..n).collect(),
+                output_indices: vec![],
+            };
+            let sdk_msg = generate_message(&padded, &group, Bytes::from(vec![0u8; 65]))
+                .expect("sdk generate_message");
+            assert_eq!(
+                sighash_message(&padded).as_slice(),
+                sdk_msg.as_ref(),
+                "n={n}: sighash message must equal ckb-sdk generate_message"
+            );
+        }
+    }
 }
+
