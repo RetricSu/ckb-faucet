@@ -3,9 +3,19 @@
 //! one batch, concurrent/duplicate ticks never double-picking claims or
 //! inputs, insufficient inventory leaving claims queued, and an unclear mock
 //! RPC keeping the original hash and occupancy.
+//!
+//! Recovery / broadcast-fault windows (architecture §6): a persisted batch
+//! whose send was aborted before any known result, a node that accepted the
+//! tx while the sender's response was lost, a batch marked `broadcast` whose
+//! hash a brand-new mock node instance cannot find, and definite rejection /
+//! input conflict staying terminal (never confirmed, never re-issued). Each
+//! window closes and reopens the SQLite file and constructs a fresh sender to
+//! simulate a restart, and asserts no second batch is created, the original
+//! hash and transaction bytes are never rewritten, and no input is occupied
+//! twice.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,6 +113,8 @@ async fn sender_for(state: Arc<FaucetState>) -> Sender {
             max_recipients: 100,
             poll_interval: Duration::from_millis(50),
             confirm_after: Duration::ZERO,
+            replay_base: Duration::from_secs(2),
+            replay_max: Duration::from_secs(10),
         },
     )
 }
@@ -352,6 +364,8 @@ async fn unclear_rpc_keeps_hash_and_occupancy() {
             max_recipients: 100,
             poll_interval: Duration::from_millis(50),
             confirm_after: Duration::ZERO,
+            replay_base: Duration::from_secs(2),
+            replay_max: Duration::from_secs(10),
         },
     );
     let r1 = sender.tick().await.unwrap();
@@ -387,4 +401,473 @@ async fn unclear_rpc_keeps_hash_and_occupancy() {
     assert!(!hex.is_empty());
 
     std::fs::remove_file(&db).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Restart / broadcast-fault recovery windows (architecture §6).
+// ---------------------------------------------------------------------------
+
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+/// State-over-file SQLite: the same clock continues across the "restart".
+async fn state_with_clock(db: &str, clock: Arc<AtomicI64>) -> Arc<FaucetState> {
+    Arc::new(FaucetState {
+        pool: connect(db).await.unwrap(),
+        now: {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        },
+        quotas: QuotaConfig::default(),
+    })
+}
+
+fn recovery_sender(state: Arc<FaucetState>, node: Arc<dyn MockNode>) -> Sender {
+    Sender::new(
+        state,
+        node,
+        SenderConfig {
+            max_recipients: 100,
+            poll_interval: Duration::from_millis(50),
+            confirm_after: Duration::ZERO,
+            replay_base: Duration::from_secs(30),
+            replay_max: Duration::from_secs(300),
+        },
+    )
+}
+
+/// Deterministic scriptable mock node with send tracking for assertions.
+struct CountingNode {
+    inner: Mutex<Counting>,
+    /// send() stores the tx but reports Unclear ("response lost").
+    send_reports_unclear: bool,
+    /// send() reports this definite rejection instead of accepting.
+    reject_reason: Option<String>,
+    /// tx_status reports Confirmed (not merely Accepted) for known hashes.
+    auto_confirm: AtomicBool,
+}
+
+struct Counting {
+    sent: Vec<(String, Vec<u8>)>,
+    accepted: HashSet<String>,
+}
+
+impl CountingNode {
+    fn accepting() -> Self {
+        Self {
+            inner: Mutex::new(Counting {
+                sent: Vec::new(),
+                accepted: HashSet::new(),
+            }),
+            send_reports_unclear: false,
+            reject_reason: None,
+            auto_confirm: AtomicBool::new(true),
+        }
+    }
+
+    fn send_count(&self) -> usize {
+        self.inner.lock().unwrap().sent.len()
+    }
+
+    fn sent_bytes(&self) -> Vec<(String, Vec<u8>)> {
+        self.inner.lock().unwrap().sent.clone()
+    }
+
+    /// Let tx_status start confirming known hashes (mimics confirm_after=0).
+    fn enable_confirm(&self) {
+        self.auto_confirm.store(true, Ordering::SeqCst);
+    }
+}
+
+impl MockNode for CountingNode {
+    fn send_transaction(&self, tx_hash: &str, tx_hex: &[u8]) -> RpcOutcome {
+        let mut c = self.inner.lock().unwrap();
+        c.sent.push((tx_hash.to_string(), tx_hex.to_vec()));
+        if let Some(reason) = &self.reject_reason {
+            return RpcOutcome::Rejected(reason.clone());
+        }
+        // The node stores the tx even when the response is "lost", exactly
+        // like a real node that accepted bytes the sender never heard back.
+        c.accepted.insert(tx_hash.to_string());
+        if self.send_reports_unclear {
+            RpcOutcome::Unclear("mock response lost".into())
+        } else {
+            RpcOutcome::Accepted
+        }
+    }
+
+    fn tx_status(&self, tx_hash: &str) -> RpcOutcome {
+        let c = self.inner.lock().unwrap();
+        if !c.accepted.contains(tx_hash) {
+            return RpcOutcome::Unclear("unknown tx".into());
+        }
+        if self.auto_confirm.load(Ordering::SeqCst) {
+            RpcOutcome::Confirmed
+        } else {
+            RpcOutcome::Accepted
+        }
+    }
+}
+
+/// Capture the persisted batch state for cross-restart equality assertions.
+async fn batch_snapshot(state: &FaucetState, batch_id: i64) -> (String, Vec<u8>, String) {
+    sqlx::query_as("SELECT tx_hash, tx_hex, status FROM batches WHERE id = ?")
+        .bind(batch_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+}
+
+async fn reopen(state: Arc<FaucetState>) {
+    state.pool.close().await;
+}
+
+async fn occupancy_unchanged(state: &FaucetState, batch_id: i64, want: i64) {
+    assert_eq!(
+        count(
+            state,
+            "SELECT COUNT(*) FROM (SELECT tx_hash, output_index FROM input_occupancies \
+             GROUP BY tx_hash, output_index HAVING COUNT(*) > 1)"
+        )
+        .await,
+        0,
+        "no outpoint occupied twice"
+    );
+    assert_eq!(
+        count(
+            state,
+            &format!("SELECT COUNT(*) FROM input_occupancies WHERE batch_id = {batch_id}")
+        )
+        .await,
+        want,
+        "occupancy kept exactly, not doubled"
+    );
+}
+
+/// Window 1: batch persisted, then the process died before any known send
+/// result. After a restart the recovery loop must NOT resubmit on the first
+/// short poll (backoff), then replay the SAME persisted bytes, converge to
+/// confirmed, and never create a second batch or double the occupancy.
+#[tokio::test]
+async fn restart_recovers_unsent_batch_via_spaced_replay() {
+    let db = temp_db("recover-unsent");
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state = state_with_clock(&db, clock.clone()).await;
+    seed_mock_inputs(&state, "recover-unsent", 2, 0).await.unwrap();
+    let app = build_app(state.clone());
+
+    let addr = LockScript::short_address(&[0xa1; 20]);
+    let (s, b) = post_claim(&app, ip(70), ckb_req("ru-1", &addr, 10_000)).await;
+    assert_eq!(s, StatusCode::OK);
+    let claim_id = b["id"].as_i64().unwrap();
+
+    // First sender: every RPC result unclear (send attempted, outcome lost).
+    let sender = recovery_sender(state.clone(), Arc::new(UnclearNode));
+    let r1 = sender.tick().await.unwrap();
+    assert_eq!(r1.batches_created, 1);
+    assert_eq!(r1.batches_broadcast, 0);
+    let (hash0, hex0, status0) = batch_snapshot(&state, 1).await;
+    assert_eq!(status0, "batched");
+
+    // --- restart: close the pool, reopen the same file, new sender, healthy node
+    drop(sender);
+    drop(app);
+    reopen(state).await;
+    let node = Arc::new(CountingNode::accepting());
+    node.enable_confirm();
+    let state2 = state_with_clock(&db, clock.clone()).await;
+    let app2 = build_app(state2.clone());
+    let sender2 = recovery_sender(state2.clone(), node.clone());
+
+    // Short poll right after restart: still inside the backoff, so the node
+    // must NOT see a resubmit; state, hash and occupancy are untouched.
+    let r2 = sender2.tick().await.unwrap();
+    assert_eq!(r2.replays, 0, "no replay during backoff");
+    assert_eq!(node.send_count(), 0, "no short-poll resubmit");
+    let (hash1, hex1, status1) = batch_snapshot(&state2, 1).await;
+    assert_eq!(hash1, hash0);
+    assert_eq!(hex1, hex0);
+    assert_eq!(status1, status0);
+    occupancy_unchanged(&state2, 1, 1).await;
+
+    // Advance past the base backoff: the same persisted bytes are replayed.
+    clock.store(T0 + 30, Ordering::SeqCst);
+    let r3 = sender2.tick().await.unwrap();
+    assert_eq!(r3.replays, 1);
+    assert_eq!(node.send_count(), 1);
+    assert_eq!(
+        node.sent_bytes()[0],
+        (hash0.clone(), hex0.clone()),
+        "replayed bytes are the persisted bytes, bit for bit"
+    );
+    let (hash2, hex2, status2) = batch_snapshot(&state2, 1).await;
+    assert_eq!(status2, "broadcast");
+    assert_eq!(hash2, hash0, "hash never rewritten");
+    assert_eq!(hex2, hex0, "bytes never rewritten");
+
+    // Confirmable: the next tick converges the whole batch.
+    let r4 = sender2.tick().await.unwrap();
+    assert_eq!(r4.batches_confirmed, 1);
+    let (_, body) = get_claim(&app2, claim_id).await;
+    assert_eq!(body["status"], "confirmed");
+    assert_eq!(body["batch_status"], "confirmed");
+    assert_eq!(body["tx_hash"], hash0, "confirmed under the original hash");
+
+    // Exactly one batch ever, no doubled occupancy.
+    assert_eq!(count(&state2, "SELECT COUNT(*) FROM batches").await, 1);
+    occupancy_unchanged(&state2, 1, 1).await;
+
+    drop(sender2);
+    drop(app2);
+    drop(state2);
+    std::fs::remove_file(&db).ok();
+}
+
+/// Window 2: the node accepted the transaction but the send response was
+/// lost, and the app died before recording anything. On restart the recovery
+/// loop must adopt `broadcast` from the hash query alone — WITHOUT resending
+/// — and then converge to confirmed. Total sends across both processes: one.
+#[tokio::test]
+async fn node_accepted_but_response_lost_recovers_without_resend() {
+    let db = temp_db("recover-lost");
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state = state_with_clock(&db, clock.clone()).await;
+    seed_mock_inputs(&state, "recover-lost", 2, 0).await.unwrap();
+    let app = build_app(state.clone());
+
+    let addr = LockScript::short_address(&[0xa2; 20]);
+    let (s, b) = post_claim(&app, ip(71), ckb_req("rl-1", &addr, 10_000)).await;
+    assert_eq!(s, StatusCode::OK);
+    let claim_id = b["id"].as_i64().unwrap();
+
+    // The node stores the tx on send but the response never reaches us.
+    let node = Arc::new(CountingNode {
+        send_reports_unclear: true,
+        auto_confirm: AtomicBool::new(false),
+        ..CountingNode::accepting()
+    });
+    let sender = recovery_sender(state.clone(), node.clone());
+    let r1 = sender.tick().await.unwrap();
+    assert_eq!(r1.batches_created, 1);
+    assert_eq!(r1.batches_broadcast, 0, "response was lost");
+    let (hash0, hex0, status0) = batch_snapshot(&state, 1).await;
+    assert_eq!(status0, "batched", "app never learned of the acceptance");
+
+    // --- restart (app only; the node keeps its memory of the accepted tx)
+    drop(sender);
+    drop(app);
+    reopen(state).await;
+    let state2 = state_with_clock(&db, clock.clone()).await;
+    let app2 = build_app(state2.clone());
+    let sender2 = recovery_sender(state2.clone(), node.clone());
+
+    // Query-first recovery: tx_status proves the node has the hash, so the
+    // batch is adopted as broadcast with NO additional send.
+    let r2 = sender2.tick().await.unwrap();
+    assert_eq!(r2.batches_broadcast, 1);
+    assert_eq!(
+        node.send_count(),
+        1,
+        "exactly one send ever: recovery queried instead of resubmitting"
+    );
+    let (hash1, hex1, status1) = batch_snapshot(&state2, 1).await;
+    assert_eq!(status1, "broadcast");
+    assert_eq!(hash1, hash0, "original hash kept");
+    assert_eq!(hex1, hex0, "original bytes kept");
+
+    // Then the node confirms; the batch converges.
+    node.enable_confirm();
+    let r3 = sender2.tick().await.unwrap();
+    assert_eq!(r3.batches_confirmed, 1);
+    let (_, body) = get_claim(&app2, claim_id).await;
+    assert_eq!(body["status"], "confirmed");
+    assert_eq!(body["tx_hash"], hash0);
+    assert_eq!(node.send_count(), 1, "still no resend");
+
+    assert_eq!(count(&state2, "SELECT COUNT(*) FROM batches").await, 1);
+    occupancy_unchanged(&state2, 1, 1).await;
+
+    drop(sender2);
+    drop(app2);
+    drop(state2);
+    std::fs::remove_file(&db).ok();
+}
+
+/// Window 3: the app marked the batch `broadcast`, then BOTH the app and the
+/// (mock) node restarted — a brand-new node instance has never seen the hash.
+/// The batch must keep its original state and hash, not be regrouped, and be
+/// reconciled by replaying the SAME persisted bytes once the backoff elapses.
+#[tokio::test]
+async fn broadcast_lost_across_new_node_instance_replays_same_bytes() {
+    let db = temp_db("recover-newnode");
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state = state_with_clock(&db, clock.clone()).await;
+    seed_mock_inputs(&state, "recover-newnode", 2, 0).await.unwrap();
+    let app = build_app(state.clone());
+
+    let addr = LockScript::short_address(&[0xa3; 20]);
+    let (s, b) = post_claim(&app, ip(72), ckb_req("nn-1", &addr, 10_000)).await;
+    assert_eq!(s, StatusCode::OK);
+    let claim_id = b["id"].as_i64().unwrap();
+
+    // First process: normal broadcast against node A.
+    let node_a = Arc::new(CountingNode::accepting());
+    let sender = recovery_sender(state.clone(), node_a.clone());
+    let r1 = sender.tick().await.unwrap();
+    assert_eq!(r1.batches_broadcast, 1);
+    let (hash0, hex0, status0) = batch_snapshot(&state, 1).await;
+    assert_eq!(status0, "broadcast");
+
+    // --- restart everything, including a brand-new mock node instance
+    drop(sender);
+    drop(app);
+    reopen(state).await;
+    let node_b = Arc::new(CountingNode::accepting());
+    node_b.enable_confirm();
+    let state2 = state_with_clock(&db, clock.clone()).await;
+    let app2 = build_app(state2.clone());
+    let sender2 = recovery_sender(state2.clone(), node_b.clone());
+
+    // The new node cannot find the hash: keep tracking the broadcast batch,
+    // change nothing, and do not resubmit during the backoff.
+    let r2 = sender2.tick().await.unwrap();
+    assert_eq!(r2.replays, 0);
+    assert_eq!(r2.batches_confirmed, 0, "unknown hash is not a confirmation");
+    assert_eq!(node_b.send_count(), 0);
+    let (hash1, hex1, status1) = batch_snapshot(&state2, 1).await;
+    assert_eq!(status1, "broadcast", "kept tracking, original state kept");
+    assert_eq!(hash1, hash0, "original hash kept");
+    assert_eq!(hex1, hex0, "original bytes kept");
+    occupancy_unchanged(&state2, 1, 1).await;
+
+    // After the backoff the same bytes reconcile the new node; then it
+    // confirms: the scenario converges without a second batch.
+    clock.store(T0 + 30, Ordering::SeqCst);
+    let r3 = sender2.tick().await.unwrap();
+    assert_eq!(r3.replays, 1);
+    assert_eq!(node_b.send_count(), 1);
+    assert_eq!(
+        node_b.sent_bytes()[0],
+        (hash0.clone(), hex0.clone()),
+        "new node instance receives the original persisted bytes"
+    );
+    let r4 = sender2.tick().await.unwrap();
+    assert_eq!(r4.batches_confirmed, 1);
+    let (_, body) = get_claim(&app2, claim_id).await;
+    assert_eq!(body["status"], "confirmed");
+    assert_eq!(body["tx_hash"], hash0);
+
+    assert_eq!(count(&state2, "SELECT COUNT(*) FROM batches").await, 1);
+    occupancy_unchanged(&state2, 1, 1).await;
+
+    drop(sender2);
+    drop(app2);
+    drop(state2);
+    std::fs::remove_file(&db).ok();
+}
+
+/// Rejection windows: a definite rejection or an input conflict reported by
+/// the node is terminal. The batch and its members are never mistaken for
+/// confirmed, the claims are never regrouped into a new batch (even against a
+/// later healthy node with the backoff long elapsed), and the original hash,
+/// bytes, occupancy and the rejection reason are preserved for review.
+#[tokio::test]
+async fn definite_rejection_and_input_conflict_are_terminal() {
+    let cases = [
+        ("reject-ckb", "ckb", "input conflict: mock outpoint (0xdead, 0) already spent", "conflict"),
+        ("reject-cwbtc", "cwbtc", "definitely rejected: malformed mock witness", "rejected"),
+    ];
+    for (name, asset, reason, substr) in cases {
+        let db = temp_db(name);
+        let clock = Arc::new(AtomicI64::new(T0));
+        let state = state_with_clock(&db, clock.clone()).await;
+        seed_mock_inputs(&state, name, 2, 2).await.unwrap();
+        let app = build_app(state.clone());
+
+        let addr = LockScript::short_address(&[0xa4; 20]);
+        let body = if asset == "ckb" {
+            ckb_req("rj-1", &addr, 10_000)
+        } else {
+            cwbtc_req("rj-1", &addr)
+        };
+        let (s, b) = post_claim(&app, ip(73), body).await;
+        assert_eq!(s, StatusCode::OK, "{name}: intake");
+        let claim_id = b["id"].as_i64().unwrap();
+
+        // First tick: the node rejects the send (here: an input conflict).
+        let rejecting = Arc::new(CountingNode {
+            reject_reason: Some(reason.to_string()),
+            ..CountingNode::accepting()
+        });
+        let sender = recovery_sender(state.clone(), rejecting.clone());
+        let r1 = sender.tick().await.unwrap();
+        assert_eq!(r1.batches_rejected, 1, "{name}: rejection recorded");
+        let (hash0, hex0, status0) = batch_snapshot(&state, 1).await;
+        assert_eq!(status0, "batched", "{name}: stored status kept as evidence");
+        let rejected_at: Option<i64> =
+            sqlx::query_scalar("SELECT rejected_at FROM batches WHERE id = 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert!(rejected_at.is_some(), "{name}: terminal marker set");
+        let kept: String =
+            sqlx::query_scalar("SELECT rejection_reason FROM batches WHERE id = 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(kept, reason, "{name}: reason preserved verbatim");
+
+        // --- restart against a HEALTHY node, backoff long elapsed
+        drop(sender);
+        drop(app);
+        reopen(state).await;
+        let healthy = Arc::new(CountingNode::accepting());
+        healthy.enable_confirm();
+        let state2 = state_with_clock(&db, clock.clone()).await;
+        let app2 = build_app(state2.clone());
+        let sender2 = recovery_sender(state2.clone(), healthy.clone());
+        clock.store(T0 + 10_000, Ordering::SeqCst);
+        for _ in 0..3 {
+            sender2.tick().await.unwrap();
+        }
+
+        // Never confirmed, never re-issued, never regrouped.
+        assert_eq!(healthy.send_count(), 0, "{name}: rejected batch is skipped entirely");
+        assert_eq!(
+            count(&state2, "SELECT COUNT(*) FROM batches").await,
+            1,
+            "{name}: no second batch"
+        );
+        let (hash1, hex1, _) = batch_snapshot(&state2, 1).await;
+        assert_eq!(hash1, hash0, "{name}: hash untouched");
+        assert_eq!(hex1, hex0, "{name}: bytes untouched");
+        occupancy_unchanged(&state2, 1, 1).await;
+        assert_eq!(
+            count(&state2, "SELECT COUNT(*) FROM claims WHERE status = 'failed'").await,
+            1,
+            "{name}: claim terminal, not re-queued"
+        );
+        assert_eq!(
+            count(&state2, "SELECT COUNT(*) FROM claims WHERE status IN ('batched','broadcast','confirmed')").await,
+            0,
+            "{name}: never mistreated as confirmed"
+        );
+
+        // Public API shows an explainable failure with the preserved reason.
+        let (_, body2) = get_claim(&app2, claim_id).await;
+        assert_eq!(body2["status"], "failed");
+        assert_eq!(body2["batch_status"], "rejected");
+        assert!(
+            body2["rejection_reason"]
+                .as_str()
+                .unwrap()
+                .contains(substr),
+            "{name}: reason visible via API"
+        );
+
+        drop(sender2);
+        drop(app2);
+        drop(state2);
+        std::fs::remove_file(&db).ok();
+    }
 }

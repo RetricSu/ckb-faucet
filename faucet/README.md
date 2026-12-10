@@ -41,7 +41,7 @@ cargo run -- --db faucet.db --addr 127.0.0.1:3000 --no-sender
 | 方法与路径 | 行为 |
 | --- | --- |
 | `POST /api/claims` | 提交 `{asset, address, amount, request_id}`；成功返回 `{id, status:"queued", deduped}` |
-| `GET /api/claims/{id}` | 查询申请，返回资产、地址、金额（`amount` 为提交单位精确整数，`amount_base` 为库存单位）、状态、`request_id`、`created_at`；已分批时附 `batch_id`、`tx_hash`、`batch_status`（同批成员返回同一交易哈希） |
+| `GET /api/claims/{id}` | 查询申请，返回资产、地址、金额（`amount` 为提交单位精确整数，`amount_base` 为库存单位）、状态、`request_id`、`created_at`；已分批时附 `batch_id`、`tx_hash`、`batch_status`（同批成员返回同一交易哈希）；批次被明确拒绝/输入冲突时为 `batch_status:"rejected"` + `rejection_reason` |
 
 幂等与冲突：`request_id` 全局唯一。相同 `request_id` + 相同规范化参数（资产 + 规范化 lock script + 金额）返回原记录（`deduped:true`，不重复占额度）；参数不同返回 `409 request_conflict`。收款身份是**规范化 lock script**：同一私钥的 legacy 短地址与 CKB2021 全地址视为同一收款人，共享额度。
 
@@ -68,8 +68,16 @@ cargo run -- --db faucet.db --addr 127.0.0.1:3000 --no-sender
   （outpoint 为主键，最后一道防线）。同一申请不会进两批，同一模拟输入不会分给两批。
 - **事务外 RPC**：交易、批次成员、输入占用持久化之后才调用 mock RPC，只发送已存库的
   字节。接受后同一短事务推进整批 `broadcast`；确认轮询到达门槛后推进 `confirmed`。
-- **RPC 不确定（最小保护）**：保留原哈希与占用，批次停在 `batched`；下一轮用同一存库
-  字节重发，绝不重建交易。不做完整重启重播、故障注入矩阵或实际签名。
+- **重启与广播故障恢复（architecture §6）**：`batched` 与 `broadcast` 两种在途批次都先按
+  持久化哈希向 mock RPC 查询，再按可核查结果处置——已确认就更新整批与成员（含“发送结果丢失
+  但节点已接受/已确认”的 `batched` 批次）；已接受就转为或保持 `broadcast` 继续跟踪，不补发；
+  明确拒绝或输入冲突记入终态标记 `rejected_at` + 原因，成员转 `failed`，原哈希、交易字节与
+  输入占用全部保留供排查，绝不重新组批；暂时查不到则保持原状态，按退避间隔
+  （`replay_base` 起、翻倍至 `replay_max`）重播**同一份存库字节**，退避期内短轮询不会重复提交，
+  每次观测结果都记录在批次的 `last_rpc_outcome`/`send_attempts`/`last_send_at` 证据列上。
+- **迁移 `0003_sender_recovery.sql`**：给 `batches` 追加恢复证据列（`send_attempts`、
+  `last_send_at`、`last_rpc_outcome`、`rejected_at`、`rejection_reason`）。不重建表、不改
+  已应用迁移；终态拒绝用 `rejected_at IS NOT NULL` 标记，`status` 保留原值作证据。
 - **迁移 `0002_sender.sql`**：`batches`、`claims.batch_id`（可空，迁移前旧行照常读写）、
   `mock_inputs`（两资产独立库存）、`input_occupancies`。已应用库启动时自动补迁。
 
@@ -105,13 +113,33 @@ cargo test
 新增发送器 5 项（`tests/sender.rs`）：两资产端到端到达 `confirmed`（含
 `sha256(tx_hex)==tx_hash` 复核、公共响应不暴露 `source_ip`）；同资产 3 笔组成同一批共享哈希；
 8 个并发 tick + 重复 tick 不重领申请、不重复占用输入、无孤儿成员；库存不足
-（1 个 cWBTC 输入 vs 11 笔申请）时 10 笔成批、1 笔保留 `queued`；mock RPC 不确定时保留原哈希与占用、
-下轮用同一字节重发。
+（1 个 cWBTC 输入 vs 11 笔申请）时 10 笔成批、1 笔保留 `queued`；mock RPC 不确定时保留原哈希与占用。
+
+发送器恢复 4 项（同文件，确定性模拟 RPC + 文件 SQLite，均通过关闭重开数据库、构造新发送器复现重启）：
+
+| 测试 | 复现的窗口 | 关键断言 |
+| --- | --- | --- |
+| `restart_recovers_unsent_batch_via_spaced_replay` | 批次持久化后、发送结果未知即中止 | 退避期内不重复提交；退避后重播的是原存库字节（逐位相等）；最终整批 `confirmed`；全程只有一个批次、哈希与字节不改写、输入占用不翻倍 |
+| `node_accepted_but_response_lost_recovers_without_resend` | 节点已接受但发送响应丢失后重启 | 恢复时先按哈希查询，直接采纳 `broadcast`，全程只发送过一次（不重发）；随后收敛 `confirmed` |
+| `broadcast_lost_across_new_node_instance_replays_same_bytes` | 应用已标 `broadcast`，重启后连 mock 节点也是新实例、查不到哈希 | 保持 `broadcast` 继续跟踪、不重建交易；退避后用同一份字节对账并最终 `confirmed` |
+| `definite_rejection_and_input_conflict_are_terminal` | 明确拒绝 / 输入冲突（CKB 与 cWBTC 各一例） | 终态标记 + 原因保留；换成健康节点、退避过后也不会被当已确认、不会重新发放或重新组批；成员 `failed`，占用与字节保留，API 可见 `batch_status:"rejected"` 与原因 |
+
+可复跑命令：
+
+```sh
+cd faucet
+cargo test                                   # 全部 24 项（20 项原有 + 4 项恢复窗口）
+cargo test --test sender                     # 发送器 9 项
+cargo test --test sender restart_recovers    # 窗口 1：批次写入后未发送就中止
+cargo test --test sender node_accepted       # 窗口 2：节点已接受但响应断掉
+cargo test --test sender broadcast_lost      # 窗口 3：broadcast 后新节点实例查不到
+cargo test --test sender definite_rejection  # 拒绝 / 输入冲突终态
+```
 
 ## 给下一单的扩展点
 
-- 发送器目前是内存态的最小保护；完整重启重播（按持久批次恢复在途交易）、故障注入矩阵、
-  真实签名与链上广播属后续任务。
+- 发送器恢复已覆盖重启重播与拒绝/冲突终态；仍属本地模拟（无真实签名、真实节点）。
+  备份恢复核对、输入冲突后的库存再投放、监控面板属后续任务。
 - `GET /api/claims/{id}` 的 `batch_status` 区分 `batched`（已持久未广播）与
   `broadcast`/`confirmed`，供前端展示等待组批/已广播/已上链。
 - `pending_claims()`（`src/lib.rs`）仍是取件入口视图；`request_id` 幂等语义在发送器重试时
