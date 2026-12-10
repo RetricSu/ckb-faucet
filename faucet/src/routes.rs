@@ -15,6 +15,12 @@ use serde_json::json;
 
 use crate::{get_claim, submit_claim, ClaimRow, FaucetState, NewClaim, SubmitError};
 
+/// Batch fields exposed by GET /api/claims/{id}: the shared mock tx hash, the
+/// stored status, and the terminal-rejection marker + preserved reason
+/// (migration 0003; rejected_at IS NOT NULL means a definite rejection or
+/// input conflict, displayed as batch_status "rejected").
+type BatchInfo = (String, String, Option<i64>, Option<String>);
+
 #[derive(Debug, Deserialize)]
 pub struct ClaimRequest {
     pub asset: String,
@@ -86,10 +92,12 @@ async fn get_claim_handler(
         Ok(Some(row)) => {
             // For batched claims, expose the shared batch tx hash (the whole
             // batch shares one mock transaction; architecture §6). source_ip
-            // stays private to the library.
-            let batch: Result<Option<(String, String)>, sqlx::Error> = match row.batch_id {
+            // stays private to the library. A terminally rejected batch
+            // (definite rejection / input conflict) surfaces as batch_status
+            // "rejected" with the preserved reason.
+            let batch: Result<Option<BatchInfo>, sqlx::Error> = match row.batch_id {
                 Some(batch_id) => sqlx::query_as(
-                    "SELECT tx_hash, status FROM batches WHERE id = ?",
+                    "SELECT tx_hash, status, rejected_at, rejection_reason FROM batches WHERE id = ?",
                 )
                 .bind(batch_id)
                 .fetch_optional(&state.pool)
@@ -111,7 +119,7 @@ async fn get_claim_handler(
     }
 }
 
-fn claim_json(row: &ClaimRow, batch: Option<&(String, String)>) -> serde_json::Value {
+fn claim_json(row: &ClaimRow, batch: Option<&BatchInfo>) -> serde_json::Value {
     // amount is reported in API units (CKB units / whole cWBTC) as the exact
     // integer it was submitted in; amount_base holds the stored integer form.
     let amount = if row.asset == "cwbtc" {
@@ -119,9 +127,14 @@ fn claim_json(row: &ClaimRow, batch: Option<&(String, String)>) -> serde_json::V
     } else {
         row.amount_base
     };
-    let (tx_hash, batch_status) = match batch {
-        Some((hash, status)) => (Some(hash.clone()), Some(status.clone())),
-        None => (None, None),
+    let (tx_hash, batch_status, rejection_reason) = match batch {
+        Some((hash, status, rejected_at, reason)) => {
+            // rejected_at IS NOT NULL marks a terminal definite rejection;
+            // the stored status keeps its pre-rejection value as evidence.
+            let shown = if rejected_at.is_some() { "rejected".to_string() } else { status.clone() };
+            (Some(hash.clone()), Some(shown), reason.clone())
+        }
+        None => (None, None, None),
     };
     json!({
         "id": row.id,
@@ -135,5 +148,6 @@ fn claim_json(row: &ClaimRow, batch: Option<&(String, String)>) -> serde_json::V
         "batch_id": row.batch_id,
         "tx_hash": tx_hash,
         "batch_status": batch_status,
+        "rejection_reason": rejection_reason,
     })
 }
