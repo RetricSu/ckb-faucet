@@ -5,7 +5,7 @@
 的 chromium-**** 或系统 Chrome）。
 
 ```sh
-npm i playwright-core   # 本目录一次性安装
+npm i   # 本目录一次性安装 playwright-core
 
 # 套件 1：基础行为（28 项断言）。前置：全新 db + arm 一笔 cWBTC 冷却：
 rm -f /tmp/faucet-check.db*
@@ -15,10 +15,11 @@ curl -s -X POST 127.0.0.1:3210/api/claims -H 'content-type: application/json' \
   -d '{"asset":"cwbtc","address":"ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz","amount":100,"request_id":"arm-cwbtc-cooldown"}'
 node page-check.js       # 截图输出到 /tmp/faucet-wide-cwbtc.png、/tmp/faucet-narrow.png
 
-# 套件 2：异步竞态（13 项断言）。前置：另一个全新 db（不要 arm）：
+# 套件 2：异步竞态（32 项断言）。前置：另一个全新 db（不要 arm；
+# 本套件消耗 8 个 CKB 模拟输入，库存需加大到 16）：
 rm -f /tmp/faucet-async.db*
 cargo run -- --db /tmp/faucet-async.db --addr 127.0.0.1:3210 \
-  --sender-poll-ms 300 --sender-confirm-ms 600
+  --sender-poll-ms 300 --sender-confirm-ms 600 --mock-ckb-inputs 16
 node async-check.js
 ```
 

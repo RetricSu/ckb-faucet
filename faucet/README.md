@@ -64,7 +64,7 @@ cargo run -- --db faucet.db --addr 127.0.0.1:3000 --no-sender
 浏览器自动化验证（无头 Chromium，playwright-core）见
 [`tests-browser/README.md`](tests-browser/README.md)：`page-check.js` 覆盖
 基础行为 28 项断言，`async-check.js` 覆盖提交快照归属、in-flight 防重入、
-存储不可用退化、旧查询迟到失效与恢复优先级等 13 项异步竞态断言。
+存储不可用退化、旧查询迟到失效与恢复优先级等 32 项异步竞态断言（含初始化恢复代际、慢响应体重入两例回归）。
 
 ## 接口
 

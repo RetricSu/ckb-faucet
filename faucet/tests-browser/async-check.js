@@ -11,11 +11,16 @@
  *      不再安排下一轮。
  *   E. 刷新恢复以“最近实际受理的 ID”为准（hash 指向旧申请时仍恢复最新）。
  *   F. 查询网络失败 → “自动重试中”提示，随后恢复并到达 confirmed。
+ *   G. 初始化恢复的首个 GET 被代际约束：预置旧申请 → 刷新 → 拦住恢复
+ *      GET → 提交新申请 → 释放旧响应，页面与轮询只跟踪新申请。
+ *   H. 慢响应体（headers 已返回、body 解析被延迟）期间 inflight 不释放，
+ *      requestSubmit 重入被挡，只发一次 POST。
  *
- * 前置条件（全新数据库，不要 arm 冷却；第一笔就是浏览器内 cWBTC 确认）：
+ * 前置条件（全新数据库，不要 arm 冷却；第一笔就是浏览器内 cWBTC 确认。
+ * 本套件共消耗 8 个 CKB 模拟输入，需把库存加大到 16）：
  *   rm -f /tmp/faucet-async.db*
  *   cargo run -- --db /tmp/faucet-async.db --addr 127.0.0.1:3210 \
- *     --sender-poll-ms 300 --sender-confirm-ms 600
+ *     --sender-poll-ms 300 --sender-confirm-ms 600 --mock-ckb-inputs 16
  *
  * 运行：npm i playwright-core && node async-check.js
  * 可用 FAUCET_BASE 覆盖目标地址（默认 http://127.0.0.1:3210）。
@@ -236,6 +241,95 @@ const readStore = (page) =>
     await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed", null, { timeout: 8000 });
     ok("F: polling recovers to confirmed", true);
     ok("F: retried after failure", get7 >= 2, `GET /7 count=${get7}`);
+    await ctx.close();
+  }
+
+  /* ---- G. 初始化恢复 GET 晚于新提交返回：不得回填/覆盖/续排 ---- */
+  {
+    const { page, ctx } = await newPage();
+    // 预置旧申请：ckb 10000 → id 8（存储与 hash 都指向它）
+    await page.goto(BASE + "/");
+    await page.fill("#address", ADDR);
+    await page.check('input[name="amount"][value="10000"]');
+    await page.click("#submit");
+    await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed", null, { timeout: 8000 });
+    ok("G: old claim accepted", (await page.locator("#status h2").textContent()).includes("#8"));
+
+    // 刷新：初始化恢复的首个 GET /8 被扣住
+    let release8;
+    const gate8 = new Promise((r) => { release8 = r; });
+    let get8 = 0;
+    await page.route("**/api/claims/8", async (route) => {
+      get8++;
+      await gate8;
+      const resp = await route.fetch();
+      await route.fulfill({ response: resp });
+    });
+    await page.reload();
+    await page.waitForFunction(() => true); // 让路由先注册
+    await page.waitForTimeout(300);
+    ok("G: init restore GET held", get8 >= 1, `GET /8 count=${get8}`);
+
+    // 恢复被扣住期间提交新申请（100000 → id 9）
+    await page.fill("#address", ADDR); // 回填被扣住，地址需先补上
+    await page.check('input[name="amount"][value="100000"]');
+    await page.click("#submit");
+    await page.waitForFunction(
+      () => document.querySelector("#status .state")?.dataset.state === "confirmed"
+        && document.querySelector("#status h2").textContent.includes("#9"),
+      null, { timeout: 8000 }
+    );
+    ok("G: new claim takes over while restore in flight", true);
+
+    release8(); // 旧恢复响应迟到到达
+    await delay(1200);
+    ok("G: stale restore does not overwrite UI",
+      (await page.locator("#status h2").textContent()).includes("#9"),
+      await page.locator("#status h2").textContent());
+    ok("G: stale restore does not backfill form",
+      (await page.locator('input[name="amount"]:checked').inputValue()) === "100000");
+    ok("G: stale restore not rescheduled", get8 === 1, `GET /8 count=${get8}`);
+    await ctx.close();
+  }
+
+  /* ---- H. 慢响应体（headers 已返回、body 未读完）期间不可重入 ---- */
+  {
+    const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+    // 延迟 POST 的 body 解析 800ms：fetch promise 在 headers 到达时即解决，
+    // 旧实现在此已解除 inflight，窗口内第二次提交会真的发出 POST。
+    await ctx.addInitScript(() => {
+      const orig = window.fetch.bind(window);
+      window.fetch = async (...args) => {
+        const res = await orig(...args);
+        const isPostClaims =
+          typeof args[0] === "string" && args[0].endsWith("/api/claims") &&
+          args[1] && args[1].method === "POST";
+        if (isPostClaims) {
+          const origJson = res.json.bind(res);
+          res.json = async () => {
+            await new Promise((r) => setTimeout(r, 800));
+            return origJson();
+          };
+        }
+        return res;
+      };
+    });
+    const page = await ctx.newPage();
+    let posts = 0;
+    await page.route("**/api/claims", async (route) => {
+      if (route.request().method() === "POST") posts++;
+      const resp = await route.fetch();
+      await route.fulfill({ response: resp });
+    });
+    await page.goto(BASE + "/");
+    await page.fill("#address", ADDR);
+    await page.check('input[name="amount"][value="10000"]');
+    await page.click("#submit");
+    await delay(250); // 已进入 body 解析窗口（fetch 已解决、json 被扣 800ms）
+    await page.evaluate(() => document.getElementById("claim-form").requestSubmit());
+    await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed", null, { timeout: 10000 });
+    ok("H: slow body cannot re-enter submit", posts === 1, `posts=${posts}`);
+    ok("H: single claim tracked", (await page.locator("#status h2").textContent()).includes("#10"));
     await ctx.close();
   }
 

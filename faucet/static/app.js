@@ -328,11 +328,12 @@
     // 改金额，都不影响受理结果记到这组参数名下。
     const snapshot = currentParams();
     const requestId = requestIdForParams(snapshot);
+    // 受理成功前的整个窗口都不可重入：inflight 覆盖响应体解析与受理
+    // 记录，慢响应体（headers 已返回、body 未读完）期间同样挡住重复提交。
     inflight = true;
     setBusy(true);
-    let res;
     try {
-      res = await fetch("/api/claims", {
+      const res = await fetch("/api/claims", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -345,43 +346,40 @@
           request_id: requestId,
         }),
       });
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const body = await res.json();
+          if (body && body.detail) detail = body.detail;
+          else if (body && body.error) detail = body.error;
+        } catch { /* 保留 HTTP 状态说明 */ }
+        if (res.status === 429) {
+          showError(`额度暂时不可用（429）：${detail}`);
+        } else if (res.status === 409) {
+          showError(`申请冲突（409）：${detail}。修改任一参数即会开启新申请。`);
+        } else if (res.status === 400) {
+          showError(`请求无效（400）：${detail}`);
+        } else {
+          showError(`服务暂时不可用（HTTP ${res.status}）：${detail}。可稍后重试。`);
+        }
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (!data || typeof data.id !== "number") {
+        showError("服务响应无法解析，请稍后重试。");
+        return;
+      }
+      // 受理成功：把申请 ID 记到提交快照的参数名下，刷新后可经 URL hash
+      // 或本机存储恢复查询。保留当前查询参数（?asset= 深链）。
+      recordClaimId(snapshot, data.id);
+      history.replaceState(null, "", `${location.search}#claim=${data.id}`);
+      startPolling(data.id);
     } catch {
       showError("网络暂时不可用，本次未确认是否受理。请重试：相同参数会复用原 request_id，不会重复占额度。");
-      return;
     } finally {
       inflight = false;
       setBusy(false);
     }
-
-    if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
-      try {
-        const body = await res.json();
-        if (body && body.detail) detail = body.detail;
-        else if (body && body.error) detail = body.error;
-      } catch { /* 保留 HTTP 状态说明 */ }
-      if (res.status === 429) {
-        showError(`额度暂时不可用（429）：${detail}`);
-      } else if (res.status === 409) {
-        showError(`申请冲突（409）：${detail}。修改任一参数即会开启新申请。`);
-      } else if (res.status === 400) {
-        showError(`请求无效（400）：${detail}`);
-      } else {
-        showError(`服务暂时不可用（HTTP ${res.status}）：${detail}。可稍后重试。`);
-      }
-      return;
-    }
-
-    const data = await res.json().catch(() => null);
-    if (!data || typeof data.id !== "number") {
-      showError("服务响应无法解析，请稍后重试。");
-      return;
-    }
-    // 受理成功：把申请 ID 记到提交快照的参数名下，刷新后可经 URL hash
-    // 或本机存储恢复查询。保留当前查询参数（?asset= 深链）。
-    recordClaimId(snapshot, data.id);
-    history.replaceState(null, "", `${location.search}#claim=${data.id}`);
-    startPolling(data.id);
   }
 
   form.addEventListener("submit", (e) => {
@@ -414,33 +412,43 @@
 
   if (restoreId !== null) {
     renderClaimNote(restoreId, "已恢复上次提交的申请，继续查询状态…");
+    // 捕获恢复代际：与 startPolling/poll 同一代际约束。此后任何新提交
+    // 都会自增 pollGen，本恢复的迟到响应一律不得回填表单、覆盖 UI 或
+    // 为旧 ID 续排轮询。
+    const gen = pollGen;
     (async () => {
+      let res;
       try {
-        const res = await fetch(`/api/claims/${restoreId}`);
-        if (res.ok) {
-          const data = await res.json();
-          // 以服务端记录回填表单：资产 Tab、地址、金额。显式 ?asset= 深链
-          // 优先：只展示状态，不改动用户选定的资产 Tab。
-          if (!deepLinked) {
-            addressInput.value = data.address;
-            if (data.asset === "ckb" || data.asset === "cwbtc") {
-              setAsset(data.asset, false);
-            }
-            if (data.asset === "ckb") {
-              const radio = form.querySelector(`input[name="amount"][value="${data.amount}"]`);
-              if (radio) radio.checked = true;
-            }
-          }
-          renderClaim(data);
-          if (data.batch_status !== "rejected" && !TERMINAL.has(data.status)) {
-            schedulePoll(restoreId, pollGen);
-          }
-          return;
-        }
+        res = await fetch(`/api/claims/${restoreId}`);
       } catch {
-        /* 网络不可用时按 renderClaimNote 的提示继续轮询 */
+        if (gen !== pollGen) return;
+        poll(restoreId, gen); // 网络失败：沿用 poll 的重试语义
+        return;
       }
-      poll(restoreId, pollGen);
+      if (gen !== pollGen) return;
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (gen !== pollGen || !data) return;
+        // 以服务端记录回填表单：资产 Tab、地址、金额。显式 ?asset= 深链
+        // 优先：只展示状态，不改动用户选定的资产 Tab。
+        if (!deepLinked) {
+          addressInput.value = data.address;
+          if (data.asset === "ckb" || data.asset === "cwbtc") {
+            setAsset(data.asset, false);
+          }
+          if (data.asset === "ckb") {
+            const radio = form.querySelector(`input[name="amount"][value="${data.amount}"]`);
+            if (radio) radio.checked = true;
+          }
+        }
+        renderClaim(data);
+        if (data.batch_status !== "rejected" && !TERMINAL.has(data.status)) {
+          schedulePoll(restoreId, gen);
+        }
+        return;
+      }
+      // 非 2xx（404 / 暂时失败）：交给 poll 的既有分支处理
+      poll(restoreId, gen);
     })();
   }
 })();

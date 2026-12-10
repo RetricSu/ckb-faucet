@@ -1,0 +1,13 @@
+{
+  "name": "faucet-tests-browser",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headless-Chromium checks for the same-origin claim page (see README.md)",
+  "scripts": {
+    "page-check": "node page-check.js",
+    "async-check": "node async-check.js"
+  },
+  "dependencies": {
+    "playwright-core": "^1.65.2"
+  }
+}
