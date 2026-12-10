@@ -1009,6 +1009,159 @@ async fn replay_entry_rejection_with_unclear_recheck_keeps_broadcast() {
 }
 
 #[tokio::test]
+async fn replay_cap_pauses_broadcast_but_keeps_classifying() {
+    // At the replay cap, a NotFound must NOT re-broadcast — but the batch
+    // keeps being classified by hash every tick: an unclear query keeps
+    // everything untouched, and once the node confirms, the batch advances.
+    // No claim may be failed based on the attempt count (Manager review).
+    let db = temp_db("real-cap");
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state = Arc::new(FaucetState {
+        pool: connect(&db).await.unwrap(),
+        now: {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        },
+        quotas: QuotaConfig::default(),
+        mode: ServiceMode::PudgeReal,
+    });
+    let app = router(state.clone());
+    let addr = LockScript::short_address(&[0x95; 20]);
+    let (_, b) = post_claim(&app, ckb_req("cap-1", &addr, 10_000)).await;
+    let claim_id = b["id"].as_i64().unwrap();
+
+    // First send is unclear: batch persisted as 'batched', one attempt.
+    let node = Arc::new(CountingNode::new(
+        RpcOutcome::Unclear("send timeout".into()),
+        RpcOutcome::Unclear("status timeout".into()),
+    ));
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(CkbOnlyEngine {
+            built: fake_built_tx(1),
+            raw: false,
+        }),
+        sender_cfg(),
+    );
+    let r1 = sender.tick().await.unwrap();
+    assert_eq!(r1.batches_created, 1);
+    assert_eq!(node.send_count(), 1);
+    // Pin the batch at the replay cap.
+    sqlx::query("UPDATE batches SET send_attempts = 50 WHERE id = 1")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // At cap: NotFound must pause re-broadcast without any state change...
+    clock.store(T0 + 10_000, Ordering::SeqCst); // backoff long elapsed
+    node.script_status(vec![RpcOutcome::NotFound("gone".into())]);
+    let r2 = sender.tick().await.unwrap();
+    assert_eq!(r2.replays, 0, "re-broadcast paused at the cap");
+    assert_eq!(node.send_count(), 1, "no extra send at the cap");
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM batches WHERE status = 'batched'").await,
+        1
+    );
+    assert_eq!(count(&state, "SELECT COUNT(*) FROM input_occupancies").await, 1);
+    let outcome: String = sqlx::query_scalar("SELECT last_rpc_outcome FROM batches")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert!(
+        outcome.contains("paused"),
+        "pause recorded as evidence: {outcome}"
+    );
+
+    // ...an unclear query keeps everything untouched (no send)...
+    node.script_status(vec![RpcOutcome::Unclear("status timeout".into())]);
+    let r3 = sender.tick().await.unwrap();
+    assert_eq!(node.send_count(), 1, "unclear at cap sends nothing");
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM batches WHERE status = 'batched'").await,
+        1
+    );
+
+    // ...and once the node confirms, the batch advances — still no resend.
+    node.script_status(vec![RpcOutcome::Confirmed]);
+    let r4 = sender.tick().await.unwrap();
+    assert_eq!(r4.batches_confirmed, 1, "confirmed classification still works at cap");
+    assert_eq!(node.send_count(), 1, "classification never re-broadcasts");
+    let status: String = sqlx::query_scalar("SELECT status FROM claims WHERE id = ?")
+        .bind(claim_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "confirmed");
+    std::fs::remove_file(&db).ok();
+}
+
+#[tokio::test]
+async fn replay_cap_with_tx_in_pool_never_terminates() {
+    // At the cap, a tx that is still in the node's pool must be adopted /
+    // tracked — never failed (Manager review).
+    let db = temp_db("real-cap-pool");
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state = Arc::new(FaucetState {
+        pool: connect(&db).await.unwrap(),
+        now: {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        },
+        quotas: QuotaConfig::default(),
+        mode: ServiceMode::PudgeReal,
+    });
+    let app = router(state.clone());
+    let addr = LockScript::short_address(&[0x96; 20]);
+    post_claim(&app, ckb_req("capp-1", &addr, 10_000)).await;
+
+    let node = Arc::new(CountingNode::new(
+        RpcOutcome::Unclear("send timeout".into()),
+        RpcOutcome::Unclear("status timeout".into()),
+    ));
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(CkbOnlyEngine {
+            built: fake_built_tx(1),
+            raw: false,
+        }),
+        sender_cfg(),
+    );
+    sender.tick().await.unwrap();
+    sqlx::query("UPDATE batches SET send_attempts = 50 WHERE id = 1")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    clock.store(T0 + 10_000, Ordering::SeqCst);
+    // First tick: NotFound (paused). Second tick: the node actually has the
+    // tx in its pool all along -> adopt broadcast, keep tracking.
+    node.script_status(vec![
+        RpcOutcome::NotFound("gone".into()),
+        RpcOutcome::Accepted,
+    ]);
+    let r2 = sender.tick().await.unwrap();
+    assert_eq!(r2.replays, 0);
+    assert_eq!(node.send_count(), 1, "no re-broadcast at the cap");
+    let r3 = sender.tick().await.unwrap();
+    assert_eq!(r3.batches_rejected, 0, "in-pool tx must never be failed");
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM batches WHERE status = 'broadcast'").await,
+        1,
+        "in-pool tx adopted as broadcast at the cap"
+    );
+    assert_eq!(node.send_count(), 1);
+    let rejected_at: Option<i64> =
+        sqlx::query_scalar("SELECT rejected_at FROM batches")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(rejected_at.is_none(), "no terminal marker for an in-pool tx");
+    std::fs::remove_file(&db).ok();
+}
+
+#[tokio::test]
 async fn failed_persistence_never_broadcasts() {
     let db = temp_db("real-race");
     let state = test_state(&db, ServiceMode::PudgeReal).await;

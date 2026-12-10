@@ -42,6 +42,32 @@ $ curl -s http://127.0.0.1:13001/api/claims/2
   链接与「Pudge（ckb_testnet）链上交易，可在区块浏览器核对。」提示。
 - 因此申请 1 在实模式页面显示为：**已上链**，哈希 `0x15be07d7…63e0`，带区块浏览器链接。
 
+## 真实浏览器渲染断言（2026-12-10，无头 Chromium，playwright-core）
+
+封闭发送路径：`pudge-real-demo.db`（含 WAL/SHM）复制到临时副本，服务以 `--real-ckb
+--no-sender` 对副本运行（发送器完全关闭，queued 申请不可能被消费、不会有任何广播），
+浏览器打开 `/#claim=1` 等待状态渲染。脚本：`faucet/tests-browser/real-page-check.js`
+（复跑前需 `cd faucet/tests-browser && npm ci`）。
+
+实测断言输出：
+
+```json
+{
+ "label": "已上链",
+ "href": "https://testnet.explorer.nervos.org/transaction/0x15be07d7ae3e21ea521963a28a25d7958e9a01478bc36b4c096cfeb094b263e0",
+ "txShown": "0x15be07d7ae3e21ea521963a28a25d7958e9a01478bc36b4c096cfeb094b263e0",
+ "banner": "当前为 Pudge 测试网真实发放模式（ckb_testnet）：…",
+ "okLabel": true, "okLink": true, "okHash": true, "okBanner": true
+}
+ALL PAGE DISPLAY ASSERTIONS PASSED
+```
+
+渲染截图：`task-b3e1e94651-page-real-mode.png`（页面横幅=实模式文案，状态=「已上链」，
+哈希=0x15be07d7…63e0，链接指向该哈希的区块浏览器交易页）。
+
+封闭核对（页面断言后查询副本库）：`batches (1,)`、`claims [(1,'confirmed'),(2,'queued')]`
+——无任何新批次、无新广播，申请 2 原样排队。
+
 ## 只读核对（服务运行一个轮询周期后查询测试库）
 
 ```text

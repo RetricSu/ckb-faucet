@@ -173,11 +173,15 @@ struct PendingBatch {
     last_send_at: Option<i64>,
 }
 
-/// After this many (re)send attempts with the tx still not verifiably on
-/// chain, a rejected batch is parked as terminal-for-review instead of
-/// retrying forever at the capped backoff interval (review finding F-A /
-/// incremental re-review).
-const MAX_SEND_ATTEMPTS_BEFORE_PARK: i64 = 50;
+/// Replay cap: a batch whose node definitively reports NOT FOUND is only
+/// re-broadcast up to this many attempts (growing backoff between them).
+/// Past the cap the sender PAUSES re-broadcasting — state, the original
+/// hash and input occupancy all stay untouched, the batch keeps being
+/// classified by hash on every tick (Confirmed/Accepted/Unclear still
+/// handled normally), and the pause is recorded as evidence for manual
+/// review. Nothing is ever failed based on the attempt count alone
+/// (Manager review).
+const MAX_REPLAY_ATTEMPTS: i64 = 50;
 
 /// Outcome of one (re)send attempt, recorded as evidence on the batch row.
 const OUTCOME_ACCEPTED: &str = "send accepted by node";
@@ -277,11 +281,26 @@ impl Sender {
                 RpcOutcome::NotFound(why) => {
                     // The one signal that permits replaying the persisted
                     // bytes — and only after the backoff, so a short poll
-                    // never resubmits.
+                    // never resubmits. Past the replay cap, pause
+                    // re-broadcasting (state, hash and occupancy untouched,
+                    // classification by hash continues) and record the pause
+                    // as evidence for manual review.
                     if self.due_for_replay(b.send_attempts, b.last_send_at) {
-                        report.replays += 1;
-                        self.replay(&b, &format!("not found: {why}"), report)
+                        if b.send_attempts >= MAX_REPLAY_ATTEMPTS {
+                            self.note_outcome(
+                                b.id,
+                                &format!(
+                                    "not found: {why}; replay cap {MAX_REPLAY_ATTEMPTS} reached, \
+                                     re-broadcast paused; state, hash and occupancy kept \
+                                     for manual review"
+                                ),
+                            )
                             .await?;
+                        } else {
+                            report.replays += 1;
+                            self.replay(&b, &format!("not found: {why}"), report)
+                                .await?;
+                        }
                     } else {
                         self.note_outcome(
                             b.id,
@@ -365,19 +384,6 @@ impl Sender {
         reason: &str,
         report: &mut TickReport,
     ) -> Result<(), SenderError> {
-        if b.send_attempts >= MAX_SEND_ATTEMPTS_BEFORE_PARK {
-            self.record_rejection(
-                b.id,
-                &format!(
-                    "{reason}; parked after {} send attempts without a verifiable \
-                     on-chain result; needs manual review",
-                    b.send_attempts
-                ),
-            )
-            .await?;
-            report.batches_rejected += 1;
-            return Ok(());
-        }
         match rpc_status(&self.node, &b.tx_hash).await {
             RpcOutcome::Confirmed => {
                 self.confirm_batch(b.id).await?;
