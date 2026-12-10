@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CKB 测试网水龙头 · 本地演示</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main class="page">
+  <header class="masthead">
+    <h1>CKB 测试网水龙头</h1>
+    <p class="tagline">同一页面领取 CKB 与 cWBTC · 面向开发者的本地演示环境</p>
+    <p class="mock-banner" role="note">当前为本地模拟：交易哈希由确定性的 mock RPC 生成，可复制核对，但不会广播上链，也不提供链上链接。</p>
+  </header>
+
+  <div class="tabs" role="tablist" aria-label="选择资产">
+    <button type="button" role="tab" id="tab-ckb" data-asset="ckb"
+            aria-selected="true" aria-controls="claim-panel">CKB</button>
+    <button type="button" role="tab" id="tab-cwbtc" data-asset="cwbtc"
+            aria-selected="false" aria-controls="claim-panel" tabindex="-1">cWBTC</button>
+  </div>
+
+  <div id="claim-panel" role="tabpanel" aria-labelledby="tab-ckb">
+    <form id="claim-form" novalidate>
+      <div class="field">
+        <label for="address">收款地址（Pudge 测试网）</label>
+        <input id="address" name="address" type="text" autocomplete="off"
+               spellcheck="false" placeholder="ckt1…">
+        <p class="hint">同一私钥的 legacy 短地址与 CKB2021 全地址视为同一收款人。</p>
+      </div>
+
+      <fieldset class="field">
+        <legend>领取金额</legend>
+        <div id="amount-ckb" class="amounts">
+          <label class="chip"><input type="radio" name="amount" value="10000" checked>
+            <span>10,000 CKB</span></label>
+          <label class="chip"><input type="radio" name="amount" value="100000">
+            <span>100,000 CKB</span></label>
+          <label class="chip"><input type="radio" name="amount" value="300000">
+            <span>300,000 CKB</span></label>
+          <p class="hint">单地址自然月（北京时间）限额 300,000 CKB；单 IP 滚动 24 小时限额 600,000 CKB。</p>
+        </div>
+        <div id="amount-cwbtc" class="amounts" hidden>
+          <p class="fixed-amount"><strong>100 cWBTC</strong> <span>（固定金额）</span></p>
+          <p class="hint">单地址冷却 10 分钟；单 IP 冷却 60 秒；滚动 24 小时：地址 3 笔 / IP 30 笔 / 全局 200 笔。cWBTC 只收标准 secp256k1 锁地址。</p>
+        </div>
+      </fieldset>
+
+      <p class="error" id="error" role="alert" hidden></p>
+
+      <button type="submit" id="submit" class="primary">领取</button>
+    </form>
+
+    <section id="status" class="status" aria-live="polite" aria-label="申请状态" hidden></section>
+  </div>
+
+  <footer class="notes">
+    <h2>说明</h2>
+    <ul>
+      <li>页面与 API 同源（同一 Axum 服务），申请 ID 在刷新后仍可继续查询。</li>
+      <li>相同资产、地址、金额的重试会复用原 request_id，不重复占额度；修改参数才会开启新申请。</li>
+      <li>浏览器只做基本输入检查，地址与额度以服务端校验为准。</li>
+    </ul>
+  </footer>
+</main>
+<script src="/app.js" defer></script>
+</body>
+</html>

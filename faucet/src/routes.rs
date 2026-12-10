@@ -13,6 +13,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::static_files;
 use crate::{get_claim, submit_claim, ClaimRow, FaucetState, NewClaim, SubmitError};
 
 /// Batch fields exposed by GET /api/claims/{id}: the shared mock tx hash, the
@@ -30,10 +31,13 @@ pub struct ClaimRequest {
 }
 
 pub fn router(state: Arc<FaucetState>) -> Router {
+    // Static claim page (architecture §7 stage 2, same-origin dual tabs):
+    // `static_files` owns the `/` HTML/CSS/JS routes; this module keeps the API.
     Router::new()
         .route("/api/claims", post(submit_claim_handler))
         .route("/api/claims/{id}", get(get_claim_handler))
         .with_state(state)
+        .merge(static_files::router())
 }
 
 fn error_response(err: &SubmitError) -> Response {

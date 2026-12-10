@@ -22,6 +22,7 @@ pub mod address;
 pub mod bech32;
 pub mod routes;
 pub mod sender;
+pub mod static_files;
 
 use std::net::IpAddr;
 use std::sync::Arc;

@@ -1,4 +1,4 @@
-# faucet — 本地接单服务 + 模拟批量发送器（双资产申请 API + SQLite 队列）
+# faucet — 本地接单服务 + 模拟批量发送器（双资产申请 API + SQLite 队列 + 同源领取页）
 
 对应 `docs/architecture.md` 第 3–7 节的本地演示实现：接单、查询、状态、额度占用，
 加上**确定性的模拟批量发送器**（SQLite + 本地 mock RPC；不接真实节点、钱包、资金、部署、签名）。
@@ -35,6 +35,26 @@ cargo run -- --db faucet.db --addr 127.0.0.1:3000 --no-sender
 
 库存口径：每个 CKB 模拟输入 500,000 CKB，每个 cWBTC 模拟输入 1,000 cWBTC
 （= 10 笔申请）。库存不足时按 ID 顺序能装多少装多少，其余保留 `queued`。
+
+## 领取页面（同源静态资源）
+
+同一个 Axum 服务从 `/` 提供双资产领取页：独立静态文件 `static/index.html`、
+`static/app.css`、`static/app.js`（无前端构建链），由 `src/static_files.rs`
+在编译期 `include_str!` 嵌入并提供 `/`、`/app.css`、`/app.js`（`src/routes.rs`
+只做合并，API 与发送器边界不变）。
+
+- 两个可键盘操作的资产 Tab（方向键/Home/End 切换），默认 CKB，`/?asset=cwbtc`
+  直达 cWBTC（旧入口/Fiber 文档深链）；切换保留地址输入（architecture §3）。
+- CKB 金额 10,000 / 100,000 / 300,000 单选，cWBTC 固定 100。
+- 复用 `POST /api/claims` 与 `GET /api/claims/{id}`：相同资产+地址+金额的重试
+  （连续点击、网络未知）复用同一 request_id（本机按参数记录，互不覆盖），
+  修改参数才生成新 request_id；受理后展示申请 ID 并轮询
+  queued → batched → broadcast → confirmed / failed（batch_status rejected
+  附原因），终态停止，网络失败自动恢复查询。
+- 刷新后经 URL hash（`#claim=<id>`）或本机存储恢复查询，表单以服务端记录回填。
+- 页面显著标注本地模拟：mock 哈希可复制核对，不生成链上链接；不回显申请人 IP。
+- 浏览器仅做基本输入检查（ckt1 前缀/字符集/长度），400/409/429 与网络错误的
+  提示文案区分展示，服务端校验为准。
 
 ## 接口
 
