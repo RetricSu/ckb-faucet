@@ -194,13 +194,27 @@ fn claim_json(row: &ClaimRow, batch: Option<&BatchInfo>) -> serde_json::Value {
 mod tests {
     use super::*;
     use axum::body::{to_bytes, Body};
-    use axum::http::{header, Request};
+    use axum::http::{header, HeaderValue, Request};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tower::ServiceExt;
 
     #[tokio::test]
     async fn healthz_returns_fixed_ok_without_touching_sqlite() {
-        // Lazy pool never opens a connection unless a handler queries SQLite.
-        let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+        // Lazy pool opens no connection unless queried; after_connect also
+        // catches a transient borrow that was immediately closed again.
+        let connected = Arc::new(AtomicBool::new(false));
+        let connected_cb = connected.clone();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .after_connect(move |_, _| {
+                let connected = connected_cb.clone();
+                Box::pin(async move {
+                    connected.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .connect_lazy_with(
+                sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"),
+            );
         let state = Arc::new(FaucetState {
             pool,
             now: Arc::new(|| 0),
@@ -221,10 +235,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::OK);
-        let content_type = resp.headers().get(header::CONTENT_TYPE).unwrap();
-        assert!(content_type.as_bytes().starts_with(b"application/json"));
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/json"))
+        );
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(body.as_ref(), br#"{"status":"ok"}"#);
         assert_eq!(state.pool.size(), 0, "liveness probe must not touch SQLite");
+        assert!(
+            !connected.load(Ordering::SeqCst),
+            "liveness probe must never open a SQLite connection"
+        );
     }
 }
