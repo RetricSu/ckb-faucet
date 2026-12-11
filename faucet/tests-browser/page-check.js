@@ -24,7 +24,7 @@ const { chromium } = require("playwright-core");
 const BASE = process.env.FAUCET_BASE || "http://127.0.0.1:3210";
 const ADDR = "ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz";
 const FIBER_GUIDE_URL = "https://www.fiber.world/docs/build/cwbtc-payment";
-// 101 字符 CKB2021 全地址 + 66 字符（0x 前缀）完整 Pudge 交易哈希（取自 address.rs / 试发证据）
+// 97 字符 CKB2021 全地址 + 66 字符（0x 前缀）完整 Pudge 交易哈希（取自 address.rs / 试发证据）
 const LONG_ADDR = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqdt4w46h2at4w46h2at4w46h2at4w46h2ctv4n4g";
 const FULL_TX_HASH = "0x15be07d7ae3e21ea521963a28a25d7958e9a01478bc36b4c096cfeb094b263e0";
 
@@ -170,13 +170,17 @@ const ok = (name, cond, extra = "") => {
     }));
     await narrowPage.goto(`${BASE}/#claim=1`);
     await narrowPage.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
+    // 等实模式配置生效并渲染出区块浏览器链接，避免焦点遍历落在异步配置完成之前
+    await narrowPage.waitForSelector('.hash-row a[href^="https://testnet.explorer.nervos.org/transaction/"]');
 
     // 长地址与完整哈希全文可见且未被裁切
-    const addrText = (await narrowPage.locator("#status dd.mono").textContent()).trim();
+    const addrLoc = narrowPage.locator("#status dd.mono");
+    const addrText = (await addrLoc.textContent()).trim();
+    const addrUnclipped = await addrLoc.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1);
     const hashLoc = narrowPage.locator(".hash-row .mono");
     const hashText = (await hashLoc.textContent()).trim();
     const hashUnclipped = await hashLoc.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1);
-    ok(`long Pudge address visible @${width}`, addrText === LONG_ADDR);
+    ok(`long Pudge address visible @${width}`, addrText === LONG_ADDR && (await addrLoc.isVisible()) && addrUnclipped);
     ok(`full tx hash visible @${width}`, hashText === FULL_TX_HASH && (await hashLoc.isVisible()) && hashUnclipped);
 
     // 键盘焦点可见：全新加载后用 Tab 顺序遍历资产 Tab、地址、金额、提交、复制与浏览器链接
