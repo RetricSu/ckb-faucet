@@ -37,8 +37,17 @@ pub fn router(state: Arc<FaucetState>) -> Router {
         .route("/api/claims", post(submit_claim_handler))
         .route("/api/claims/{id}", get(get_claim_handler))
         .route("/api/config", get(get_config_handler))
+        .route("/healthz", get(healthz_handler))
         .with_state(state)
         .merge(static_files::router())
+}
+
+/// Liveness probe (docs/architecture.md §7: distinguish process up from able
+/// to disburse). Touches neither SQLite, wallet nor node, triggers no
+/// disbursement, and exposes no inventory or internal data. Readiness is
+/// intentionally not implemented here.
+async fn healthz_handler() -> (StatusCode, Json<serde_json::Value>) {
+    (StatusCode::OK, Json(json!({ "status": "ok" })))
 }
 
 fn error_response(err: &SubmitError) -> Response {
@@ -179,4 +188,63 @@ fn claim_json(row: &ClaimRow, batch: Option<&BatchInfo>) -> serde_json::Value {
         "batch_status": batch_status,
         "rejection_reason": rejection_reason,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, HeaderValue, Request};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn healthz_returns_fixed_ok_without_touching_sqlite() {
+        // Lazy pool opens no connection unless queried; after_connect also
+        // catches a transient borrow that was immediately closed again.
+        let connected = Arc::new(AtomicBool::new(false));
+        let connected_cb = connected.clone();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .after_connect(move |_, _| {
+                let connected = connected_cb.clone();
+                Box::pin(async move {
+                    connected.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .connect_lazy_with(
+                sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"),
+            );
+        let state = Arc::new(FaucetState {
+            pool,
+            now: Arc::new(|| 0),
+            quotas: crate::QuotaConfig::default(),
+            mode: crate::ServiceMode::Mock,
+        });
+        let app = router(state.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/json"))
+        );
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.as_ref(), br#"{"status":"ok"}"#);
+        assert_eq!(state.pool.size(), 0, "liveness probe must not touch SQLite");
+        assert!(
+            !connected.load(Ordering::SeqCst),
+            "liveness probe must never open a SQLite connection"
+        );
+    }
 }

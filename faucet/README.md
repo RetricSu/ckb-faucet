@@ -122,6 +122,7 @@ cargo run -- --real-ckb --db pudge-real.db --addr 127.0.0.1:3000 \
 | --- | --- |
 | `POST /api/claims` | 提交 `{asset, address, amount, request_id}`；成功返回 `{id, status:"queued", deduped}` |
 | `GET /api/claims/{id}` | 查询申请，返回资产、地址、金额（`amount` 为提交单位精确整数，`amount_base` 为库存单位）、状态、`request_id`、`created_at`；已分批时附 `batch_id`、`tx_hash`、`batch_status`（同批成员返回同一交易哈希）；批次被明确拒绝/输入冲突时为 `batch_status:"rejected"` + `rejection_reason` |
+| `GET /healthz` | 进程在线探针（liveness，architecture §7）：固定返回 `200 {"status":"ok"}`，不查 SQLite/钱包/节点、不触发发放、不暴露库存或内部状态；不代表可发币（readiness 未实现） |
 
 幂等与冲突：`request_id` 全局唯一。相同 `request_id` + 相同规范化参数（资产 + 规范化 lock script + 金额）返回原记录（`deduped:true`，不重复占额度）；参数不同返回 `409 request_conflict`。收款身份是**规范化 lock script**：同一私钥的 legacy 短地址与 CKB2021 全地址视为同一收款人，共享额度。
 
