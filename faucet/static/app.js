@@ -24,15 +24,20 @@
   };
   const TERMINAL = new Set(["confirmed", "failed"]);
 
-  // 服务模式（GET /api/config）：mock 保留原文案；真实 Pudge 模式仅把
-  // 实际链上确认显示为「已上链」，并提供区块浏览器链接。配置拉取失败
-  // 时保持默认 mock 文案（与后端默认一致）。
+  // 服务模式（GET /api/config）：mock 保留原文案；真实 Pudge 模式同步
+  // 标题与副标题，仅把实际链上确认显示为「已上链」，并提供区块浏览器
+  // 链接。配置拉取失败时保持默认 mock 文案（与后端默认一致）。
   const service = { mode: "mock", network: "local-mock", explorer: null };
 
   function applyServiceConfig() {
     if (service.mode !== "pudge-real") return;
+    document.title = "CKB 测试网水龙头 · Pudge";
     STATUS_LABELS.confirmed = "已上链";
     STATUS_LABELS.broadcast = "已广播（Pudge 交易池）";
+    const tagline = $(".tagline");
+    if (tagline) {
+      tagline.textContent = "Pudge 测试网 · 当前支持 CKB 真实发放";
+    }
     const banner = $("#mode-banner");
     if (banner) {
       banner.textContent = "当前为 Pudge 测试网真实发放模式（ckb_testnet）：交易为真实链上交易，确认后可通过交易哈希在区块浏览器核对。";
