@@ -1,9 +1,10 @@
-/* 领取页浏览器验证 — 基础行为套件（31 项断言）
+/* 领取页浏览器验证 — 基础行为套件（43 项断言）
  *
  * 覆盖：页面加载、默认 CKB Tab、?asset=cwbtc 深链、双资产金额展示、客户端
  * 基本检查、CKB 提交到 mock confirmed、模拟哈希可复制且无链上链接、429 展示、
  * Tab 键盘操作、切换保留地址、URL 更新、刷新经 hash 恢复、同参数复用申请 ID、
- * 改参数开新申请、窄屏 375px 无横向滚动、焦点可见。
+ * 改参数开新申请、窄屏 375px 无横向滚动、焦点可见、320px/414px 下长 Pudge
+ * 地址与完整交易哈希的显示/复制/逐元素无横向溢出/键盘焦点可见回归。
  *
  * 前置条件（全新数据库 + arm 一笔 cWBTC 占住 60 秒 IP 冷却，用于验证 429 展示）：
  *   rm -f /tmp/faucet-check.db*
@@ -23,6 +24,9 @@ const { chromium } = require("playwright-core");
 const BASE = process.env.FAUCET_BASE || "http://127.0.0.1:3210";
 const ADDR = "ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz";
 const FIBER_GUIDE_URL = "https://www.fiber.world/docs/build/cwbtc-payment";
+// 101 字符 CKB2021 全地址 + 66 字符（0x 前缀）完整 Pudge 交易哈希（取自 address.rs / 试发证据）
+const LONG_ADDR = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqdt4w46h2at4w46h2at4w46h2at4w46h2ctv4n4g";
+const FULL_TX_HASH = "0x15be07d7ae3e21ea521963a28a25d7958e9a01478bc36b4c096cfeb094b263e0";
 
 function findChromium() {
   const candidates = [];
@@ -145,6 +149,107 @@ const ok = (name, cond, extra = "") => {
   const hashBox = await page.locator(".hash-row .mono").boundingBox();
   ok("hash fits @375", hashBox.width <= 375 - 32);
   await page.screenshot({ path: "/tmp/faucet-narrow.png", fullPage: true });
+
+  // 11b. 窄屏 320px / 414px 回归：用局部路由响应注入长 Pudge 全地址与 0x 完整
+  // 交易哈希（实模式渲染，附区块浏览器链接），不触真实钱包/节点、不写数据库。
+  for (const width of [320, 414]) {
+    const narrowCtx = await browser.newContext({ viewport: { width, height: 800 } });
+    await narrowCtx.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const narrowPage = await narrowCtx.newPage();
+    await narrowPage.route("**/api/config", (route) => route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ mode: "pudge-real", network: "ckb_testnet", explorer: "https://testnet.explorer.nervos.org" }),
+    }));
+    await narrowPage.route("**/api/claims/1", (route) => route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: 1, asset: "ckb", address: LONG_ADDR, amount: 10000, amount_base: 10000,
+        status: "confirmed", batch_status: "confirmed", batch_id: 1,
+        tx_hash: FULL_TX_HASH, request_id: `narrow-${width}`, created_at: 1796887042, rejection_reason: null,
+      }),
+    }));
+    await narrowPage.goto(`${BASE}/#claim=1`);
+    await narrowPage.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
+
+    // 长地址与完整哈希全文可见且未被裁切
+    const addrText = (await narrowPage.locator("#status dd.mono").textContent()).trim();
+    const hashLoc = narrowPage.locator(".hash-row .mono");
+    const hashText = (await hashLoc.textContent()).trim();
+    const hashUnclipped = await hashLoc.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1);
+    ok(`long Pudge address visible @${width}`, addrText === LONG_ADDR);
+    ok(`full tx hash visible @${width}`, hashText === FULL_TX_HASH && (await hashLoc.isVisible()) && hashUnclipped);
+
+    // 键盘焦点可见：全新加载后用 Tab 顺序遍历资产 Tab、地址、金额、提交、复制与浏览器链接
+    const expectedFocus = ["tab-ckb", "address", "amount", "submit", "copy", "区块浏览器"];
+    const focusIssues = [];
+    const focusSeen = [];
+    for (let step = 0; step < expectedFocus.length; step++) {
+      await narrowPage.keyboard.press("Tab");
+      const f = await narrowPage.evaluate(() => {
+        const el = document.activeElement;
+        const cs = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        const ow = parseFloat(cs.outlineWidth) || 0;
+        const oo = parseFloat(cs.outlineOffset) || 0;
+        const ext = ow + Math.max(0, oo);
+        return {
+          name: el.id || el.getAttribute("name") || (el.hasAttribute("data-copy") ? "copy" : el.textContent.trim().slice(0, 12)),
+          visible: el.matches(":focus-visible") && cs.outlineStyle !== "none" && ow >= 2,
+          left: r.left - ext,
+          right: r.right + ext,
+        };
+      });
+      focusSeen.push(f.name);
+      if (!f.visible) focusIssues.push(`${f.name} outline not visible`);
+      if (f.left < 0 || f.right > width) focusIssues.push(`${f.name} outline [${f.left},${f.right}]`);
+    }
+    const focusOrderOk = focusSeen.every((name, i) => name === expectedFocus[i]);
+    if (!focusOrderOk) focusIssues.push(`order=${focusSeen.join(" → ")}`);
+    ok(`keyboard focus visible @${width}`, focusIssues.length === 0, focusIssues.join(" | ") || focusSeen.join(" → "));
+
+    // 哈希复制按钮 + 地址文本选中复制
+    await narrowPage.click("[data-copy]");
+    await narrowPage.waitForTimeout(100);
+    const hashClip = await narrowPage.evaluate(() => navigator.clipboard.readText());
+    ok(`copy full tx hash @${width}`, hashClip === FULL_TX_HASH);
+    await narrowPage.locator("#status dd.mono").evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    });
+    await narrowPage.keyboard.press("ControlOrMeta+C");
+    await narrowPage.waitForTimeout(100);
+    const addrClip = await narrowPage.evaluate(() => navigator.clipboard.readText());
+    ok(`copy long address @${width}`, addrClip === LONG_ADDR);
+    await narrowPage.evaluate(() => window.getSelection().removeAllRanges());
+
+    // 无横向溢出：不依赖根容器 overflow-x:clip，逐可见元素核对边界与内容滚动宽
+    const overflow = await narrowPage.evaluate((vw) => {
+      const bad = [];
+      if (document.documentElement.scrollWidth > vw || document.body.scrollWidth > vw) {
+        bad.push(`root scrollWidth=${document.documentElement.scrollWidth}`);
+      }
+      for (const el of document.querySelectorAll(".page *")) {
+        if (el.closest("[hidden]")) continue;
+        const cs = getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden") continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) continue;
+        const tag = `${el.tagName.toLowerCase()}${el.id ? "#" + el.id : ""}${el.className ? "." + String(el.className).split(" ").join(".") : ""}`;
+        if (r.left < -0.5 || r.right > vw + 0.5) bad.push(`${tag} box [${r.left},${r.right}]`);
+        // text input 内部横向滚动属正常，其余容器 scrollWidth 不得超过 clientWidth
+        if (el.tagName !== "INPUT" && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1) {
+          bad.push(`${tag} scrollWidth=${el.scrollWidth}>${el.clientWidth}`);
+        }
+      }
+      return bad;
+    }, width);
+    ok(`no content overflow @${width}`, overflow.length === 0, overflow.join(" | "));
+    await narrowPage.screenshot({ path: `/tmp/faucet-narrow-${width}.png`, fullPage: true });
+    await narrowCtx.close();
+  }
 
   // 12. 宽屏截图（?asset=cwbtc 深链不被恢复逻辑覆盖）
   await page.setViewportSize({ width: 1100, height: 900 });
