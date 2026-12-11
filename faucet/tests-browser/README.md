@@ -5,8 +5,19 @@
 的 chromium-**** 或系统 Chrome）。
 
 ```sh
-npm i   # 本目录一次性安装 playwright-core
+npm ci              # 本目录一次性安装 playwright-core
+npm run check:mock  # 一键复跑：自动构建 faucet，顺序跑完两套件并汇总结果
+```
 
+`check-mock.js` 会为两个套件各建一个独立临时 SQLite 数据库和动态空闲端口，
+启动本地 mock 服务（基础套件预先领取一笔 cWBTC 测 429；异步套件带
+`--mock-ckb-inputs 16`）。运行结束（含失败或 Ctrl+C）只停止自己启动的
+服务并删除自己的临时目录；单套件默认超时 240 秒（可用 `CHECK_MOCK_TIMEOUT_MS`
+调整），任一套件失败或超时则退出码非 0。
+
+也可以手动单跑某一套件：
+
+```sh
 # 套件 1：基础行为（28 项断言）。前置：全新 db + arm 一笔 cWBTC 冷却：
 rm -f /tmp/faucet-check.db*
 cargo run -- --db /tmp/faucet-check.db --addr 127.0.0.1:3210 \
