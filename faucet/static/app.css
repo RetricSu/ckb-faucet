@@ -143,6 +143,7 @@ fieldset.field { border: none; padding: 0; }
 .amounts { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 
 .amounts .hint { flex-basis: 100%; }
+.amounts a { color: var(--accent); }
 
 .chip {
   display: inline-flex;
