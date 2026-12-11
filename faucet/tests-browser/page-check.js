@@ -1,4 +1,4 @@
-/* 领取页浏览器验证 — 基础行为套件（28 项断言）
+/* 领取页浏览器验证 — 基础行为套件（31 项断言）
  *
  * 覆盖：页面加载、默认 CKB Tab、?asset=cwbtc 深链、双资产金额展示、客户端
  * 基本检查、CKB 提交到 mock confirmed、模拟哈希可复制且无链上链接、429 展示、
@@ -22,6 +22,7 @@ const { chromium } = require("playwright-core");
 
 const BASE = process.env.FAUCET_BASE || "http://127.0.0.1:3210";
 const ADDR = "ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz";
+const FIBER_GUIDE_URL = "https://www.fiber.world/docs/build/cwbtc-payment";
 
 function findChromium() {
   const candidates = [];
@@ -50,6 +51,7 @@ const ok = (name, cond, extra = "") => {
   const consoleErrors = [];
   page.on("pageerror", (e) => consoleErrors.push(String(e)));
   page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
+  const fiberGuide = page.locator(`#amount-cwbtc a[href="${FIBER_GUIDE_URL}"]`);
 
   // 1. 首页加载、默认 CKB Tab
   await page.goto(BASE + "/");
@@ -58,6 +60,7 @@ const ok = (name, cond, extra = "") => {
   ok("default CKB tab", (await page.locator("#tab-ckb").getAttribute("aria-selected")) === "true");
   ok("ckb amounts visible", await page.locator("#amount-ckb").isVisible());
   ok("cwbtc amounts hidden", !(await page.locator("#amount-cwbtc").isVisible()));
+  ok("Fiber guide hidden on CKB tab", !(await fiberGuide.isVisible()));
   ok("mock banner visible", await page.locator(".mock-banner").isVisible());
 
   // 2. 客户端基本检查：空地址、非法地址
@@ -149,6 +152,9 @@ const ok = (name, cond, extra = "") => {
   await page.waitForSelector("#claim-form");
   await page.screenshot({ path: "/tmp/faucet-wide-cwbtc.png", fullPage: true });
   ok("deep link cwbtc tab", (await page.locator("#tab-cwbtc").getAttribute("aria-selected")) === "true");
+  ok("Fiber guide visible on cwbtc deep link", await fiberGuide.isVisible());
+  const fiberHref = await page.locator("#amount-cwbtc a").getAttribute("href");
+  ok("Fiber guide href unchanged", fiberHref === FIBER_GUIDE_URL, fiberHref || "");
 
   // 焦点可见性
   await page.locator("#address").focus();
