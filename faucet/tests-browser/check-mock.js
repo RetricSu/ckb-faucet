@@ -21,8 +21,10 @@ const ARM_BODY = JSON.stringify({
 });
 
 const children = new Set();
+const SUITE_TIMEOUT_MS = Number(process.env.CHECK_MOCK_TIMEOUT_MS) || 240000;
 let tmpDir = null;
 let cleanedUp = false;
+let interrupted = false;
 
 function killTree(child, signal) {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -42,14 +44,22 @@ function cleanup() {
 }
 
 for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
-  process.on(sig, () => {
+  process.on(sig, async () => {
+    if (interrupted) {
+      cleanup();
+      process.exit(code);
+    }
+    interrupted = true;
+    console.error(`\nreceived ${sig}: waiting for child processes to close...`);
+    // Forward the signal so Playwright closes Chromium cleanly; SIGKILL on timeout.
+    await Promise.all([...children].map((child) => stopChild(child, sig)));
     cleanup();
     process.exit(code);
   });
 }
 process.on("exit", cleanup);
 
-function run(cmd, args, options = {}) {
+function run(cmd, args, options = {}, timeoutMs = 0) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       stdio: "inherit",
@@ -58,13 +68,23 @@ function run(cmd, args, options = {}) {
       ...options,
     });
     children.add(child);
+    let timedOut = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          console.error(`[${path.basename(cmd)} ${args.join(" ")}] timed out after ${timeoutMs} ms`);
+          stopChild(child, "SIGTERM");
+        }, timeoutMs)
+      : null;
     child.on("error", (err) => {
+      if (timer) clearTimeout(timer);
       children.delete(child);
       reject(err);
     });
     child.on("exit", (code, signal) => {
+      if (timer) clearTimeout(timer);
       children.delete(child);
-      resolve(code === 0 ? 0 : code ?? 128 + (os.constants.signals[signal] || 1));
+      resolve(timedOut ? 1 : code === 0 ? 0 : code ?? 128 + (os.constants.signals[signal] || 1));
     });
   });
 }
@@ -80,7 +100,7 @@ function getFreePort() {
   });
 }
 
-function stopChild(child) {
+function stopChild(child, signal = "SIGTERM") {
   return new Promise((resolve) => {
     if (child.exitCode !== null || child.signalCode !== null) return resolve();
     const timer = setTimeout(() => killTree(child, "SIGKILL"), 3000);
@@ -88,7 +108,7 @@ function stopChild(child) {
       clearTimeout(timer);
       resolve();
     });
-    killTree(child, "SIGTERM");
+    killTree(child, signal);
   });
 }
 
@@ -112,7 +132,7 @@ async function startServer(dbPath, extraArgs) {
     const ready = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`server start timed out:\n${output}`)), 15000);
       const onData = (chunk) => {
-        output += chunk;
+        output = (output + chunk).slice(-4096);
         if (output.includes("faucet intake listening on http://")) {
           clearTimeout(timer);
           resolve();
@@ -157,6 +177,7 @@ async function main() {
   ];
   const results = [];
   for (const suite of suites) {
+    if (interrupted) break;
     console.log(`\n=== ${suite.name} ===`);
     let server = null;
     let code = 1;
@@ -167,17 +188,19 @@ async function main() {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: ARM_BODY,
+          signal: AbortSignal.timeout(5000),
         });
         if (!res.ok) throw new Error(`arm cWBTC failed: HTTP ${res.status} ${await res.text()}`);
       }
       code = await run(process.execPath, [path.join(DIR, suite.name)], {
         env: { ...process.env, FAUCET_BASE: server.base },
-      });
+      }, SUITE_TIMEOUT_MS);
     } catch (err) {
-      console.error(`[${suite.name}] setup/run error:`, err.message);
+      if (!interrupted) console.error(`[${suite.name}] setup/run error:`, err.message);
     } finally {
       if (server) await server.stop();
     }
+    if (interrupted) break;
     results.push({ name: suite.name, code });
     console.log(`=== ${suite.name}: ${code === 0 ? "PASS" : `FAIL (exit ${code})`} ===`);
   }
