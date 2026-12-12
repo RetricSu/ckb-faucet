@@ -172,6 +172,9 @@ cargo run --offline --locked --example inventory_snapshot -- \
 在编译期 `include_str!` 嵌入并提供 `/`、`/app.css`、`/app.js`（`src/routes.rs`
 只做合并，API 与发送器边界不变）。
 
+- 桌面为「左侧领取表单 + 右侧申请状态轨」双栏工作台，窄屏（<1024px）按
+  领取 → 结果纵向单列排列；状态区展示受理 → 组批 → 广播 → 确认四段紧凑进度
+  与空闲引导，不展示公共接口未提供的实时余额或剩余额度。
 - 两个可键盘操作的资产 Tab（方向键/Home/End 切换），默认 CKB，`/?asset=cwbtc`
   直达 cWBTC（旧入口/Fiber 文档深链）；切换保留地址输入（architecture §3）。
 - CKB 金额 10,000 / 100,000 / 300,000 单选，cWBTC 固定 100。
@@ -192,8 +195,10 @@ cargo run --offline --locked --example inventory_snapshot -- \
 
 浏览器自动化验证（无头 Chromium，playwright-core）见
 [`tests-browser/README.md`](tests-browser/README.md)：`page-check.js` 覆盖
-基础行为 56 项断言（含 Tab Home/End 键盘焦点、320px/414px 长地址与完整哈希窄屏回归、仅 CKB 实模式 cWBTC 禁用与键盘回路 5 项），`async-check.js` 覆盖提交快照归属、in-flight 防重入、
-存储不可用退化、旧查询迟到失效与恢复优先级等 32 项异步竞态断言（含初始化恢复代际、慢响应体重入两例回归）。
+基础行为、桌面双栏工作台与 768px 单列堆叠、Tab Home/End 键盘焦点、
+320px/414px 长地址与完整哈希窄屏回归、仅 CKB 实模式 cWBTC 禁用与键盘回路；
+`async-check.js` 覆盖提交快照归属、in-flight 防重入、存储不可用退化、
+旧查询迟到失效与恢复优先级等异步竞态断言（含初始化恢复代际、慢响应体重入两例回归）。
 
 ## 接口
 

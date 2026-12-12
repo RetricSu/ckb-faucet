@@ -1,11 +1,12 @@
-/* 领取页浏览器验证 — 基础行为套件（51 项断言）
+/* 领取页浏览器验证 — 基础行为套件
  *
  * 覆盖：页面加载、默认 CKB Tab、?asset=cwbtc 深链、双资产金额展示、客户端
  * 基本检查、CKB 提交到 mock confirmed、模拟哈希可复制且无链上链接、429 展示、
+ * 桌面双栏工作台与空闲态切换、四段进度完成、1024px/1023px 临界断点、
  * Tab 键盘操作（方向键 / End / Home、焦点与 aria-selected 一致）、切换保留地址、
- * URL 更新、刷新经 hash 恢复、同参数复用申请 ID、
- * 改参数开新申请、窄屏 375px 无横向滚动、焦点可见、320px/414px 下长 Pudge
- * 地址与完整交易哈希的显示/复制/逐元素无横向溢出/键盘焦点可见回归。
+ * URL 更新、刷新经 hash 恢复、同参数复用申请 ID、改参数开新申请、
+ * 窄屏 375px 无横向滚动、768px 单列堆叠、终态拒绝渲染、延迟 /api/config 重渲染、
+ * 320px/414px 下长 Pudge 地址与完整交易哈希的显示/复制/逐元素无横向溢出/键盘焦点可见回归。
  *
  * 前置条件（全新数据库 + arm 一笔 cWBTC 占住 60 秒 IP 冷却，用于验证 429 展示）：
  *   rm -f /tmp/faucet-check.db*
@@ -97,6 +98,44 @@ const ok = (name, cond, extra = "") => {
   const clip = await page.evaluate(() => navigator.clipboard.readText());
   ok("copy hash to clipboard", clip === ckbHash);
 
+  // 4b. 桌面双栏工作台：表单与状态轨同排，确认后四段进度全部完成，空闲占位隐藏
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const idleCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const idlePage = await idleCtx.newPage();
+  await idlePage.goto(BASE + "/");
+  await idlePage.waitForSelector("#claim-form");
+  ok("desktop idle state visible", await idlePage.locator("#status-empty").isVisible());
+  await idleCtx.close();
+  await page.goto(claimUrl);
+  await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
+  const workbenchLayout = await page.evaluate(() => {
+    const form = document.querySelector(".claim-card").getBoundingClientRect();
+    const rail = document.querySelector(".status-rail").getBoundingClientRect();
+    return { sameRow: Math.abs(form.top - rail.top) < 2 && rail.left > form.right, emptyHidden: document.querySelector("#status-empty").hidden, doneSteps: document.querySelectorAll("#status .claim-step.is-done").length };
+  });
+  ok("desktop two-column workbench", workbenchLayout.sameRow);
+  ok("confirmed hides idle state and completes 4 steps", workbenchLayout.emptyHidden && workbenchLayout.doneSteps === 4);
+
+  // 4c. 1024px / 1023px 临界断点：1024px 双栏同排，1023px 切换为领取 → 结果单列
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await page.waitForTimeout(50);
+  const at1024 = await page.evaluate(() => {
+    const form = document.querySelector(".claim-card").getBoundingClientRect();
+    const rail = document.querySelector(".status-rail").getBoundingClientRect();
+    return { sameRow: Math.abs(form.top - rail.top) < 2 && rail.left > form.right, scrollW: document.documentElement.scrollWidth };
+  });
+  await page.setViewportSize({ width: 1023, height: 900 });
+  await page.waitForTimeout(50);
+  const at1023 = await page.evaluate(() => {
+    const form = document.querySelector(".claim-card").getBoundingClientRect();
+    const rail = document.querySelector(".status-rail").getBoundingClientRect();
+    return { stacked: rail.top >= form.bottom - 1, scrollW: document.documentElement.scrollWidth };
+  });
+  ok("1024px breakpoint keeps two columns and 1023px stacks without overflow",
+    at1024.sameRow && at1024.scrollW <= 1024 && at1023.stacked && at1023.scrollW <= 1023,
+    `1024 sameRow=${at1024.sameRow} w=${at1024.scrollW}; 1023 stacked=${at1023.stacked} w=${at1023.scrollW}`);
+  await page.setViewportSize({ width: 1100, height: 900 });
+
   // 5. 切换 Tab 保留地址；?asset=cwbtc 直达
   await page.click("#tab-cwbtc");
   ok("cwbtc tab selected", (await page.locator("#tab-cwbtc").getAttribute("aria-selected")) === "true");
@@ -178,6 +217,20 @@ const ok = (name, cond, extra = "") => {
   const hashBox = await page.locator(".hash-row .mono").boundingBox();
   ok("hash fits @375", hashBox.width <= 375 - 32);
   await page.screenshot({ path: "/tmp/faucet-narrow.png", fullPage: true });
+
+  // 11a. 平板 768px：领取 → 结果纵向单列堆叠，无横向滚动
+  await page.setViewportSize({ width: 768, height: 900 });
+  await page.goto(claimUrl);
+  await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
+  const tabletLayout = await page.evaluate(() => {
+    const form = document.querySelector(".claim-card").getBoundingClientRect();
+    const rail = document.querySelector(".status-rail").getBoundingClientRect();
+    return { scrollW: document.documentElement.scrollWidth, stacked: rail.top >= form.bottom - 1 };
+  });
+  ok("tablet 768px stacks claim above status without overflow", tabletLayout.scrollW <= 768 && tabletLayout.stacked,
+    `scrollWidth=${tabletLayout.scrollW}`);
+  await page.screenshot({ path: "/tmp/faucet-tablet-768.png", fullPage: true });
+  await page.setViewportSize({ width: 375, height: 800 });
 
   // 11b. 窄屏 320px / 414px 回归：用局部路由响应注入长 Pudge 全地址与 0x 完整
   // 交易哈希（实模式渲染，附区块浏览器链接），不触真实钱包/节点、不写数据库。
@@ -318,6 +371,64 @@ const ok = (name, cond, extra = "") => {
       (await ckbOnlyPage.evaluate(() => document.activeElement?.id)) === "tab-ckb");
     ok("ckb-only unavailable cwbtc never posts", ckbOnlyPosts === 0);
     await ckbOnlyCtx.close();
+  }
+
+  // 11d. 终态拒绝（route 注入，不写库）：显示原因与整体失败轨道，不误指具体失败阶段
+  {
+    const rejCtx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+    const rejPage = await rejCtx.newPage();
+    await rejPage.route("**/api/claims/9", (route) => route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: 9, asset: "ckb", address: ADDR, amount: 10000, amount_base: 10000,
+        status: "failed", batch_status: "rejected", batch_id: 1,
+        tx_hash: FULL_TX_HASH, request_id: "rejected-9", created_at: 1796887042,
+        rejection_reason: "mock definite rejection: input conflict",
+      }),
+    }));
+    await rejPage.goto(`${BASE}/#claim=9`);
+    await rejPage.waitForSelector("#status .state[data-state='rejected']");
+    const rejView = await rejPage.evaluate(() => ({
+      reason: document.querySelector("#status .reason")?.textContent || "",
+      failedTrack: document.querySelectorAll("#status .claim-steps.has-failed").length,
+      pinnedStep: document.querySelectorAll("#status .claim-step.is-failed").length,
+    }));
+    ok("rejected claim shows reason and non-pinned failure track",
+      rejView.reason.includes("input conflict") && rejView.failedTrack === 1 && rejView.pinnedStep === 0);
+    await rejCtx.close();
+  }
+
+  // 11e. /api/config 晚于已确认申请返回：先按 mock 渲染，配置到达后补齐实模式链接与「已上链」
+  {
+    const cfgCtx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+    const cfgPage = await cfgCtx.newPage();
+    let releaseCfg;
+    const cfgGate = new Promise((r) => { releaseCfg = r; });
+    await cfgPage.route("**/api/config", async (route) => {
+      await cfgGate;
+      await route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({ mode: "pudge-real", network: "ckb_testnet", explorer: "https://testnet.explorer.nervos.org", assets: ["ckb", "cwbtc"] }),
+      });
+    });
+    await cfgPage.route("**/api/claims/10", (route) => route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: 10, asset: "ckb", address: ADDR, amount: 10000, amount_base: 10000,
+        status: "confirmed", batch_status: "confirmed", batch_id: 1,
+        tx_hash: FULL_TX_HASH, request_id: "late-config-10", created_at: 1796887042, rejection_reason: null,
+      }),
+    }));
+    await cfgPage.goto(`${BASE}/#claim=10`);
+    await cfgPage.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
+    const beforeCfg = await cfgPage.locator("#status .state").textContent();
+    ok("late config: claim renders in default mock wording first", beforeCfg.includes("本地模拟"));
+    releaseCfg();
+    await cfgPage.waitForSelector('.hash-row a[href^="https://testnet.explorer.nervos.org/transaction/"]');
+    ok("late config: confirmed claim re-renders real label and explorer link",
+      (await cfgPage.locator("#status .state").textContent()).trim() === "已上链"
+        && (await cfgPage.locator("#mode-pill").textContent()).includes("Pudge 实模式"));
+    await cfgCtx.close();
   }
 
   // 12. 宽屏截图（?asset=cwbtc 深链不被恢复逻辑覆盖）
