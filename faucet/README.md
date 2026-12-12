@@ -133,7 +133,7 @@ cargo run -- --real-ckb --real-cwbtc --db pudge-dual.db --addr 127.0.0.1:3000 \
 
 浏览器自动化验证（无头 Chromium，playwright-core）见
 [`tests-browser/README.md`](tests-browser/README.md)：`page-check.js` 覆盖
-基础行为 51 项断言（含 Tab Home/End 键盘焦点、320px/414px 长地址与完整哈希窄屏回归），`async-check.js` 覆盖提交快照归属、in-flight 防重入、
+基础行为 56 项断言（含 Tab Home/End 键盘焦点、320px/414px 长地址与完整哈希窄屏回归、仅 CKB 实模式 cWBTC 禁用与键盘回路 5 项），`async-check.js` 覆盖提交快照归属、in-flight 防重入、
 存储不可用退化、旧查询迟到失效与恢复优先级等 32 项异步竞态断言（含初始化恢复代际、慢响应体重入两例回归）。
 
 ## 接口

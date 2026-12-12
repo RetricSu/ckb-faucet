@@ -25,7 +25,7 @@
 cargo test --manifest-path faucet/Cargo.toml --locked
 # 57 passed: 11 lib + 10 intake + 18 pudge (CKB 回归) + 8 pudge_cwbtc + 10 sender
 cd faucet/tests-browser && npm ci && npm run check:mock
-# page-check.js (48 断言，含仅 CKB 实模式 5 项) + async-check.js (32 断言) 全部 PASS
+# page-check.js (56 断言：51 项基础含 Home/End 键盘回归 + 仅 CKB 实模式 5 项) + async-check.js (32 断言) 全部 PASS
 ```
 
 `faucet/tests/pudge_cwbtc.rs` 8 项离线测试（不访问外部网络，含本地脚本化 Pudge JSON-RPC）：
@@ -93,5 +93,7 @@ cd faucet/tests-browser && npm ci && npm run check:mock
 | 第 1 轮 | M3：README 引用的验证报告文件缺失 | 中 | 已补齐本文档及脱敏证据 JSON / 截图 |
 | 第 2 轮 | M2 残留：聚焦未开放 cWBTC Tab 后方向键提前返回，纯键盘用户无法切回 CKB | 中（必须改） | 已修复：方向键在全部 Tab 间循环，Home/End 跳首/末可用 Tab；`page-check.js` 新增 5 项路由拦截浏览器断言（含 0 POST 校验） |
 | 第 3 轮 | 终审确认 H1/H2/M1/M2/M3 全部闭环 | — | **最终结论：Pass**（无阻断或高危遗留问题；评审受只读限制未独立复跑测试/查链） |
+
+集成最新本地 `main`（`28935bd`，含 Tab Home/End 键盘焦点回归）后，方向键循环、Home/End 跳首末可用 Tab、焦点与 `aria-selected` 一致及地址输入保留全部保留；合并后复跑 `npm run check:mock`（88 项断言）与 `cargo test --locked`（57 项）全部通过。
 
 评审另记录的后续优化项（非本轮阻断）：候选 cell 逐枚 `get_live_cell` 的 RPC 放大可随库存规模优化；SDK `estimate_tx_size=128KB` 仅用于 `check_balance`，最终费用由实际无签名体积与节点 cycles 决定，不影响实发。

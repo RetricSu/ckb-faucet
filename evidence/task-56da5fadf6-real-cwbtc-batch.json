@@ -167,6 +167,6 @@
   },
   "offline_checks": {
     "cargo_test_locked": "57 passed (11 lib + 10 intake + 18 pudge + 8 pudge_cwbtc + 10 sender)",
-    "browser_mock_suite": "npm run check:mock -> page-check.js PASS (43 assertions) + async-check.js PASS (32 assertions)"
+    "browser_mock_suite": "npm run check:mock -> page-check.js PASS (56 assertions: 51 base incl. Home/End keyboard regression + 5 CKB-only real-mode checks) + async-check.js PASS (32 assertions)"
   }
 }
