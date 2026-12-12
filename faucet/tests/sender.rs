@@ -57,6 +57,7 @@ async fn test_state(db: &str) -> Arc<FaucetState> {
         },
         quotas: QuotaConfig::default(),
         mode: ServiceMode::Mock,
+        cwbtc_real: false,
     })
 }
 
@@ -424,6 +425,7 @@ async fn state_with_clock(db: &str, clock: Arc<AtomicI64>) -> Arc<FaucetState> {
         },
         quotas: QuotaConfig::default(),
         mode: ServiceMode::Mock,
+        cwbtc_real: false,
     })
 }
 

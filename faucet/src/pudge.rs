@@ -159,8 +159,8 @@ pub struct PudgeSecretsFile {
 }
 
 pub struct PudgeSecrets {
-    key: SecretKey,
-    lock: Script,
+    pub(crate) key: SecretKey,
+    pub(crate) lock: Script,
     pub address: String,
 }
 
@@ -233,7 +233,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         s.push_str(&format!("{b:02x}"));
@@ -245,7 +245,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 // Keys, locks, fee math, signing (verified logic, see module docs)
 // ---------------------------------------------------------------------------
 
-fn key_to_lock(key: &SecretKey) -> Script {
+pub(crate) fn key_to_lock(key: &SecretKey) -> Script {
     let pubkey = secp256k1::PublicKey::from_secret_key(&SECP256K1, key);
     let hash160 = H160::from_slice(&ckb_hash::blake2b_256(&pubkey.serialize()[..])[..20])
         .expect("blake160");
@@ -260,7 +260,7 @@ fn lock_from_pubkey_hash(hash160: &H160) -> Script {
         .build()
 }
 
-fn lock_to_address(lock: &Script) -> String {
+pub(crate) fn lock_to_address(lock: &Script) -> String {
     SdkAddress::new(
         NetworkType::Testnet,
         AddressPayload::from(lock.clone()),
@@ -433,11 +433,6 @@ impl PudgeInner {
             max_fee_shannons: cfg.max_fee_shannons,
             min_confirmations: cfg.min_confirmations,
         })
-    }
-
-    /// Re-verify chain name + genesis hash (called before every broadcast).
-    fn verify_network(&self) -> Result<(), PudgeError> {
-        verify_network(&CkbRpcClient::new(self.rpc.as_str()))
     }
 
     /// Confirmed, unoccupied, native-CKB live cells of this wallet, smallest
@@ -707,7 +702,7 @@ fn select_fundable_run(
     None
 }
 
-fn estimate_cycles(client: &CkbRpcClient, tx: &TransactionView) -> Result<u64, PudgeError> {
+pub(crate) fn estimate_cycles(client: &CkbRpcClient, tx: &TransactionView) -> Result<u64, PudgeError> {
     let json_tx: json::Transaction = tx.data().into();
     let res = client
         .estimate_cycles(json_tx)
@@ -715,12 +710,12 @@ fn estimate_cycles(client: &CkbRpcClient, tx: &TransactionView) -> Result<u64, P
     Ok(res.cycles.value())
 }
 
-fn outpoint_id(op: &OutPoint) -> String {
+pub(crate) fn outpoint_id(op: &OutPoint) -> String {
     let idx: u32 = op.index().unpack();
     format!("{}:{}", hex_encode(op.tx_hash().as_slice()), idx)
 }
 
-async fn occupied_outpoints(state: &FaucetState) -> std::collections::HashSet<String> {
+pub(crate) async fn occupied_outpoints(state: &FaucetState) -> std::collections::HashSet<String> {
     // Best-effort read; a failure yields an empty set, and the PRIMARY KEY on
     // input_occupancies still backstops double occupancy at persist time.
     let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
@@ -735,7 +730,7 @@ async fn occupied_outpoints(state: &FaucetState) -> std::collections::HashSet<St
 }
 
 /// Gate one RPC client: chain name and pinned genesis hash must match Pudge.
-fn verify_network(client: &CkbRpcClient) -> Result<(), PudgeError> {
+pub(crate) fn verify_network(client: &CkbRpcClient) -> Result<(), PudgeError> {
     let info = client
         .get_blockchain_info()
         .map_err(|e| PudgeError::NodeUnavailable(format!("get_blockchain_info failed: {e}")))?;
@@ -788,6 +783,10 @@ impl PudgeEngine {
     pub fn wallet_address(&self) -> String {
         lock_to_address(&self.inner.lock)
     }
+
+    pub(crate) fn inner_rpc(&self) -> String {
+        self.inner.rpc.clone()
+    }
 }
 
 impl TxEngine for PudgeEngine {
@@ -823,21 +822,27 @@ impl TxEngine for PudgeEngine {
 /// JSON-RPC error is a definite rejection unless the node already knows the
 /// transaction (Duplicate / already in pool or chain -> Accepted).
 pub struct PudgeNode {
-    inner: Arc<PudgeInner>,
+    rpc: String,
 }
 
 impl PudgeNode {
     pub fn new(engine: &PudgeEngine) -> Self {
         Self {
-            inner: engine.inner.clone(),
+            rpc: engine.inner.rpc.clone(),
         }
+    }
+
+    /// Shared node adapter for any asset built on the same gated Pudge RPC
+    /// (native CKB and cWBTC batches share the exact same broadcast /
+    /// status-by-hash semantics).
+    pub fn from_rpc(rpc: String) -> Self {
+        Self { rpc }
     }
 }
 
 impl MockNode for PudgeNode {
     fn send_transaction(&self, tx_hash: &str, tx_hex: &[u8]) -> RpcOutcome {
-        let inner = &*self.inner;
-        if let Err(e) = inner.verify_network() {
+        if let Err(e) = verify_network(&CkbRpcClient::new(self.rpc.as_str())) {
             // Definite mismatch: never broadcast to a non-Pudge endpoint.
             return map_gate_error(&e);
         }
@@ -847,7 +852,7 @@ impl MockNode for PudgeNode {
                 return RpcOutcome::Rejected(format!("persisted bytes are not a CKB transaction: {e}"))
             }
         };
-        let client = CkbRpcClient::new(inner.rpc.as_str());
+        let client = CkbRpcClient::new(self.rpc.as_str());
         let json_tx = json::Transaction::from(tx);
         map_send_result(
             client.send_transaction(json_tx, Some(json::OutputsValidator::Passthrough)),
@@ -856,12 +861,11 @@ impl MockNode for PudgeNode {
     }
 
     fn tx_status(&self, tx_hash: &str) -> RpcOutcome {
-        let inner = &*self.inner;
         let hash = match H256::from_str(tx_hash.trim_start_matches("0x")) {
             Ok(h) => h,
             Err(e) => return RpcOutcome::Unclear(format!("bad persisted hash: {e}")),
         };
-        let client = CkbRpcClient::new(inner.rpc.as_str());
+        let client = CkbRpcClient::new(self.rpc.as_str());
         map_status_result(client.get_transaction(hash))
     }
 }

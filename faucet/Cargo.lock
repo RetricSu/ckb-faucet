@@ -1030,11 +1030,13 @@ name = "faucet"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "ckb-hash",
  "ckb-jsonrpc-types",
  "ckb-sdk",
  "ckb-types",
+ "dyn-clone",
  "jsonrpc-core",
  "secp256k1",
  "serde",

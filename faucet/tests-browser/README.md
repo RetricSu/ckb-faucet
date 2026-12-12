@@ -18,7 +18,7 @@ npm run check:mock  # 一键复跑：自动构建 faucet，顺序跑完两套件
 也可以手动单跑某一套件：
 
 ```sh
-# 套件 1：基础行为（51 项断言，含 Tab Home/End 键盘焦点、320px/414px 长地址与完整哈希窄屏回归）。前置：全新 db + arm 一笔 cWBTC 冷却：
+# 套件 1：基础行为（56 项断言，含 Tab Home/End 键盘焦点、320px/414px 长地址与完整哈希窄屏回归、仅 CKB 实模式禁用 Tab 回路）。前置：全新 db + arm 一笔 cWBTC 冷却：
 rm -f /tmp/faucet-check.db*
 cargo run -- --db /tmp/faucet-check.db --addr 127.0.0.1:3210 \
   --sender-poll-ms 300 --sender-confirm-ms 600
@@ -39,3 +39,15 @@ node async-check.js
 注意：`page-check.js` 与 `async-check.js` 依赖申请 ID 从 1 开始按序分配，
 必须在**全新数据库**上各跑一遍；`4xx` 响应（如 429 展示）会出现在浏览器
 console 的 "Failed to load resource" 中，属预期，不算失败。
+
+## 真实模式页面核对（封闭库副本）
+
+`real-page-check.js` 以 `--no-sender` 对真实试发库的临时副本做只读渲染断言。
+默认核对既有 CKB 试发哈希；设置 `ASSET=cwbtc EXPECT_DUAL_ASSETS=1` 时同时断言
+cWBTC 资产/金额、双资产副标题与区块浏览器链接：
+
+```sh
+BASE_URL=http://127.0.0.1:13201 CLAIM_ID=1 ASSET=cwbtc EXPECT_DUAL_ASSETS=1 \
+  TX_HASH=0xfa05949ae9334cf4732675aae09e98c44a31039b376faa0376689e9e7734900e \
+  SHOT=/tmp/pudge-cwbtc-page.png node real-page-check.js
+```

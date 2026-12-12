@@ -20,16 +20,18 @@
 //!
 //! Service mode (task 接入原生 CKB 真实发放): `ServiceMode::Mock` is the
 //! default local-mock behaviour. `ServiceMode::PudgeReal` is the explicit
-//! real Pudge CKB mode: it rejects cWBTC intake (real mode never marks
-//! cWBTC claims on-chain), labels the network as `ckb_testnet` for the UI,
-//! and its sender database must be a dedicated file claimed by the mode
-//! guard (`claim_sender_mode`) so mock inventory and real sends never mix.
+//! real Pudge mode: it accepts CKB claims, plus cWBTC claims only when a
+//! dedicated cWBTC hot-wallet key file (`cwbtc_real`) is configured. Real
+//! mode labels the network as `ckb_testnet` for the UI, and its sender
+//! database must be a dedicated file claimed by the mode guard
+//! (`claim_sender_mode`) so mock inventory and real sends never mix.
 
 pub mod address;
 pub mod bech32;
 pub mod engine;
 pub mod mock_engine;
 pub mod pudge;
+pub mod pudge_cwbtc;
 pub mod routes;
 pub mod sender;
 pub mod static_files;
@@ -233,8 +235,12 @@ pub struct FaucetState {
     /// Injectable clock (unix seconds) so tests can verify quota windows.
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub quotas: QuotaConfig,
-    /// Service mode: real Pudge CKB mode rejects cWBTC intake.
+    /// Service mode: real Pudge mode takes CKB claims and, when
+    /// `cwbtc_real` is set, cWBTC claims as well.
     pub mode: ServiceMode,
+    /// Whether the real Pudge mode has a dedicated cWBTC hot wallet
+    /// configured. Always false in mock mode.
+    pub cwbtc_real: bool,
 }
 
 fn system_now() -> i64 {
@@ -271,7 +277,15 @@ impl FaucetState {
             now: Arc::new(system_now),
             quotas,
             mode,
+            cwbtc_real: false,
         }))
+    }
+
+    /// Enable real cWBTC intake/labeling for a dual-asset PudgeReal instance
+    /// whose dedicated cWBTC hot wallet has been verified.
+    pub fn with_cwbtc_real(mut self, enabled: bool) -> Self {
+        self.cwbtc_real = enabled && self.mode == ServiceMode::PudgeReal;
+        self
     }
 }
 
@@ -326,7 +340,16 @@ pub async fn submit_claim(
 ) -> SubmitResult<(ClaimRow, bool)> {
     let now = (state.now)();
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let result = claim_work(&mut tx, &claim, source, now, &state.quotas, state.mode).await;
+    let result = claim_work(
+        &mut tx,
+        &claim,
+        source,
+        now,
+        &state.quotas,
+        state.mode,
+        state.cwbtc_real,
+    )
+    .await;
     match result {
         Ok(pair) => {
             tx.commit().await?;
@@ -348,10 +371,12 @@ async fn claim_work(
     now: i64,
     quotas: &QuotaConfig,
     mode: ServiceMode,
+    cwbtc_real: bool,
 ) -> SubmitResult<(ClaimRow, bool)> {
-    // 0. Service-mode intake restriction: real Pudge CKB mode accepts CKB
-    //    claims only. cWBTC claims can never be marked on-chain there.
-    if mode == ServiceMode::PudgeReal && claim.asset == Asset::Cwbtc {
+    // 0. Service-mode intake restriction: real Pudge CKB-only mode accepts
+    //    CKB claims only; dual-asset real Pudge mode accepts both. cWBTC
+    //    claims are never accepted in a mode that cannot send them on-chain.
+    if mode == ServiceMode::PudgeReal && claim.asset == Asset::Cwbtc && !cwbtc_real {
         return Err(SubmitError::AssetUnavailable(
             "this faucet runs in real Pudge CKB mode: cWBTC claims are not accepted",
         ));

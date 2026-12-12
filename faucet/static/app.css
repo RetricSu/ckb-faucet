@@ -92,6 +92,15 @@ body {
 
 .tabs [role="tab"]:hover { color: var(--ink); }
 
+.tabs [role="tab"][aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.tabs [role="tab"][aria-disabled="true"]:hover { color: var(--muted); }
+
+.unavailable-hint { color: var(--err); }
+
 .tabs [role="tab"][aria-selected="true"] {
   background: var(--panel);
   border-color: var(--border);
