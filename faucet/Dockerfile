@@ -1,0 +1,62 @@
+# Reproducible container build for the Pudge dual-asset faucet service.
+# Build context: faucet/ (this directory).
+#   docker build -t pudge-faucet:pre .
+# Multi-arch (e.g. amd64 for a Linux host, arm64 for Apple Silicon):
+#   docker buildx build --platform linux/amd64 -t pudge-faucet:pre --load .
+#
+# The image contains ONLY the release binary and runtime CA/OpenSSL libraries.
+# No source tree, local SQLite DBs, .secrets/ key files or browser test
+# dependencies are copied (see .dockerignore); keys are mounted at runtime.
+
+ARG RUST_IMAGE=rust:1-slim-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+# Crate versions are pinned by Cargo.lock (`cargo build --locked`); override
+# RUST_IMAGE / RUNTIME_IMAGE with digest-pinned refs for bit-reproducible bases.
+
+FROM ${RUST_IMAGE} AS builder
+WORKDIR /build
+
+# Native build prerequisites: libssl-sys (ckb-sdk -> reqwest/native-tls),
+# cc/make/perl (bundled libsqlite3-sys + secp256k1 C sources).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates gcc make perl pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY migrations ./migrations
+COPY static ./static
+COPY src ./src
+
+# BuildKit cache mounts keep crates/target across rebuilds without shipping
+# them in the image. --locked enforces faucet/Cargo.lock (matches CI).
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/build/target,sharing=locked \
+    cargo build --release --locked --bin faucet \
+    && cp /build/target/release/faucet /usr/local/bin/faucet
+
+FROM ${RUNTIME_IMAGE} AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 faucet \
+    && useradd --system --uid 10001 --gid faucet --home-dir /nonexistent --shell /usr/sbin/nologin faucet \
+    && install -d -o 10001 -g 10001 -m 0755 /var/lib/faucet
+
+COPY --from=builder /usr/local/bin/faucet /usr/local/bin/faucet
+
+ENV FAUCET_ADDR=0.0.0.0:3000 \
+    FAUCET_DB=/var/lib/faucet/pudge-dual.db
+
+USER 10001:10001
+VOLUME ["/var/lib/faucet"]
+EXPOSE 3000
+
+# Liveness probe only (architecture §7): /healthz does not touch SQLite,
+# wallets or the node. Shell-form CMD expands the port from FAUCET_ADDR.
+HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=12 \
+    CMD curl -fsS "http://127.0.0.1:${FAUCET_ADDR##*:}/healthz" >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/faucet"]

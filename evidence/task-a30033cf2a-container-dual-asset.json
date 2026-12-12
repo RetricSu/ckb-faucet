@@ -1,0 +1,70 @@
+{
+  "task": "task_a30033cf2a Pudge 预发布准备：容器构建、双资产配置样例与隔离启动验证",
+  "date": "2026-12-12",
+  "network_boundary": "offline only: container -> host.docker.internal -> host loopback stub Pudge RPC/indexer (examples/pudge_stub.rs); no real node, funds or keys",
+  "image": {
+    "tag": "pudge-faucet:pre",
+    "id": "sha256:59497109a7c6555a28fba4e9c474b0c3e39ece1713cf8a94dd1a99e714df5d30",
+    "platform": "linux/arm64",
+    "size_mb": 123,
+    "base_images": {
+      "builder": "rust:1-slim-bookworm (rustc 1.100.1)",
+      "runtime": "debian:bookworm-slim"
+    },
+    "runtime_user": "10001:10001 (non-root)",
+    "build_cmd": "docker build -t pudge-faucet:pre faucet",
+    "build_flag": "cargo build --release --locked --bin faucet"
+  },
+  "synthetic_hot_wallets": {
+    "ckb": "ckt1qyqpwaat0qtglgmenzr02u9x97xnwtxncquqmdjp9z",
+    "cwbtc": "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd",
+    "key_permissions": "0600 (host-mounted, readable by uid 10001 without chmod relaxation)",
+    "isolation_check": "identical key file for CKB + cWBTC refused at startup (exit 1)"
+  },
+  "dual_asset_container_run": {
+    "verify_cmd": "bash faucet/scripts/verify-container-dual-asset.sh",
+    "healthz": {"status": 200, "body": {"status": "ok"}, "docker_health": "healthy"},
+    "api_config": {
+      "mode": "pudge-real",
+      "network": "ckb_testnet",
+      "assets": ["ckb", "cwbtc"],
+      "explorer": "https://testnet.explorer.nervos.org"
+    },
+    "ckb_claim": {
+      "id": 1,
+      "amount": 10000,
+      "queued_response": {"deduped": false, "id": 1, "status": "queued"},
+      "final_status": "confirmed",
+      "batch_id": 1,
+      "tx_hash": "0x71d6e88a158e07bac485e5c2836cd75466481e86b1209b769c8d1ebdfa6655a2",
+      "stub_tx": {"bytes": 460, "inputs": 1, "outputs": 2}
+    },
+    "cwbtc_claim": {
+      "id": 2,
+      "amount": 100,
+      "queued_response": {"deduped": false, "id": 2, "status": "queued"},
+      "final_status": "confirmed",
+      "batch_id": 2,
+      "tx_hash": "0x8ede62a00c76b4f73d9cd21c75dccba3859d31a83df8ec0246d66b1f84d12a94",
+      "stub_tx": {"bytes": 868, "inputs": 2, "outputs": 3}
+    },
+    "stub_rpc_counts": {
+      "send_calls": 2,
+      "spent_outpoints": 3,
+      "get_cells": 2,
+      "get_indexer_tip": 2,
+      "get_live_cell": 24,
+      "estimate_cycles": 3,
+      "get_transaction": 2
+    },
+    "idempotency": {"retry_deduped": true, "conflict_http_status": 409},
+    "restart_persistence": "claim 1 unchanged after compose restart; named volume kept pudge-dual.db/-wal/-shm; send_calls stayed 2",
+    "credential_hygiene": "no keys, .db files or stub artifacts in image filesystem/history or sample configs"
+  },
+  "cargo_tests": {
+    "cmd": "cargo test --offline --locked --manifest-path faucet/Cargo.toml",
+    "passed": 64,
+    "failed": 0
+  },
+  "cleanup": "temporary containers, custom-named volumes and 0600 synthetic key dirs removed on script exit"
+}

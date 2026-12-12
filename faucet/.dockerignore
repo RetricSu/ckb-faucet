@@ -1,0 +1,11 @@
+# Build context hygiene: never send build artifacts, local SQLite DBs,
+# secret files or local env overrides into the Docker build context.
+target/
+*.db
+*.db-*
+.secrets/
+.env
+.env.*
+!.env.example
+deploy/*.local.*
+tests-browser/node_modules/

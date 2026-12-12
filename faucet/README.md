@@ -68,6 +68,50 @@ cargo run -- --real-ckb --real-cwbtc --db pudge-dual.db --addr 127.0.0.1:3000 \
 2026-12-12 双资产真实试发证据：[`../evidence/task-56da5fadf6-real-cwbtc-batch.json`](../evidence/task-56da5fadf6-real-cwbtc-batch.json)，
 验证报告见 [`../docs/verification-faucet-cwbtc.md`](../docs/verification-faucet-cwbtc.md)。
 
+### 环境变量与容器预发布启动（无密钥样例）
+
+`faucet` 的全部启动参数都支持 `FAUCET_*` 环境变量，优先级为 **CLI 参数 > 环境变量 > 默认值**
+（`src/config.rs`）。密钥只通过环境变量传入挂载的 0600 JSON 密钥文件路径
+（`FAUCET_PUDGE_SECRETS` / `FAUCET_PUDGE_CWBTC_SECRETS`），绝不从环境变量读取私钥明文。
+
+| 环境变量 | 对应 CLI 参数 | 默认 / 说明 |
+| --- | --- | --- |
+| `FAUCET_DB` | `--db` | `faucet.db`；实模式必须显式指定专用库（如 `/var/lib/faucet/pudge-dual.db`） |
+| `FAUCET_ADDR` | `--addr` | `127.0.0.1:3000`；容器内设为 `0.0.0.0:3000` |
+| `FAUCET_NO_SENDER` | `--no-sender` | `false`；`true`/`1` 时只接单 |
+| `FAUCET_REAL_CKB` / `FAUCET_REAL_CWBTC` | `--real-ckb` / `--real-cwbtc` | `false`；双资产实模式两者均须为 `true` |
+| `FAUCET_PUDGE_SECRETS` / `FAUCET_PUDGE_CWBTC_SECRETS` | `--pudge-secrets` / `--pudge-cwbtc-secrets` | 运行时挂载的 0600 JSON 密钥文件路径；两钱包 lock 必须不同 |
+| `FAUCET_PUDGE_RPC` / `FAUCET_PUDGE_INDEXER` | `--pudge-rpc` / `--pudge-indexer` | `https://testnet.ckb.dev`（`/indexer`）；启动与每次广播前校验 chain + 创世哈希 |
+| `FAUCET_PUDGE_MAX_FEE_CKB` / `FAUCET_PUDGE_CWBTC_MAX_FEE_CKB` | `--pudge-max-fee-ckb` / `--pudge-cwbtc-max-fee-ckb` | `0.01`；每批手续费硬上限（CKB） |
+| `FAUCET_PUDGE_CONFIRMATIONS` | `--pudge-confirmations` | `4`（最小钳制为 1） |
+| `FAUCET_SENDER_MAX_RECIPIENTS` / `FAUCET_SENDER_POLL_MS` / `FAUCET_SENDER_CONFIRM_MS` | `--sender-max-recipients` / `--sender-poll-ms` / `--sender-confirm-ms` | `100` / `500`（实模式默认 10000）/ `500` |
+| `FAUCET_MOCK_SEED` / `FAUCET_MOCK_CKB_INPUTS` / `FAUCET_MOCK_CWBTC_INPUTS` | `--mock-seed` / `--mock-ckb-inputs` / `--mock-cwbtc-inputs` | 仅本地 mock 模式生效 |
+
+仓库提供可复现的多阶段构建入口与无密钥双资产启动样例：
+
+- `Dockerfile` + `.dockerignore`：以 `rust:1-slim-bookworm` 执行 `cargo build --release --locked`，
+  运行层为 `debian:bookworm-slim`（仅 `ca-certificates`/`curl`/`libssl3`，非 root `10001:10001`，
+  持久卷 `/var/lib/faucet`，内置 `/healthz` 健康检查）；构建上下文排除 `target/`、`*.db`、`.secrets/`。
+- `compose.yaml` + `.env.example`：双资产实模式（`FAUCET_REAL_CKB=true`、`FAUCET_REAL_CWBTC=true`）、
+  命名卷持久 SQLite、loopback 端口绑定（默认 `127.0.0.1:3000`）、`/healthz` 健康检查，
+  密钥通过 Compose `secrets` 在运行时注入，仓库与镜像均不含凭据。
+
+```sh
+cd faucet
+docker build -t pudge-faucet:pre .
+cp .env.example .env   # 填入运行时 0600 密钥文件路径（Linux 下 chown 10001:10001）
+docker compose up -d --no-build
+curl -fsS http://127.0.0.1:3000/healthz
+curl -fsS http://127.0.0.1:3000/api/config
+```
+
+**离线容器验收（loopback stub + 合成密钥 + 隔离 SQLite）**：
+`bash faucet/scripts/verify-container-dual-asset.sh` 一键构建镜像、生成临时 0600 合成密钥、
+启动本地 stub Pudge 节点/索引器（`examples/pudge_stub.rs`），在独立 Compose 项目与命名卷中
+实测 `/healthz`、`/api/config`、CKB 与 cWBTC 领取到 `confirmed`、幂等/409、容器重启不重发、
+钱包隔离拒绝及镜像无凭据扫描；退出时自动清理容器、卷与临时目录。
+实测记录与覆盖边界见 [`../docs/verification-container-dual-asset.md`](../docs/verification-container-dual-asset.md)。
+
 ### 实模式运维：终止批次的输入占用
 
 按架构 §6，被明确拒绝/输入冲突的批次保持终止状态，其输入占用**默认且持续保持**，
@@ -232,8 +276,8 @@ cargo test
 
 ```sh
 cd faucet
-cargo test                                   # 全部 59 项（含原生 CKB 实模式 18 项、cWBTC 实模式离线 10 项、既有套件）
-cargo test --test pudge_cwbtc                # cWBTC 实模式离线 10 项（代币找零/多输入/容量不足/前缀选批/占用跳过/钱包隔离/独立费上限/双资产接单/重启重播/索引滞后）
+cargo test --offline --locked             # 全部 64 项（含新增 5 项配置/env 测试）
+cargo test --offline --locked --test pudge_cwbtc                # cWBTC 实模式离线 10 项（代币找零/多输入/容量不足/前缀选批/占用跳过/钱包隔离/独立费上限/双资产接单/重启重播/索引滞后）
 cargo test --test pudge_cwbtc restart_after_send_timeout  # 真实 cWBTC 引擎 + 本地 stub RPC：超时且查无后重启原库重播
 cargo test --test pudge_cwbtc lagging_index  # 索引滞后时在途（broadcast/batched）批次不复用代币与普通 CKB 输入
 cargo test --test sender                     # 发送器 10 项

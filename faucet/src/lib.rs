@@ -28,6 +28,7 @@
 
 pub mod address;
 pub mod bech32;
+pub mod config;
 pub mod engine;
 pub mod mock_engine;
 pub mod pudge;
