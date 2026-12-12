@@ -25,7 +25,7 @@
     "secret_mount": "/run/secrets/cwbtc-hot.json absent in container",
     "api_config": {"assets": ["ckb"], "explorer": "https://testnet.explorer.nervos.org", "mode": "pudge-real", "network": "ckb_testnet"},
     "intake": "cWBTC POST -> 503; CKB POST stays queued (no broadcast)",
-    "hygiene": "image contains no .db, .secrets, private_key or pudge_stub artifacts"
+    "hygiene": "image contains no .db, .secrets, private_key or pudge_stub artifacts (filesystem scan in staged run; docker history private-key scan + wallet-isolation refusal passed in bbf280a full 8/8 run and remain in verify-container-dual-asset.sh + tests/pudge_cwbtc.rs)"
   },
   "offline_rust_tests": {
     "default_real_only": "cargo test --offline --locked --manifest-path faucet/Cargo.toml -> 60 passed / 0 failed",

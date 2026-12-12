@@ -52,14 +52,15 @@ curl -fsS http://127.0.0.1:3000/healthz
 curl -fsS http://127.0.0.1:3000/api/config
 ```
 
-**仅 CKB + 只接单/停发（不配置 cWBTC 密钥）**：
+**仅 CKB + 只接单/停发（不配置 cWBTC 密钥）**：将 `.env` 中 `COMPOSE_FILE` 改为 `compose.yaml`（或保持 `FAUCET_REAL_CWBTC` 未设置/注释掉），然后：
 
 ```sh
 cd faucet
-FAUCET_CKB_SECRET_FILE=/absolute/path/to/ckb-hot.json FAUCET_NO_SENDER=true \
-  docker compose --env-file /dev/null -f compose.yaml up --build -d
+FAUCET_REAL_CWBTC=false FAUCET_NO_SENDER=true docker compose -f compose.yaml up --build -d
 curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["ckb"],...}
 ```
+
+若 `.env` 中曾显式写入 `FAUCET_REAL_CWBTC=true`，仅改 `-f compose.yaml` 会因未挂载 cWBTC 密钥而拒绝启动（fail-closed）；请同步改为 `false` 或保持该变量未设置。
 
 双资产 overlay（`compose.yaml` + `compose.dual-asset.yaml`）在未设置 `FAUCET_CWBTC_SECRET_FILE` 时会在 Compose 插值阶段直接报错退出；仅 CKB 基础文件只挂载 `/run/secrets/ckb-hot.json`。
 
