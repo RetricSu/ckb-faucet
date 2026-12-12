@@ -39,7 +39,7 @@ cargo run -- --real-ckb --db pudge-real.db --addr 127.0.0.1:3000 \
 | Pudge 门禁 | 启动与每次广播前校验 `chain=ckb_testnet` 与创世哈希（钉死 0x10639e08…3f9606）；不匹配拒绝广播 |
 | 输入选择 | 仅本热钱包的已确认（默认 ≥4 确认）、无 type、空 data 的 live cell，经索引器+节点 `get_live_cell` 双重复核，且不在 `input_occupancies` 中 |
 | 手续费 | 节点重量公式 max(体积, cycles×0.0001705714)×1000 shannons/KW + 1000 shannons 余量，硬上限 `--pudge-max-fee-ckb`（默认 0.01）；恒有 输入−输出−找零 == 手续费 |
-| cWBTC | 实模式 intake 直接拒绝（503 asset_unavailable）；发送器引擎只支持 CKB |
+| cWBTC | 仅传 `--real-ckb`（未加 `--real-cwbtc`）时 intake 直接拒绝（503 asset_unavailable）；发送器引擎只支持 CKB |
 
 发送安全语义与 mock 完全一致（先持久化后广播、超时保持状态、节点明确查无才按退避
 重播原字节、明确拒绝/输入冲突停在可查状态）；节点 RPC 全部在 SQLite 写事务之外、
@@ -47,6 +47,26 @@ cargo run -- --real-ckb --db pudge-real.db --addr 127.0.0.1:3000 \
 实模式把节点实际确认显示为「已上链」并附区块浏览器链接。2026-12-10 真实试发证据：
 `../evidence/task-b3e1e94651-real-ckb-batch.json`（脱敏：哈希、输入输出金额、费用、
 找零、确认状态与复跑命令）。
+
+**真实 Pudge CKB + cWBTC 双资产模式**（再加显式 `--real-cwbtc` 与独立 cWBTC 热钱包）：
+
+```sh
+cargo run -- --real-ckb --real-cwbtc --db pudge-dual.db --addr 127.0.0.1:3000 \
+  --pudge-secrets ../.secrets/ckb-hot.json \
+  --pudge-cwbtc-secrets ../.secrets/cwbtc-hot.json \
+  [--pudge-cwbtc-max-fee-ckb 0.01]
+```
+
+| 双资产要求 | 说明 |
+| --- | --- |
+| 钱包隔离 | `--pudge-cwbtc-secrets` 推导出的 lock 必须与 `--pudge-secrets` 不同，相同则拒绝启动；两文件均须 0600 且 gitignored，私钥不进日志/证据 |
+| cWBTC 构造 | 独立模块 `src/pudge_cwbtc.rs`，使用 ckb-sdk 5.1.0 高层 `SudtTransactionBuilder` + 固定 Pudge cWBTC type script / code cell dep；每收款输出固定 100 cWBTC（16 字节小端）+ 200 CKB；库存不足整批时按可负担前缀组批 |
+| 输入与找零 | 代币输入与补容量/付费的普通 CKB 输入仅取专用 cWBTC 钱包已确认（默认 ≥4 确认）、未占用且经节点 `get_live_cell` 复核的 live cell；签后逐项复核收款 lock/type/容量、代币守恒、代币找零、容量找零与手续费上限，最终实际输入与 `input_occupancies` 完全一致 |
+| 页面与配置 | `/api/config` 返回 `assets`（双资产实模式 `["ckb","cwbtc"]`，仅 CKB 实模式 `["ckb"]`）；仅 CKB 实模式页面将 cWBTC Tab 标为未开放并禁用提交 |
+| 只接单→发送器 | 实模式启动（含 `--no-sender`）即写入 `meta.sender_mode=pudge-ckb-real`，先只接单再对同一专用库开启发送器可直接识别，不会误判为外部库 |
+
+2026-12-12 双资产真实试发证据：[`../evidence/task-56da5fadf6-real-cwbtc-batch.json`](../evidence/task-56da5fadf6-real-cwbtc-batch.json)，
+验证报告见 [`../docs/verification-faucet-cwbtc.md`](../docs/verification-faucet-cwbtc.md)。
 
 ### 实模式运维：终止批次的输入占用
 
@@ -212,7 +232,8 @@ cargo test
 
 ```sh
 cd faucet
-cargo test                                   # 全部 25 项（20 项原有 + 5 项恢复窗口）
+cargo test                                   # 全部 57 项（含原生 CKB 实模式 18 项、cWBTC 实模式离线 8 项、既有套件）
+cargo test --test pudge_cwbtc                # cWBTC 实模式离线 8 项（代币找零/多输入/容量不足/前缀选批/占用跳过/钱包隔离/独立费上限/双资产接单）
 cargo test --test sender                     # 发送器 10 项
 cargo test --test sender restart_recovers    # 窗口 1：批次写入后未发送就中止
 cargo test --test sender node_accepted       # 窗口 2：节点已接受但响应断掉

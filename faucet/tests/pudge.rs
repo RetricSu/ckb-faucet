@@ -60,6 +60,7 @@ async fn test_state(db: &str, mode: ServiceMode) -> Arc<FaucetState> {
         },
         quotas: QuotaConfig::default(),
         mode,
+        cwbtc_real: false,
     })
 }
 
@@ -663,6 +664,7 @@ async fn persist_before_broadcast_and_replay_without_double_occupancy() {
         },
         quotas: QuotaConfig::default(),
         mode: ServiceMode::PudgeReal,
+        cwbtc_real: false,
     });
     let app = router(state.clone());
     let addr = LockScript::short_address(&[0x71; 20]);
@@ -858,6 +860,7 @@ async fn rejection_with_unclear_recheck_keeps_state_and_occupancy() {
         },
         quotas: QuotaConfig::default(),
         mode: ServiceMode::PudgeReal,
+        cwbtc_real: false,
     });
     let app = router(state.clone());
     let addr = LockScript::short_address(&[0x93; 20]);
@@ -959,6 +962,7 @@ async fn replay_entry_rejection_with_unclear_recheck_keeps_broadcast() {
         },
         quotas: QuotaConfig::default(),
         mode: ServiceMode::PudgeReal,
+        cwbtc_real: false,
     });
     let app = router(state.clone());
     let addr = LockScript::short_address(&[0x94; 20]);
@@ -1024,6 +1028,7 @@ async fn replay_cap_pauses_broadcast_but_keeps_classifying() {
         },
         quotas: QuotaConfig::default(),
         mode: ServiceMode::PudgeReal,
+        cwbtc_real: false,
     });
     let app = router(state.clone());
     let addr = LockScript::short_address(&[0x95; 20]);
@@ -1110,6 +1115,7 @@ async fn replay_cap_with_tx_in_pool_never_terminates() {
         },
         quotas: QuotaConfig::default(),
         mode: ServiceMode::PudgeReal,
+        cwbtc_real: false,
     });
     let app = router(state.clone());
     let addr = LockScript::short_address(&[0x96; 20]);

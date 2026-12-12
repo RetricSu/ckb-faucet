@@ -17,6 +17,8 @@ ckb-sdk = "=5.1.0"
 ckb-types = "1"
 ckb-jsonrpc-types = "1"
 ckb-hash = "1"
+dyn-clone = "1"
+async-trait = "0.1"
 secp256k1 = { version = "0.30", features = ["rand", "recovery"] }
 
 [dev-dependencies]

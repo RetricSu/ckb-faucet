@@ -49,6 +49,7 @@ async fn test_state(db: &str, now_secs: i64, quotas: QuotaConfig) -> Arc<FaucetS
         },
         quotas,
         mode: ServiceMode::Mock,
+        cwbtc_real: false,
     })
 }
 
@@ -443,6 +444,7 @@ async fn cwbtc_cooldown_concurrent_and_rolling_windows() {
         },
         quotas: QuotaConfig::default(),
         mode: ServiceMode::Mock,
+        cwbtc_real: false,
     });
     let app = build_app(state);
     for i in 0..3u8 {
@@ -495,6 +497,7 @@ async fn cwbtc_cooldown_concurrent_and_rolling_windows() {
         },
         quotas: small,
         mode: ServiceMode::Mock,
+        cwbtc_real: false,
     });
     let app = build_app(state);
     let mut oks = 0;

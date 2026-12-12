@@ -255,6 +255,42 @@ const ok = (name, cond, extra = "") => {
     await narrowCtx.close();
   }
 
+  // 11c. 仅 CKB 实模式（/api/config assets=["ckb"]）：cWBTC Tab 标为未开放、
+  // 禁用提交，且键盘聚焦未开放 Tab 后仍能切回 CKB（回归评审 M2 键盘陷阱）。
+  {
+    const ckbOnlyCtx = await browser.newContext();
+    const ckbOnlyPage = await ckbOnlyCtx.newPage();
+    let ckbOnlyPosts = 0;
+    await ckbOnlyPage.route("**/api/config", (route) => route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ mode: "pudge-real", network: "ckb_testnet", explorer: "https://testnet.explorer.nervos.org", assets: ["ckb"] }),
+    }));
+    await ckbOnlyPage.route("**/api/claims", (route) => {
+      if (route.request().method() === "POST") ckbOnlyPosts += 1;
+      return route.fulfill({ status: 400, contentType: "application/json", body: "{}" });
+    });
+    await ckbOnlyPage.goto(BASE + "/?asset=cwbtc");
+    await ckbOnlyPage.waitForFunction(() => document.querySelector("#tab-cwbtc")?.getAttribute("aria-disabled") === "true");
+    ok("ckb-only real mode disables cwbtc submit",
+      await ckbOnlyPage.locator("#submit").isDisabled()
+        && await ckbOnlyPage.locator("#cwbtc-unavailable").isVisible());
+    await ckbOnlyPage.locator("#tab-cwbtc").focus();
+    await ckbOnlyPage.keyboard.press("ArrowLeft");
+    ok("ckb-only keyboard returns from disabled cwbtc tab to CKB",
+      (await ckbOnlyPage.evaluate(() => document.activeElement?.id)) === "tab-ckb"
+        && (await ckbOnlyPage.locator("#tab-ckb").getAttribute("aria-selected")) === "true"
+        && !(await ckbOnlyPage.locator("#submit").isDisabled()));
+    await ckbOnlyPage.keyboard.press("ArrowRight");
+    ok("ckb-only keyboard can reach disabled cwbtc tab hint",
+      (await ckbOnlyPage.evaluate(() => document.activeElement?.id)) === "tab-cwbtc"
+        && await ckbOnlyPage.locator("#submit").isDisabled());
+    await ckbOnlyPage.keyboard.press("Home");
+    ok("ckb-only Home returns to first enabled tab",
+      (await ckbOnlyPage.evaluate(() => document.activeElement?.id)) === "tab-ckb");
+    ok("ckb-only unavailable cwbtc never posts", ckbOnlyPosts === 0);
+    await ckbOnlyCtx.close();
+  }
+
   // 12. 宽屏截图（?asset=cwbtc 深链不被恢复逻辑覆盖）
   await page.setViewportSize({ width: 1100, height: 900 });
   await page.goto(BASE + "/?asset=cwbtc");

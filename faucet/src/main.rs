@@ -17,16 +17,21 @@
 //!          [--pudge-indexer URL]       (default https://testnet.ckb.dev/indexer)
 //!          [--pudge-max-fee-ckb X]     (default 0.01)
 //!          [--pudge-confirmations N]   (default 4)
+//!
+//! Adding real Pudge cWBTC (requires --real-ckb and a SEPARATE cWBTC wallet):
+//!   faucet --real-ckb --real-cwbtc --db PATH \
+//!          --pudge-secrets CKB_JSON --pudge-cwbtc-secrets CWBTC_JSON
 //! Real mode gates the RPC to Pudge by chain name AND genesis hash before
-//! construction and again before every broadcast, sends only confirmed
-//! native-CKB live cells of the configured hot wallet, and never touches
-//! cWBTC claims (intake rejects them; the sender engine only supports CKB).
+//! construction and again before every broadcast, sends only confirmed live
+//! cells of the configured hot wallet(s), and never touches an asset that
+//! is not enabled (intake rejects disabled assets with 503).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use faucet::pudge::{PudgeConfig, PudgeEngine, PudgeNode};
+use faucet::pudge::{PudgeConfig, PudgeNode};
+use faucet::pudge_cwbtc::PudgeRealEngine;
 use faucet::routes::router;
 use faucet::sender::{LocalNode, Sender, SenderConfig};
 use faucet::{
@@ -50,6 +55,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut real_ckb = false;
     let mut pudge_secrets_set = false;
     let mut pudge = PudgeConfig::default();
+    // Optional real Pudge cWBTC extension (separate key file + wallet).
+    let mut real_cwbtc = false;
+    let mut pudge_cwbtc_secrets: Option<PathBuf> = None;
+    let mut pudge_cwbtc_max_fee = 0u64;
+    let mut pudge_cwbtc_max_fee_set = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -77,6 +87,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cwbtc_inputs = args.next().ok_or("needs a value")?.parse()?
             }
             "--real-ckb" => real_ckb = true,
+            "--real-cwbtc" => real_cwbtc = true,
+            "--pudge-cwbtc-secrets" => {
+                pudge_cwbtc_secrets = Some(PathBuf::from(
+                    args.next().ok_or("--pudge-cwbtc-secrets needs a value")?,
+                ));
+            }
+            "--pudge-cwbtc-max-fee-ckb" => {
+                let text = args.next().ok_or("--pudge-cwbtc-max-fee-ckb needs a value")?;
+                pudge_cwbtc_max_fee = parse_ckb(&text)?;
+                pudge_cwbtc_max_fee_set = true;
+            }
             "--pudge-rpc" => pudge.rpc = args.next().ok_or("--pudge-rpc needs a value")?,
             "--pudge-indexer" => pudge.indexer = args.next().ok_or("--pudge-indexer needs a value")?,
             "--pudge-secrets" => {
@@ -98,7 +119,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                      [--mock-seed S] [--mock-ckb-inputs N] [--mock-cwbtc-inputs N]\n\
                      Real Pudge CKB mode: --real-ckb --db PATH --pudge-secrets PATH \
                      [--pudge-rpc URL] [--pudge-indexer URL] [--pudge-max-fee-ckb X] \
-                     [--pudge-confirmations N]"
+                     [--pudge-confirmations N]\n\
+                     Real Pudge CKB + cWBTC mode: --real-ckb --real-cwbtc --db PATH \
+                     --pudge-secrets PATH --pudge-cwbtc-secrets PATH \
+                     [--pudge-cwbtc-max-fee-ckb X]"
                 );
                 return Ok(());
             }
@@ -117,6 +141,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if real_cwbtc && !real_ckb {
+        return Err("--real-cwbtc requires --real-ckb (real Pudge mode)".into());
+    }
+    if pudge_cwbtc_secrets.is_some() && !real_cwbtc {
+        return Err("--pudge-cwbtc-secrets requires --real-cwbtc".into());
+    }
+    if pudge_cwbtc_max_fee_set && !real_cwbtc {
+        return Err("--pudge-cwbtc-max-fee-ckb requires --real-cwbtc".into());
+    }
+    if real_cwbtc && pudge_cwbtc_secrets.is_none() {
+        return Err("real Pudge cWBTC mode requires an explicit --pudge-cwbtc-secrets PATH (0600, gitignored)".into());
+    }
+    let mut cwbtc_pudge = pudge.clone();
+    if let Some(path) = &pudge_cwbtc_secrets {
+        cwbtc_pudge.secrets_path = path.clone();
+    }
+    if pudge_cwbtc_max_fee_set {
+        cwbtc_pudge.max_fee_shannons = pudge_cwbtc_max_fee;
+    }
+
     let mode = if real_ckb {
         ServiceMode::PudgeReal
     } else {
@@ -128,17 +172,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if real_ckb && !poll_set {
         cfg.poll_interval = Duration::from_secs(10);
     }
-    let state = FaucetState::new_with_mode(&db, QuotaConfig::default(), mode).await?;
-
-    if sender_on {
-        if real_ckb {
-            // Mode guard: never mix a mock-sender database with real sends.
-            claim_sender_mode(&state.pool, SENDER_MODE_PUDGE_REAL).await?;
-            let engine = PudgeEngine::connect(&pudge).map_err(|e| {
-                format!("real Pudge CKB mode: cannot connect/gate node: {e}")
-            })?;
-            let wallet = engine.wallet_address();
-            let node = Arc::new(PudgeNode::new(&engine));
+    let mut state = FaucetState::new_with_mode(&db, QuotaConfig::default(), mode).await?;
+    if real_ckb {
+        // Connect + gate the node and load key file(s) up front so wallet
+        // separation (cWBTC wallet != CKB wallet) and 0600 permissions are
+        // enforced even in intake-only (--no-sender) real mode.
+        let engine = PudgeRealEngine::connect(
+            &pudge,
+            if real_cwbtc { Some(&cwbtc_pudge) } else { None },
+        )
+        .map_err(|e| format!("real Pudge mode: cannot connect/gate node: {e}"))?;
+        // Claim the dedicated DB for real Pudge mode even under --no-sender,
+        // so restarting this same DB with the sender enabled recognizes it
+        // as a real-mode database (while mock DBs are refused up front).
+        claim_sender_mode(&state.pool, SENDER_MODE_PUDGE_REAL).await?;
+        if real_cwbtc {
+            Arc::get_mut(&mut state)
+                .expect("state is not shared before startup")
+                .cwbtc_real = true;
+        }
+        if sender_on {
+            let ckb_wallet = engine.ckb_wallet_address();
+            let cwbtc_wallet = engine.cwbtc_wallet_address();
+            let node = Arc::new(PudgeNode::from_rpc(engine.rpc_url()));
             let sender = Arc::new(Sender::new(
                 state.clone(),
                 node,
@@ -146,34 +202,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cfg.clone(),
             ));
             tokio::spawn(async move { sender.run().await });
-            println!(
-                "faucet REAL Pudge CKB sender enabled (rpc {}, max {}/batch, \
-                 poll {:?}, max fee {} shannons, min confirmations {}, wallet {})",
-                pudge.rpc,
-                cfg.max_recipients,
-                cfg.poll_interval,
-                pudge.max_fee_shannons,
-                pudge.min_confirmations,
-                wallet,
-            );
-            println!("cWBTC intake is rejected in this mode; CKB claims show real Pudge confirmations only.");
+            match cwbtc_wallet {
+                Some(cwbtc_wallet) => println!(
+                    "faucet REAL Pudge CKB + cWBTC sender enabled (rpc {}, max {}/batch, \
+                     poll {:?}, ckb_wallet {}, cwbtc_wallet {}, min confirmations {})",
+                    pudge.rpc, cfg.max_recipients, cfg.poll_interval, ckb_wallet, cwbtc_wallet,
+                    pudge.min_confirmations,
+                ),
+                None => println!(
+                    "faucet REAL Pudge CKB sender enabled (rpc {}, max {}/batch, poll {:?}, \
+                     max fee {} shannons, min confirmations {}, wallet {})",
+                    pudge.rpc, cfg.max_recipients, cfg.poll_interval, pudge.max_fee_shannons,
+                    pudge.min_confirmations, ckb_wallet,
+                ),
+            }
         } else {
-            claim_sender_mode(&state.pool, SENDER_MODE_MOCK).await?;
-            seed_mock_inputs(&state, &seed, ckb_inputs, cwbtc_inputs).await?;
-            let node = Arc::new(LocalNode::new(cfg.confirm_after));
-            let sender = Arc::new(Sender::new(
-                state.clone(),
-                node,
-                Arc::new(MockEngine::new()),
-                cfg.clone(),
-            ));
-            tokio::spawn(async move { sender.run().await });
             println!(
-                "faucet mock sender enabled (max {}/batch, poll {:?}, confirm after {:?}, \
-                 seed {seed:?}, ckb inputs {ckb_inputs}, cwbtc inputs {cwbtc_inputs})",
-                cfg.max_recipients, cfg.poll_interval, cfg.confirm_after
+                "faucet sender DISABLED (--no-sender): intake-only mode ({}, real_assets={})",
+                mode.as_str(),
+                if real_cwbtc { "ckb,cwbtc" } else { "ckb" }
             );
         }
+    } else if sender_on {
+        claim_sender_mode(&state.pool, SENDER_MODE_MOCK).await?;
+        seed_mock_inputs(&state, &seed, ckb_inputs, cwbtc_inputs).await?;
+        let node = Arc::new(LocalNode::new(cfg.confirm_after));
+        let sender = Arc::new(Sender::new(
+            state.clone(),
+            node,
+            Arc::new(MockEngine::new()),
+            cfg.clone(),
+        ));
+        tokio::spawn(async move { sender.run().await });
+        println!(
+            "faucet mock sender enabled (max {}/batch, poll {:?}, confirm after {:?}, \
+             seed {seed:?}, ckb inputs {ckb_inputs}, cwbtc inputs {cwbtc_inputs})",
+            cfg.max_recipients, cfg.poll_interval, cfg.confirm_after
+        );
     } else {
         println!(
             "faucet sender DISABLED (--no-sender): intake-only mode ({})",

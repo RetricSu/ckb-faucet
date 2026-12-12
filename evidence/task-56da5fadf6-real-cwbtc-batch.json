@@ -1,0 +1,172 @@
+{
+  "task": "task_56da5fadf6 真实 Pudge 发放：接入 cWBTC 发送器",
+  "date": "2026-12-12",
+  "chain": "ckb_testnet (Pudge)",
+  "genesis_hash": "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606",
+  "rpc": "https://testnet.ckb.dev",
+  "indexer": "https://testnet.ckb.dev/indexer",
+  "sdk": "ckb-sdk =5.1.0 (SudtTransactionBuilder + TransactionSigner)",
+  "service_mode": {
+    "flag": "--real-ckb --real-cwbtc",
+    "sender_mode_marker": "pudge-ckb-real",
+    "ckb_hot_wallet": "ckt1qyqy72wy46qsqdyanq0g3kh9wqn5us7ttmzs2qm4lw",
+    "cwbtc_hot_wallet": "ckt1qyqvn8gtu9wdvejdydh4rjgm4ws52eheewusrsurm0",
+    "wallet_isolation": "dedicated 0600 key files under gitignored .secrets/; cWBTC lock != CKB lock enforced at startup"
+  },
+  "funding": {
+    "cwbtc_claim_1": {
+      "source": "https://faucet-cwbtc.ckb.dev/api/claims",
+      "claim_id": "ZZipbHcVqP00Ibj6C-",
+      "tx_hash": "0x1ea2041f61b89093f5b9579328d994f05840684e77f152910e686c0a361a55d2",
+      "outpoint": "0x1ea2041f61b89093f5b9579328d994f05840684e77f152910e686c0a361a55d2:0",
+      "cwbtc": "100.00000000",
+      "capacity_ckb": "200.00000000"
+    },
+    "cwbtc_claim_2": {
+      "source": "https://faucet-cwbtc.ckb.dev/api/claims",
+      "claim_id": "J5m0ff9jGPT5OE5XSm",
+      "tx_hash": "0x20ec9baa80f517f7ce8e87d65d498a0bb634f3af7b8160ef351f6ef4ff7ed3e9",
+      "outpoint": "0x20ec9baa80f517f7ce8e87d65d498a0bb634f3af7b8160ef351f6ef4ff7ed3e9:0",
+      "cwbtc": "100.00000000",
+      "capacity_ckb": "200.00000000"
+    },
+    "ckb_deposit": {
+      "source": "offckb deposit --network testnet <cwbtc_hot_wallet> 10000",
+      "tx_hash": "0xba4f9c6581dbb513afeb0e046bd27a8c97fa8abfe1c35314302239b0b10c2bef",
+      "outpoint": "0xba4f9c6581dbb513afeb0e046bd27a8c97fa8abfe1c35314302239b0b10c2bef:0",
+      "capacity_ckb": "9999.99900000",
+      "note": "offckb temporary intermediary key output was discarded and never saved"
+    }
+  },
+  "intake": {
+    "mode": "queued via --real-ckb --real-cwbtc --no-sender, then restarted with the same DB + sender enabled",
+    "claims": [
+      {
+        "id": 1,
+        "asset": "cwbtc",
+        "address": "ckt1qyqvc2c3znvapvzf4cux9cazy8shrf7mpkkqdnp68d",
+        "amount": 100,
+        "status": "confirmed",
+        "request_id": "task-56da5fadf6-cwbtc-a"
+      },
+      {
+        "id": 2,
+        "asset": "cwbtc",
+        "address": "ckt1qyqpyrk9f92vf4jgtrmeddflv2hk8hpm2cnqck2dwe",
+        "amount": 100,
+        "status": "confirmed",
+        "request_id": "task-56da5fadf6-cwbtc-b"
+      }
+    ]
+  },
+  "real_batch": {
+    "batch_id": 1,
+    "status": "confirmed",
+    "tx_hash": "0xfa05949ae9334cf4732675aae09e98c44a31039b376faa0376689e9e7734900e",
+    "explorer_url": "https://testnet.explorer.nervos.org/transaction/0xfa05949ae9334cf4732675aae09e98c44a31039b376faa0376689e9e7734900e",
+    "signed_tx_bytes": 1134,
+    "send_attempts": 1,
+    "last_rpc_outcome": "confirmed by node",
+    "broadcast_at_unix": 1797053267,
+    "confirmed_at_unix": 1797053287,
+    "onchain": {
+      "tx_hash": "0xfa05949ae9334cf4732675aae09e98c44a31039b376faa0376689e9e7734900e",
+      "block": 23359621,
+      "tip": 23359648,
+      "confirmations": 27,
+      "cycles_onchain": 1650824,
+      "cell_deps": [
+        {
+          "dep_type": "dep_group",
+          "out_point": {
+            "index": "0x0",
+            "tx_hash": "0xf8de3bb47d055cdf460d93a2a6e1b05f7432f9777c8c474abf4eec1d4aee5d37"
+          }
+        },
+        {
+          "dep_type": "code",
+          "out_point": {
+            "index": "0x0",
+            "tx_hash": "0xbf6fb538763efec2a70a6a3dcb7242787087e1030c4e7d86585bc63a9d337f5f"
+          }
+        }
+      ],
+      "inputs": [
+        {
+          "outpoint": "0x20ec9baa80f517f7ce8e87d65d498a0bb634f3af7b8160ef351f6ef4ff7ed3e9#0",
+          "spend_status": "unknown",
+          "capacity_ckb": "200.00000000",
+          "cwbtc": "100.00000000"
+        },
+        {
+          "outpoint": "0x1ea2041f61b89093f5b9579328d994f05840684e77f152910e686c0a361a55d2#0",
+          "spend_status": "unknown",
+          "capacity_ckb": "200.00000000",
+          "cwbtc": "100.00000000"
+        },
+        {
+          "outpoint": "0xba4f9c6581dbb513afeb0e046bd27a8c97fa8abfe1c35314302239b0b10c2bef#0",
+          "spend_status": "unknown",
+          "capacity_ckb": "9999.99900000",
+          "cwbtc": "0.00000000"
+        }
+      ],
+      "outputs": [
+        {
+          "index": 0,
+          "role": "recipient",
+          "lock_args": "0xcc2b1114d9d0b049ae3862e3a221e171a7db0dac",
+          "capacity_ckb": "200.00000000",
+          "cwbtc": "100.00000000"
+        },
+        {
+          "index": 1,
+          "role": "recipient",
+          "lock_args": "0x120ec54954c4d64858f796b53f62af63dc3b5626",
+          "capacity_ckb": "200.00000000",
+          "cwbtc": "100.00000000"
+        },
+        {
+          "index": 2,
+          "role": "token_change",
+          "lock_args": "0xc99d0be15cd6664d236f51c91baba14566f9cbb9",
+          "capacity_ckb": "146.00000000",
+          "cwbtc": "0.00000000"
+        },
+        {
+          "index": 3,
+          "role": "ckb_change",
+          "lock_args": "0xc99d0be15cd6664d236f51c91baba14566f9cbb9",
+          "capacity_ckb": "9853.99897859",
+          "cwbtc": "0.00000000"
+        }
+      ],
+      "input_capacity_ckb": "10399.99900000",
+      "output_capacity_ckb": "10399.99897859",
+      "fee_shannons": 2141,
+      "fee_ckb": "0.00002141",
+      "token_in_cwbtc": "200.00000000",
+      "token_recipients_cwbtc": "200.00000000",
+      "token_change_cwbtc": "0.00000000",
+      "token_conserved": true,
+      "ckb_change_ckb": "9853.99897859"
+    }
+  },
+  "browser_verification": {
+    "method": "closed copy of the demo SQLite DB served with --real-ckb --real-cwbtc --no-sender; faucet/tests-browser/real-page-check.js (headless Chromium)",
+    "label": "已上链",
+    "tagline": "Pudge 测试网 · 当前支持 CKB 与 cWBTC 真实发放",
+    "explorer_href": "https://testnet.explorer.nervos.org/transaction/0xfa05949ae9334cf4732675aae09e98c44a31039b376faa0376689e9e7734900e",
+    "post_check_db_counts": {
+      "batches": 1,
+      "claims_confirmed": 2,
+      "occupancies": 3,
+      "new_broadcasts": 0
+    },
+    "screenshot": "evidence/task-56da5fadf6-page-cwbtc-real.png"
+  },
+  "offline_checks": {
+    "cargo_test_locked": "57 passed (11 lib + 10 intake + 18 pudge + 8 pudge_cwbtc + 10 sender)",
+    "browser_mock_suite": "npm run check:mock -> page-check.js PASS (43 assertions) + async-check.js PASS (32 assertions)"
+  }
+}

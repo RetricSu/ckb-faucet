@@ -111,12 +111,18 @@ async fn get_config_handler(State(state): State<Arc<FaucetState>>) -> Response {
     } else {
         None
     };
+    let assets: &[&str] = if state.mode == crate::ServiceMode::PudgeReal && !state.cwbtc_real {
+        &["ckb"]
+    } else {
+        &["ckb", "cwbtc"]
+    };
     (
         StatusCode::OK,
         Json(json!({
             "mode": state.mode.as_str(),
             "network": state.mode.network_label(),
             "explorer": explorer,
+            "assets": assets,
         })),
     )
         .into_response()
@@ -220,6 +226,7 @@ mod tests {
             now: Arc::new(|| 0),
             quotas: crate::QuotaConfig::default(),
             mode: crate::ServiceMode::Mock,
+            cwbtc_real: false,
         });
         let app = router(state.clone());
 

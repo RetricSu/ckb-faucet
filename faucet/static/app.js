@@ -27,21 +27,40 @@
   // 服务模式（GET /api/config）：mock 保留原文案；真实 Pudge 模式同步
   // 标题与副标题，仅把实际链上确认显示为「已上链」，并提供区块浏览器
   // 链接。配置拉取失败时保持默认 mock 文案（与后端默认一致）。
-  const service = { mode: "mock", network: "local-mock", explorer: null };
+  const service = { mode: "mock", network: "local-mock", explorer: null, assets: ["ckb", "cwbtc"] };
+  const cwbtcUnavailableNote = "当前实模式仅开放 CKB 真实发放，cWBTC 暂未开放。";
+
+  function isAssetAvailable(asset) {
+    return service.mode !== "pudge-real" || service.assets.includes(asset);
+  }
 
   function applyServiceConfig() {
     if (service.mode !== "pudge-real") return;
     document.title = "CKB 测试网水龙头 · Pudge";
     STATUS_LABELS.confirmed = "已上链";
     STATUS_LABELS.broadcast = "已广播（Pudge 交易池）";
+    const hasCwbtc = service.assets.includes("cwbtc");
     const tagline = $(".tagline");
     if (tagline) {
-      tagline.textContent = "Pudge 测试网 · 当前支持 CKB 真实发放";
+      tagline.textContent = hasCwbtc
+        ? "Pudge 测试网 · 当前支持 CKB 与 cWBTC 真实发放"
+        : "Pudge 测试网 · 当前支持 CKB 真实发放";
     }
     const banner = $("#mode-banner");
     if (banner) {
-      banner.textContent = "当前为 Pudge 测试网真实发放模式（ckb_testnet）：交易为真实链上交易，确认后可通过交易哈希在区块浏览器核对。";
+      banner.textContent = hasCwbtc
+        ? "当前为 Pudge 测试网真实发放模式（ckb_testnet）：CKB 与 cWBTC 均为真实链上交易，确认后可通过交易哈希在区块浏览器核对。"
+        : "当前为 Pudge 测试网真实发放模式（ckb_testnet）：交易为真实链上交易，确认后可通过交易哈希在区块浏览器核对。";
     }
+    const cwbtcTab = $("#tab-cwbtc");
+    if (cwbtcTab) {
+      cwbtcTab.setAttribute("aria-disabled", String(!hasCwbtc));
+      cwbtcTab.title = hasCwbtc ? "" : cwbtcUnavailableNote;
+      if (!hasCwbtc) cwbtcTab.tabIndex = 0;
+    }
+    const unavailableHint = $("#cwbtc-unavailable");
+    if (unavailableHint) unavailableHint.hidden = hasCwbtc;
+    if (currentAsset === "cwbtc" && !hasCwbtc) setBusy(inflight);
   }
 
   fetch("/api/config")
@@ -51,6 +70,7 @@
         service.mode = cfg.mode;
         service.network = cfg.network || cfg.mode;
         service.explorer = cfg.explorer || null;
+        service.assets = Array.isArray(cfg.assets) ? cfg.assets : ["ckb", "cwbtc"];
         applyServiceConfig();
       }
     })
@@ -166,14 +186,19 @@
 
   function setAsset(asset, updateUrl) {
     currentAsset = asset;
+    const tabs = [...document.querySelectorAll('[role="tab"]')];
+    // 未开放的资产 Tab 保持可聚焦（aria-disabled=true），键盘用户仍能
+    // 移到该 Tab 并读到「暂未开放」提示；可用 Tab 维持漫游 tabindex。
     for (const tab of tabs) {
       const selected = tab.dataset.asset === asset;
       tab.setAttribute("aria-selected", String(selected));
-      tab.tabIndex = selected ? 0 : -1;
+      const disabled = tab.getAttribute("aria-disabled") === "true";
+      tab.tabIndex = selected || disabled ? 0 : -1;
     }
     panel.setAttribute("aria-labelledby", `tab-${asset}`);
     amountCkb.hidden = asset !== "ckb";
     amountCwbtc.hidden = asset !== "cwbtc";
+    setBusy(inflight);
     if (updateUrl) {
       // 更新查询参数时保留 #claim= 哈希，刷新恢复不丢申请 ID
       const base = asset === "ckb" ? "/" : "/?asset=cwbtc";
@@ -181,19 +206,23 @@
     }
   }
 
-  tabs.forEach((tab, i) => {
+  tabs.forEach((tab) => {
     tab.addEventListener("click", () => setAsset(tab.dataset.asset, true));
     tab.addEventListener("keydown", (e) => {
-      let next = null;
-      if (e.key === "ArrowRight") next = (i + 1) % tabs.length;
-      else if (e.key === "ArrowLeft") next = (i - 1 + tabs.length) % tabs.length;
-      else if (e.key === "Home") next = 0;
-      else if (e.key === "End") next = tabs.length - 1;
-      if (next !== null) {
-        e.preventDefault();
-        tabs[next].focus();
-        setAsset(tabs[next].dataset.asset, true);
-      }
+      if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
+      e.preventDefault();
+      // 循环方向键覆盖全部 Tab（含未开放 Tab，保证聚焦未开放 Tab 后仍能
+      // 用方向键切回 CKB，不形成键盘陷阱）；Home/End 跳到首/末可用 Tab。
+      const isDisabled = (t) => t.getAttribute("aria-disabled") === "true";
+      const cur = tabs.indexOf(tab);
+      let next = cur;
+      if (e.key === "Home") next = tabs.findIndex((t) => !isDisabled(t));
+      else if (e.key === "End") next = tabs.findLastIndex((t) => !isDisabled(t));
+      else if (e.key === "ArrowRight") next = (cur + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") next = (cur - 1 + tabs.length) % tabs.length;
+      if (next < 0) next = 0;
+      tabs[next].focus();
+      setAsset(tabs[next].dataset.asset, true);
     });
   });
 
@@ -218,7 +247,7 @@
   }
 
   function setBusy(busy) {
-    submitBtn.disabled = busy;
+    submitBtn.disabled = busy || !isAssetAvailable(currentAsset);
     submitBtn.textContent = busy ? "提交中…" : "领取";
   }
 
@@ -351,6 +380,10 @@
 
   async function submit() {
     clearError();
+    if (!isAssetAvailable(currentAsset)) {
+      showError(cwbtcUnavailableNote);
+      return;
+    }
     const address = addressInput.value.trim();
     const problem = basicAddressCheck(address);
     if (problem) {
