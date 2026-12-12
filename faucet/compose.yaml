@@ -1,15 +1,16 @@
-# Secret-free dual-asset Pudge startup sample (deployment preparation).
-# Usage:
+# Secret-free real Pudge startup sample (deployment preparation).
+#
+# This base file runs CKB-only real mode and mounts ONLY the CKB hot wallet:
 #   cd faucet
-#   cp .env.example .env   # REQUIRED: edit FAUCET_CKB_SECRET_FILE / FAUCET_CWBTC_SECRET_FILE
+#   FAUCET_CKB_SECRET_FILE=/absolute/path/to/ckb-hot.json \
+#     docker compose -f compose.yaml up --build -d
+#
+# Dual-asset CKB + cWBTC (default in .env.example via COMPOSE_FILE):
+#   cp .env.example .env   # set FAUCET_CKB_SECRET_FILE + FAUCET_CWBTC_SECRET_FILE
 #   docker compose up --build -d
-#   curl -fsS http://127.0.0.1:3000/healthz
-#   curl -fsS http://127.0.0.1:3000/api/config
+#   # equivalently: docker compose -f compose.yaml -f compose.dual-asset.yaml up -d
 #
-# Defaults to the dual-asset real Pudge sender (FAUCET_REAL_CWBTC=true,
-# FAUCET_NO_SENDER=false). Set FAUCET_REAL_CWBTC=false for CKB-only mode, or
-# FAUCET_NO_SENDER=true for real intake-only / disbursement-paused mode.
-#
+# Set FAUCET_NO_SENDER=true for real intake-only / disbursement-paused mode.
 # No private key material belongs in this file, in .env, or in the image.
 # Keys are injected by the runtime as 0600 JSON files mounted via Compose
 # secrets ({"private_key": "0x...", "address": "ckt1..."}). On native Linux,
@@ -33,16 +34,14 @@ services:
       FAUCET_ADDR: "0.0.0.0:3000"
       FAUCET_DB: "/var/lib/faucet/pudge-dual.db"
       FAUCET_REAL_CKB: "true"
-      FAUCET_REAL_CWBTC: "${FAUCET_REAL_CWBTC:-true}"
+      FAUCET_REAL_CWBTC: "${FAUCET_REAL_CWBTC:-false}"
       FAUCET_NO_SENDER: "${FAUCET_NO_SENDER:-false}"
       FAUCET_PUDGE_SECRETS: "/run/secrets/ckb-hot.json"
-      FAUCET_PUDGE_CWBTC_SECRETS: "/run/secrets/cwbtc-hot.json"
       # Defaults target the public Pudge endpoints; point both at a loopback
       # stub (e.g. http://host.docker.internal:18114) for offline verification.
       FAUCET_PUDGE_RPC: "${FAUCET_PUDGE_RPC:-https://testnet.ckb.dev}"
       FAUCET_PUDGE_INDEXER: "${FAUCET_PUDGE_INDEXER:-https://testnet.ckb.dev/indexer}"
       FAUCET_PUDGE_MAX_FEE_CKB: "${FAUCET_PUDGE_MAX_FEE_CKB:-0.01}"
-      FAUCET_PUDGE_CWBTC_MAX_FEE_CKB: "${FAUCET_PUDGE_CWBTC_MAX_FEE_CKB:-0.01}"
       FAUCET_PUDGE_CONFIRMATIONS: "${FAUCET_PUDGE_CONFIRMATIONS:-4}"
       FAUCET_SENDER_MAX_RECIPIENTS: "${FAUCET_SENDER_MAX_RECIPIENTS:-100}"
       FAUCET_SENDER_POLL_MS: "${FAUCET_SENDER_POLL_MS:-10000}"
@@ -55,8 +54,6 @@ services:
     secrets:
       - source: ckb-hot
         target: /run/secrets/ckb-hot.json
-      - source: cwb-hot
-        target: /run/secrets/cwbtc-hot.json
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/healthz >/dev/null || exit 1"]
       interval: 5s
@@ -73,8 +70,6 @@ services:
 secrets:
   ckb-hot:
     file: ${FAUCET_CKB_SECRET_FILE:?set FAUCET_CKB_SECRET_FILE to a runtime 0600 CKB hot-wallet JSON file}
-  cwb-hot:
-    file: ${FAUCET_CWBTC_SECRET_FILE:?set FAUCET_CWBTC_SECRET_FILE to a runtime 0600 cWBTC hot-wallet JSON file}
 
 volumes:
   pudge-faucet-data:

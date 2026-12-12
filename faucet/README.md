@@ -10,8 +10,8 @@
 
 | 模式 | 启用方式 | 行为 |
 | --- | --- | --- |
-| **双资产真实发放**（Compose 默认） | `--real-cwbtc`（或 `FAUCET_REAL_CWBTC=true`）+ 两个独立 0600 密钥文件 | 同时接受 CKB 与 cWBTC 申请，按资产分别组批、签名并广播真实链上交易 |
-| **仅 CKB 真实发放** | 不传 `--real-cwbtc`，且设置 `FAUCET_REAL_CWBTC=false` | 仅接受 CKB 申请；cWBTC 申请直接返回 `503 asset_unavailable`，页面将 cWBTC Tab 标为未开放并禁用提交 |
+| **双资产真实发放**（`.env.example` 默认） | `COMPOSE_FILE=compose.yaml:compose.dual-asset.yaml`（或 `--real-cwbtc` / `FAUCET_REAL_CWBTC=true`）+ 两个独立 0600 密钥文件 | 同时接受 CKB 与 cWBTC 申请，按资产分别组批、签名并广播真实链上交易 |
+| **仅 CKB 真实发放**（`compose.yaml` 基础文件） | `docker compose -f compose.yaml up -d`（或宿主机直跑不传 `--real-cwbtc`） | 仅需 `FAUCET_CKB_SECRET_FILE`，不依赖也不挂载 cWBTC 密钥；仅接受 CKB 申请，cWBTC 申请返回 `503 asset_unavailable`，页面将 cWBTC Tab 标为未开放并禁用提交 |
 | **真实只接单 / 停发** | 任一实模式加 `--no-sender`（或 `FAUCET_NO_SENDER=true`） | 启动时仍校验节点门禁、密钥、钱包隔离与数据库模式并写入 `meta.sender_mode=pudge-ckb-real`，但不启动后台发送器；申请保持 `queued`，不构造或广播任何交易 |
 
 **启动即失败（fail-closed）**：缺少显式 `--db` / `FAUCET_DB`、缺少密钥文件路径、密钥权限非 0600、地址与私钥推导不符、两个热钱包 lock 相同、节点非 Pudge 或创世哈希不符、数据库为旧 mock 库或外来非空库时，进程打印明确错误并以退出码 `1` 退出，绝不回退启动 mock，也不会把真实发放接到未核实的库上。
@@ -31,8 +31,9 @@ cp .env.example .env
 | 变量 | 是否必填 | 说明 |
 | --- | --- | --- |
 | `FAUCET_CKB_SECRET_FILE` | **必填** | 原生 CKB 热钱包 JSON 的宿主绝对路径，权限 `0600` |
-| `FAUCET_CWBTC_SECRET_FILE` | 双资产**必填**（仅 CKB 模式仍需在 `.env` 占位） | 专用 cWBTC 热钱包 JSON 的宿主绝对路径，权限 `0600`，推导 lock 必须与 CKB 不同 |
-| `FAUCET_REAL_CWBTC` | 否（默认 `true`） | `false` 切换为仅 CKB 真实模式（cWBTC 密钥文件保持挂载但不读取） |
+| `FAUCET_CWBTC_SECRET_FILE` | 双资产**必填**（CKB-only 不需要） | 专用 cWBTC 热钱包 JSON 的宿主绝对路径，权限 `0600`，推导 lock 必须与 CKB 不同 |
+| `COMPOSE_FILE` | 否 | `.env.example` 默认 `compose.yaml:compose.dual-asset.yaml`；仅 CKB 时改为 `compose.yaml` 或直接在 CLI 传 `-f compose.yaml` |
+| `FAUCET_REAL_CWBTC` | 否 | 基础 `compose.yaml` 默认 `false`，双资产 overlay 默认 `true` |
 | `FAUCET_NO_SENDER` | 否（默认 `false`） | `true` 切换为真实只接单/停发模式 |
 | `FAUCET_PUDGE_RPC` / `FAUCET_PUDGE_INDEXER` | 否 | 默认 `https://testnet.ckb.dev` 与 `/indexer`；启动与每次广播前均校验 `chain=ckb_testnet` 与钉死创世哈希 |
 | `FAUCET_PORT` / `FAUCET_VOLUME_NAME` | 否 | 默认 `127.0.0.1:3000` 与命名卷 `pudge-faucet-data` |
@@ -50,6 +51,17 @@ docker compose logs -f faucet            # 确认输出 REAL Pudge CKB + cWBTC s
 curl -fsS http://127.0.0.1:3000/healthz
 curl -fsS http://127.0.0.1:3000/api/config
 ```
+
+**仅 CKB + 只接单/停发（不配置 cWBTC 密钥）**：
+
+```sh
+cd faucet
+FAUCET_CKB_SECRET_FILE=/absolute/path/to/ckb-hot.json FAUCET_NO_SENDER=true \
+  docker compose --env-file /dev/null -f compose.yaml up --build -d
+curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["ckb"],...}
+```
+
+双资产 overlay（`compose.yaml` + `compose.dual-asset.yaml`）在未设置 `FAUCET_CWBTC_SECRET_FILE` 时会在 Compose 插值阶段直接报错退出；仅 CKB 基础文件只挂载 `/run/secrets/ckb-hot.json`。
 
 **停发与停止**：
 - 暂停发币但继续接单：`FAUCET_NO_SENDER=true docker compose up -d`（同一专用库重启即识别为实模式，不会误判为外来库）。
@@ -88,7 +100,7 @@ cargo run --release --locked -- --no-sender \
 | `FAUCET_ADDR` | `--addr` | `127.0.0.1:3000`；容器内设为 `0.0.0.0:3000` |
 | `FAUCET_NO_SENDER` | `--no-sender` | `false`；`true`/`1` 为真实只接单/停发 |
 | `FAUCET_REAL_CKB` | `--real-ckb` | 正式构建恒为真实模式；`true` 仅作兼容，`false` 会报错退出 |
-| `FAUCET_REAL_CWBTC` | `--real-cwbtc` | `false`；`true` 开启双资产实模式（Compose 默认设为 `true`） |
+| `FAUCET_REAL_CWBTC` | `--real-cwbtc` | `false`；`true` 开启双资产实模式（基础 `compose.yaml` 默认 `false`，双资产 overlay 默认 `true`） |
 | `FAUCET_PUDGE_SECRETS` / `FAUCET_PUDGE_CWBTC_SECRETS` | `--pudge-secrets` / `--pudge-cwbtc-secrets` | 挂载的 0600 JSON 密钥文件路径；私钥绝不从环境变量读取 |
 | `FAUCET_PUDGE_RPC` / `FAUCET_PUDGE_INDEXER` | `--pudge-rpc` / `--pudge-indexer` | `https://testnet.ckb.dev` 与 `/indexer` |
 | `FAUCET_PUDGE_MAX_FEE_CKB` / `FAUCET_PUDGE_CWBTC_MAX_FEE_CKB` | `--pudge-max-fee-ckb` / `--pudge-cwbtc-max-fee-ckb` | `0.01`；每批手续费硬上限（CKB，最多 8 位小数），超限拒绝构造 |

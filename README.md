@@ -15,10 +15,18 @@
 cd faucet
 cp .env.example .env
 # 必须填写：.env 中的 FAUCET_CKB_SECRET_FILE 与 FAUCET_CWBTC_SECRET_FILE
-# （原生 Linux 还需 chown 10001:10001 这两个 0600 文件；详见 faucet/README.md）
+# （默认 COMPOSE_FILE 加载 compose.yaml + compose.dual-asset.yaml 双资产；
+#   原生 Linux 还需 chown 10001:10001 这两个 0600 文件；详见 faucet/README.md）
 docker compose up --build -d
 curl -fsS http://127.0.0.1:3000/healthz    # 进程 liveness -> {"status":"ok"}
 curl -fsS http://127.0.0.1:3000/api/config # 模式、网络、可用资产与浏览器链接
+```
+
+仅需 CKB 单资产时，使用基础 `compose.yaml`（只需 `FAUCET_CKB_SECRET_FILE`，不依赖也不挂载 cWBTC 密钥）：
+
+```sh
+cd faucet
+docker compose -f compose.yaml up --build -d   # 可加 FAUCET_NO_SENDER=true 进入只接单/停发模式
 ```
 
 端口默认仅绑定 `127.0.0.1:3000`，对外域名、TLS 与访问控制由部署侧 ingress 终止。完整的启动/停发、受限密钥、持久卷、迁移先行与单发送器约束、全部配置项和已知边界见 **[faucet/README.md](faucet/README.md)**。

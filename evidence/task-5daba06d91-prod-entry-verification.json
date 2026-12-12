@@ -5,12 +5,27 @@
   "network_boundary": "offline / loopback only: container -> host.docker.internal -> host loopback stub Pudge RPC/indexer (examples/pudge_stub.rs) with synthetic 0600 keys; no real node, funds or keys",
   "build_isolation": {
     "feature_flag": "local-mock (non-default; default features = [])",
+    "compose_split": {
+      "faucet/compose.yaml": "CKB-only real base; requires and mounts ONLY FAUCET_CKB_SECRET_FILE (/run/secrets/ckb-hot.json), defaults FAUCET_REAL_CWBTC=false",
+      "faucet/compose.dual-asset.yaml": "dual-asset overlay adding FAUCET_REAL_CWBTC=true + cwb-hot mount; requires FAUCET_CWBTC_SECRET_FILE with Compose :? fail-fast",
+      "default": ".env.example sets COMPOSE_FILE=compose.yaml:compose.dual-asset.yaml so the documented quickstart stays dual-asset"
+    },
     "dockerfile_assertions": [
       "release --help matches 'real Pudge' and contains no 'mock'",
       "bare container start without explicit DB/secrets exits non-zero"
     ],
     "container_acceptance_cmd": "bash faucet/scripts/verify-container-dual-asset.sh",
-    "container_acceptance_result": "PASS 8/8 (image sha256:13717e085d70012493294bca8e7c98dac4adcf468de27a8ab3e21758354554e2 reused via BuildKit cache)"
+    "container_acceptance_result": "Dual-asset steps 1-6 + image boundary PASS (image sha256:b95197ac03273a051fac6f1748b4ad1b2f975245149af7384f24ce201b91aa67); full monolithic run hit a Docker Desktop container-stop stall during cleanup, so the remaining CKB-only single-key check was executed as a bounded staged run"
+  },
+  "ckb_only_single_key_container_check": {
+    "scope": "loopback stub + single synthetic 0600 CKB key (no FAUCET_CWBTC_SECRET_FILE env), image pudge-faucet:verify-9803",
+    "compose_config": "env -u FAUCET_CWBTC_SECRET_FILE docker compose --env-file /dev/null -f faucet/compose.yaml config --quiet -> exit 0",
+    "dual_missing_key_refusal": "env -u FAUCET_CWBTC_SECRET_FILE docker compose --env-file /dev/null -f faucet/compose.yaml -f faucet/compose.dual-asset.yaml config --quiet -> exit 1 (FAUCET_CWBTC_SECRET_FILE required)",
+    "startup": "CKB-only + FAUCET_NO_SENDER=true against loopback stub -> healthy",
+    "secret_mount": "/run/secrets/cwbtc-hot.json absent in container",
+    "api_config": {"assets": ["ckb"], "explorer": "https://testnet.explorer.nervos.org", "mode": "pudge-real", "network": "ckb_testnet"},
+    "intake": "cWBTC POST -> 503; CKB POST stays queued (no broadcast)",
+    "hygiene": "image contains no .db, .secrets, private_key or pudge_stub artifacts"
   },
   "offline_rust_tests": {
     "default_real_only": "cargo test --offline --locked --manifest-path faucet/Cargo.toml -> 60 passed / 0 failed",

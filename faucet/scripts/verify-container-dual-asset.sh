@@ -6,8 +6,8 @@
 #   * Generates synthetic 0600 hot-wallet keys in a temporary directory outside
 #     the repo (never committed, deleted on exit).
 #   * Runs a loopback-only stub Pudge node + indexer (examples/pudge_stub.rs)
-#     and starts the dual-asset real-mode container via faucet/compose.yaml
-#     against an isolated Docker named volume + temporary host port.
+#     and starts the dual-asset real-mode container via faucet/compose.yaml +
+#     compose.dual-asset.yaml against an isolated Docker named volume + port.
 #   * Exercises: container startup + healthcheck, GET /healthz, GET /api/config,
 #     CKB + cWBTC POST /api/claims -> queued -> confirmed (real ckb-sdk tx
 #     construction/signing + Pudge gate + SQLite occupancy + broadcast),
@@ -67,11 +67,11 @@ cleanup() {
     echo "Compose logs:"
     FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
     FAUCET_CWBTC_SECRET_FILE="$TMP/secrets/cwbtc-hot.json" \
-      docker compose -p "$PROJECT" -f "$ROOT/compose.yaml" logs >&2 || true
+      docker compose -p "$PROJECT" -f "$ROOT/compose.yaml" -f "$ROOT/compose.dual-asset.yaml" logs >&2 || true
   else
     FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
     FAUCET_CWBTC_SECRET_FILE="$TMP/secrets/cwbtc-hot.json" \
-      docker compose -p "$PROJECT" -f "$ROOT/compose.yaml" down -v --remove-orphans >/dev/null 2>&1 || true
+      docker compose -p "$PROJECT" -f "$ROOT/compose.yaml" -f "$ROOT/compose.dual-asset.yaml" down -v --remove-orphans >/dev/null 2>&1 || true
     # Compose `down -v` leaves custom-named volumes (FAUCET_VOLUME_NAME) behind.
     docker volume rm "$VOLUME" >/dev/null 2>&1 || true
     if [ -n "${INTAKE_PROJECT:-}" ]; then
@@ -97,7 +97,7 @@ compose() {
   FAUCET_PUDGE_RPC="http://host.docker.internal:${STUB_PORT}" \
   FAUCET_PUDGE_INDEXER="http://host.docker.internal:${STUB_PORT}" \
   FAUCET_SENDER_POLL_MS=500 \
-    docker compose -p "$PROJECT" -f "$ROOT/compose.yaml" "$@"
+    docker compose -p "$PROJECT" -f "$ROOT/compose.yaml" -f "$ROOT/compose.dual-asset.yaml" "$@"
 }
 
 wait_healthy() {
@@ -151,10 +151,10 @@ else
 fi
 STUB_PID=$!
 for _ in $(seq 1 20); do
-  curl -fsS "http://127.0.0.1:${STUB_PORT}/__stats" >/dev/null 2>&1 && break
+  curl -fsS --max-time 10 "http://127.0.0.1:${STUB_PORT}/__stats" >/dev/null 2>&1 && break
   sleep 0.25
 done
-curl -fsS "http://127.0.0.1:${STUB_PORT}/__stats" >/dev/null || fail "stub did not start"
+curl -fsS --max-time 10 "http://127.0.0.1:${STUB_PORT}/__stats" >/dev/null || fail "stub did not start"
 
 step "4/8 Start dual-asset container (host port $HOST_PORT, volume $VOLUME)"
 compose up -d --no-build
@@ -162,11 +162,11 @@ CID="$(compose ps -q faucet)"
 [ -n "$CID" ] || fail "faucet container did not start"
 wait_healthy "$CID"
 
-HEALTH="$(curl -fsS "http://127.0.0.1:${HOST_PORT}/healthz")"
+HEALTH="$(curl -fsS --max-time 10 "http://127.0.0.1:${HOST_PORT}/healthz")"
 [ "$HEALTH" = '{"status":"ok"}' ] || fail "unexpected /healthz: $HEALTH"
 echo "/healthz -> $HEALTH"
 
-CONFIG="$(curl -fsS "http://127.0.0.1:${HOST_PORT}/api/config")"
+CONFIG="$(curl -fsS --max-time 10 "http://127.0.0.1:${HOST_PORT}/api/config")"
 echo "/api/config -> $CONFIG"
 python3 -c '
 import json, sys
@@ -179,9 +179,9 @@ assert cfg["assets"] == ["ckb", "cwbtc"], cfg
 step "5/8 Submit CKB + cWBTC claims and wait for confirmed batches"
 CKB_REQ="container-verify-ckb-$$"
 CW_REQ="container-verify-cwbtc-$$"
-CKB_SUB="$(curl -fsS -X POST "http://127.0.0.1:${HOST_PORT}/api/claims" -H 'content-type: application/json' \
+CKB_SUB="$(curl -fsS --max-time 10 -X POST "http://127.0.0.1:${HOST_PORT}/api/claims" -H 'content-type: application/json' \
   -d "{\"asset\":\"ckb\",\"address\":\"${CKB_ADDR}\",\"amount\":10000,\"request_id\":\"${CKB_REQ}\"}")"
-CW_SUB="$(curl -fsS -X POST "http://127.0.0.1:${HOST_PORT}/api/claims" -H 'content-type: application/json' \
+CW_SUB="$(curl -fsS --max-time 10 -X POST "http://127.0.0.1:${HOST_PORT}/api/claims" -H 'content-type: application/json' \
   -d "{\"asset\":\"cwbtc\",\"address\":\"${CWBTC_ADDR}\",\"amount\":100,\"request_id\":\"${CW_REQ}\"}")"
 echo "CKB POST -> $CKB_SUB"
 echo "cWBTC POST -> $CW_SUB"
@@ -191,7 +191,7 @@ CW_ID="$(echo "$CW_SUB" | python3 -c 'import json,sys; d=json.load(sys.stdin); a
 wait_confirmed() {
   local id="$1" body=""
   for _ in $(seq 1 40); do
-    body="$(curl -fsS "http://127.0.0.1:${HOST_PORT}/api/claims/${id}")"
+    body="$(curl -fsS --max-time 10 "http://127.0.0.1:${HOST_PORT}/api/claims/${id}")"
     if [ "$(echo "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')" = "confirmed" ]; then
       echo "$body"
       return 0
@@ -207,7 +207,7 @@ CW_DONE="$(wait_confirmed "$CW_ID")"
 echo "CKB GET -> $CKB_DONE"
 echo "cWBTC GET -> $CW_DONE"
 
-STATS="$(curl -fsS "http://127.0.0.1:${STUB_PORT}/__stats")"
+STATS="$(curl -fsS --max-time 10 "http://127.0.0.1:${STUB_PORT}/__stats")"
 python3 - "$CKB_DONE" "$CW_DONE" "$STATS" <<'EOF'
 import json, sys
 ckb, cw, stats = map(json.loads, sys.argv[1:4])
@@ -221,7 +221,7 @@ print(f"Stub verified: {len(txs)} batches, spent_outpoints={stats['spent_outpoin
 EOF
 
 step "6/8 Idempotency, conflict, and container restart persistence"
-RETRY="$(curl -fsS -X POST "http://127.0.0.1:${HOST_PORT}/api/claims" -H 'content-type: application/json' \
+RETRY="$(curl -fsS --max-time 10 -X POST "http://127.0.0.1:${HOST_PORT}/api/claims" -H 'content-type: application/json' \
   -d "{\"asset\":\"ckb\",\"address\":\"${CKB_ADDR}\",\"amount\":10000,\"request_id\":\"${CKB_REQ}\"}")"
 python3 -c '
 import json, sys
@@ -230,7 +230,7 @@ assert d["deduped"] is True and d["id"] == orig["id"] and d["status"] == "confir
 ' "$RETRY" "$CKB_SUB" || fail "idempotent retry mismatch"
 echo "Idempotent retry -> $RETRY"
 
-CONFLICT_CODE="$(curl -sS -o "$TMP/conflict.json" -w '%{http_code}' -X POST "http://127.0.0.1:${HOST_PORT}/api/claims" \
+CONFLICT_CODE="$(curl -sS --max-time 10 -o "$TMP/conflict.json" -w '%{http_code}' -X POST "http://127.0.0.1:${HOST_PORT}/api/claims" \
   -H 'content-type: application/json' \
   -d "{\"asset\":\"ckb\",\"address\":\"${CKB_ADDR}\",\"amount\":100000,\"request_id\":\"${CKB_REQ}\"}")"
 [ "$CONFLICT_CODE" = "409" ] || fail "expected 409 conflict, got $CONFLICT_CODE"
@@ -239,9 +239,9 @@ echo "Conflicting request_id -> HTTP $CONFLICT_CODE $(cat "$TMP/conflict.json")"
 compose restart faucet >/dev/null
 CID="$(compose ps -q faucet)"
 wait_healthy "$CID"
-AFTER="$(curl -fsS "http://127.0.0.1:${HOST_PORT}/api/claims/${CKB_ID}")"
+AFTER="$(curl -fsS --max-time 10 "http://127.0.0.1:${HOST_PORT}/api/claims/${CKB_ID}")"
 [ "$AFTER" = "$CKB_DONE" ] || fail "claim changed across container restart: $AFTER vs $CKB_DONE"
-STATS_AFTER="$(curl -fsS "http://127.0.0.1:${STUB_PORT}/__stats")"
+STATS_AFTER="$(curl -fsS --max-time 10 "http://127.0.0.1:${STUB_PORT}/__stats")"
 python3 - "$STATS" "$STATS_AFTER" <<'EOF'
 import json, sys
 before, after = map(json.loads, sys.argv[1:3])
@@ -257,41 +257,51 @@ INTAKE_PROJECT="pudge-faucet-intake-${RUN_ID}"
 INTAKE_VOLUME="pudge-faucet-intake-data-${RUN_ID}"
 INTAKE_PORT="$(free_port)"
 
-step "7/8 CKB-only + intake-only Compose mode & wallet-isolation guards"
-FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
-FAUCET_CWBTC_SECRET_FILE="$TMP/secrets/cwbtc-hot.json" \
+step "7/8 CKB-only + intake-only Compose mode (single CKB key) & wallet-isolation guards"
+# Dual-asset overlay must still fail fast without FAUCET_CWBTC_SECRET_FILE,
+# while the CKB-only base file must validate with only a CKB key.
+if env -u FAUCET_CWBTC_SECRET_FILE FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
+    docker compose --env-file /dev/null -f "$ROOT/compose.yaml" -f "$ROOT/compose.dual-asset.yaml" config --quiet 2>/dev/null; then
+  fail "dual-asset Compose validated without FAUCET_CWBTC_SECRET_FILE"
+fi
+env -u FAUCET_CWBTC_SECRET_FILE FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
+  docker compose --env-file /dev/null -f "$ROOT/compose.yaml" config --quiet
+
 FAUCET_COMPOSE_PROJECT="$INTAKE_PROJECT" \
 FAUCET_IMAGE="$IMAGE" \
 FAUCET_VOLUME_NAME="$INTAKE_VOLUME" \
 FAUCET_PORT="$INTAKE_PORT" \
 FAUCET_REAL_CWBTC=false \
 FAUCET_NO_SENDER=true \
+FAUCET_PUDGE_RPC="http://host.docker.internal:${STUB_PORT}" \
+FAUCET_PUDGE_INDEXER="http://host.docker.internal:${STUB_PORT}" \
+  env -u FAUCET_CWBTC_SECRET_FILE FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
   docker compose -p "$INTAKE_PROJECT" -f "$ROOT/compose.yaml" up -d --no-build >/dev/null
-INTAKE_CID="$(FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" FAUCET_CWBTC_SECRET_FILE="$TMP/secrets/cwbtc-hot.json" docker compose -p "$INTAKE_PROJECT" -f "$ROOT/compose.yaml" ps -q faucet)"
+INTAKE_CID="$(env -u FAUCET_CWBTC_SECRET_FILE FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" docker compose -p "$INTAKE_PROJECT" -f "$ROOT/compose.yaml" ps -q faucet)"
 wait_healthy "$INTAKE_CID"
-INTAKE_CFG="$(curl -fsS "http://127.0.0.1:${INTAKE_PORT}/api/config")"
+! docker exec "$INTAKE_CID" test -e /run/secrets/cwbtc-hot.json || fail "CKB-only container mounted a cWBTC secret"
+INTAKE_CFG="$(curl -fsS --max-time 10 "http://127.0.0.1:${INTAKE_PORT}/api/config")"
 python3 -c '
 import json, sys
 cfg = json.loads(sys.argv[1])
 assert cfg["mode"] == "pudge-real" and cfg["assets"] == ["ckb"], cfg
 ' "$INTAKE_CFG" || fail "CKB-only intake mode reported unexpected config: $INTAKE_CFG"
-CW_OFF_CODE="$(curl -sS -o "$TMP/cw-off.json" -w '%{http_code}' -X POST "http://127.0.0.1:${INTAKE_PORT}/api/claims" \
+CW_OFF_CODE="$(curl -sS --max-time 10 -o "$TMP/cw-off.json" -w '%{http_code}' -X POST "http://127.0.0.1:${INTAKE_PORT}/api/claims" \
   -H 'content-type: application/json' \
   -d "{\"asset\":\"cwbtc\",\"address\":\"${CWBTC_ADDR}\",\"amount\":100,\"request_id\":\"intake-cw-off\"}")"
 [ "$CW_OFF_CODE" = "503" ] || fail "expected 503 asset_unavailable for cWBTC in CKB-only mode, got $CW_OFF_CODE"
-PAUSED_SUB="$(curl -fsS -X POST "http://127.0.0.1:${INTAKE_PORT}/api/claims" -H 'content-type: application/json' \
+PAUSED_SUB="$(curl -fsS --max-time 10 -X POST "http://127.0.0.1:${INTAKE_PORT}/api/claims" -H 'content-type: application/json' \
   -d "{\"asset\":\"ckb\",\"address\":\"${CKB_ADDR}\",\"amount\":10000,\"request_id\":\"intake-paused-ckb\"}")"
 PAUSED_ID="$(echo "$PAUSED_SUB" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
 sleep 1.5
-PAUSED_AFTER="$(curl -fsS "http://127.0.0.1:${INTAKE_PORT}/api/claims/${PAUSED_ID}")"
+PAUSED_AFTER="$(curl -fsS --max-time 10 "http://127.0.0.1:${INTAKE_PORT}/api/claims/${PAUSED_ID}")"
 python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["status"] == "queued" and d["tx_hash"] is None, d
 ' "$PAUSED_AFTER" || fail "intake-only mode unexpectedly broadcast a claim: $PAUSED_AFTER"
-echo "CKB-only + intake-only Compose OK: /api/config assets=[ckb], cWBTC=503, CKB stays queued"
-FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
-FAUCET_CWBTC_SECRET_FILE="$TMP/secrets/cwbtc-hot.json" \
+echo "CKB-only + intake-only Compose OK (single CKB key, no cWBTC mount): /api/config assets=[ckb], cWBTC=503, CKB stays queued"
+env -u FAUCET_CWBTC_SECRET_FILE FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
   docker compose -p "$INTAKE_PROJECT" -f "$ROOT/compose.yaml" down -v --remove-orphans >/dev/null 2>&1 || true
 docker volume rm "$INTAKE_VOLUME" >/dev/null 2>&1 || true
 
@@ -317,7 +327,7 @@ IMG_FILES="$(docker run --rm --entrypoint find "$IMAGE" / -type f 2>/dev/null ||
 ! echo "$IMG_FILES" | grep -E '\.db$|\.secrets|private_key|pudge_stub' || fail "image contains DB/secret/stub artifacts"
 CKB_HEX="$(python3 -c "import json; print(json.load(open('$TMP/secrets/ckb-hot.json'))['private_key'])")"
 ! docker history --no-trunc "$IMAGE" | grep -q "$CKB_HEX" || fail "private key in image history"
-! grep -RE 'private_key.*0x[0-9a-fA-F]{32,}' "$ROOT/compose.yaml" "$ROOT/.env.example" "$ROOT/Dockerfile" \
+! grep -RE 'private_key.*0x[0-9a-fA-F]{32,}' "$ROOT/compose.yaml" "$ROOT/compose.dual-asset.yaml" "$ROOT/.env.example" "$ROOT/Dockerfile" \
   || fail "hardcoded key material in sample files"
 echo "Image + sample hygiene OK: no keys, DBs or stub artifacts in image"
 
