@@ -30,6 +30,7 @@ pub mod address;
 pub mod bech32;
 pub mod config;
 pub mod engine;
+pub mod inventory;
 pub mod mock_engine;
 pub mod pudge;
 pub mod pudge_cwbtc;

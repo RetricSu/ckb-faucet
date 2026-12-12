@@ -112,6 +112,21 @@ curl -fsS http://127.0.0.1:3000/api/config
 钱包隔离拒绝及镜像无凭据扫描；退出时自动清理容器、卷与临时目录。
 实测记录与覆盖边界见 [`../docs/verification-container-dual-asset.md`](../docs/verification-container-dual-asset.md)。
 
+### 实模式运维：只读库存盘点与人工补仓
+
+双资产库存盘点口径、人工补仓操作稿与本地隔离演练见
+[`../docs/inventory-and-manual-replenishment.md`](../docs/inventory-and-manual-replenishment.md)。
+只读盘点 CLI（不建库、不迁移、不写库，默认仅允许 loopback RPC）：
+
+```sh
+cargo run --offline --locked --example inventory_snapshot -- \
+  --db /path/to/pudge-dual.db --asset all \
+  --secrets /path/to/ckb-hot.json --cwbtc-secrets /path/to/cwbtc-hot.json \
+  --rpc http://127.0.0.1:18114 --indexer http://127.0.0.1:18114
+```
+
+可复跑本地隔离补仓演练：`bash scripts/verify-inventory-replenishment.sh`（仅 loopback stub + 合成 0600 密钥 + 隔离 SQLite，不触真实链或真实广播）。
+
 ### 实模式运维：终止批次的输入占用
 
 按架构 §6，被明确拒绝/输入冲突的批次保持终止状态，其输入占用**默认且持续保持**，
