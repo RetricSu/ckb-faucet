@@ -162,7 +162,7 @@ code, .mono {
   font-size: 0.9375rem;
 }
 
-.mock-banner {
+.mode-banner {
   margin: 0;
   padding: 0.625rem 0.875rem;
   border: 1px solid var(--border);
@@ -172,6 +172,12 @@ code, .mono {
   font-size: 0.8125rem;
   line-height: 1.55;
   overflow-wrap: anywhere;
+}
+
+.mode-banner.is-error {
+  border-color: var(--err);
+  background: var(--err-soft);
+  color: var(--err);
 }
 
 /* ---- workbench grid ---- */

@@ -24,8 +24,12 @@
 //! side-effect-free mapping from node RPC results to `RpcOutcome`.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(feature = "local-mock")]
+use std::sync::Mutex;
+use std::sync::Arc;
+#[cfg(feature = "local-mock")]
+use std::time::Instant;
+use std::time::Duration;
 
 use crate::engine::{BuiltTx, EngineError, TxEngine};
 use crate::{Asset, FaucetState};
@@ -121,13 +125,15 @@ pub trait MockNode: Send + Sync {
     fn tx_status(&self, tx_hash: &str) -> RpcOutcome;
 }
 
-/// The built-in deterministic local node: every send is accepted; a tx
-/// confirms exactly `confirm_after` after acceptance.
+/// The built-in deterministic local node (local-mock feature only): every
+/// send is accepted; a tx confirms exactly `confirm_after` after acceptance.
+#[cfg(feature = "local-mock")]
 pub struct LocalNode {
     confirm_after: Duration,
     accepted: Mutex<std::collections::HashMap<String, Instant>>,
 }
 
+#[cfg(feature = "local-mock")]
 impl LocalNode {
     pub fn new(confirm_after: Duration) -> Self {
         Self {
@@ -137,6 +143,7 @@ impl LocalNode {
     }
 }
 
+#[cfg(feature = "local-mock")]
 impl MockNode for LocalNode {
     fn send_transaction(&self, tx_hash: &str, _tx_hex: &[u8]) -> RpcOutcome {
         self.accepted
@@ -157,7 +164,8 @@ impl MockNode for LocalNode {
     }
 }
 
-// Re-exports so existing entry points and tests keep their import paths.
+// Re-exports so existing local-mock entry points and tests keep their import paths.
+#[cfg(feature = "local-mock")]
 pub use crate::mock_engine::{
     build_mock_tx, hex_encode, mock_tx_hash, seed_mock_inputs, MockInput, MockOutPoint,
     MockOutput, MockTx, CKB_INPUT_CAPACITY, CWBTC_INPUT_AMOUNT, MOCK_FEE_BASE,

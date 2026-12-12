@@ -1,4 +1,4 @@
-/* CKB 测试网水龙头 · 本地领取页
+/* CKB 测试网水龙头 · Pudge 领取页
  *
  * 同源调用 POST /api/claims 与 GET /api/claims/{id}（faucet/README.md）。
  * 浏览器只做基本输入检查，地址/额度以服务端校验为准。
@@ -15,28 +15,54 @@
   const MAX_TRACKED_APPS = 8; // 每个逻辑申请一条记录（参数 → request_id/claim_id）
 
   // 与 faucet/src/lib.rs 的状态机一致；rejected 来自 batch_status。
+  // 静态默认即正式 Pudge 文案；仅当测试专用 local-mock 服务返回
+  // mode=mock 时才切换为本地模拟文案。
   const STATUS_LABELS = {
     queued: "等待组批",
     batched: "已组批",
-    broadcast: "已广播",
-    confirmed: "已上链（本地模拟）",
+    broadcast: "已广播（Pudge 交易池）",
+    confirmed: "已上链",
     failed: "发放失败",
   };
   const TERMINAL = new Set(["confirmed", "failed"]);
 
-  // 服务模式（GET /api/config）：mock 保留原文案；真实 Pudge 模式同步
-  // 标题与副标题，仅把实际链上确认显示为「已上链」，并提供区块浏览器
-  // 链接。配置拉取失败时保持默认 mock 文案（与后端默认一致）。
-  const service = { mode: "mock", network: "local-mock", explorer: null, assets: ["ckb", "cwbtc"] };
+  const service = {
+    mode: "pudge-real",
+    network: "ckb_testnet",
+    explorer: "https://testnet.explorer.nervos.org",
+    assets: ["ckb", "cwbtc"],
+    ready: false,
+  };
   const cwbtcUnavailableNote = "当前实模式仅开放 CKB 真实发放，cWBTC 暂未开放。";
 
   function isAssetAvailable(asset) {
-    return service.mode !== "pudge-real" || service.assets.includes(asset);
+    return service.ready && (service.mode !== "pudge-real" || service.assets.includes(asset));
   }
 
   function applyServiceConfig() {
-    if (service.mode !== "pudge-real") return;
-    document.title = "CKB 测试网水龙头 · Pudge";
+    service.ready = true;
+    const banner = $("#mode-banner");
+    if (banner) banner.classList.remove("is-error");
+    if (service.mode === "mock") {
+      // 仅测试专用 local-mock 构建会返回该模式。
+      document.title = "CKB 测试网水龙头 · 本地演示";
+      STATUS_LABELS.confirmed = "已上链（本地模拟）";
+      STATUS_LABELS.broadcast = "已广播";
+      service.explorer = null;
+      const tagline = $(".tagline");
+      if (tagline) tagline.textContent = "同一页面领取 CKB 与 cWBTC · 面向开发者的本地演示环境";
+      if (banner) {
+        banner.textContent = "当前为本地模拟：交易哈希由确定性的 mock RPC 生成，可复制核对，但不会广播上链，也不提供链上链接。";
+      }
+      const modePill = $("#mode-pill");
+      if (modePill) {
+        modePill.textContent = "本地模拟";
+        modePill.dataset.mode = "local-mock";
+      }
+      setBusy(inflight);
+      if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
+      return;
+    }
     STATUS_LABELS.confirmed = "已上链";
     STATUS_LABELS.broadcast = "已广播（Pudge 交易池）";
     const hasCwbtc = service.assets.includes("cwbtc");
@@ -46,7 +72,6 @@
         ? "Pudge 测试网 · 当前支持 CKB 与 cWBTC 真实发放"
         : "Pudge 测试网 · 当前支持 CKB 真实发放";
     }
-    const banner = $("#mode-banner");
     if (banner) {
       banner.textContent = hasCwbtc
         ? "当前为 Pudge 测试网真实发放模式（ckb_testnet）：CKB 与 cWBTC 均为真实链上交易，确认后可通过交易哈希在区块浏览器核对。"
@@ -66,6 +91,7 @@
       modePill.dataset.mode = "pudge-real";
     }
     if (currentAsset === "cwbtc" && !hasCwbtc) setBusy(inflight);
+    setBusy(inflight);
     // 若申请先于 /api/config 返回，补齐实模式文案与区块浏览器链接。
     if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
   }
@@ -79,9 +105,19 @@
         service.explorer = cfg.explorer || null;
         service.assets = Array.isArray(cfg.assets) ? cfg.assets : ["ckb", "cwbtc"];
         applyServiceConfig();
+      } else {
+        throw new Error("invalid /api/config");
       }
     })
-    .catch(() => { /* 保持默认 mock 文案 */ });
+    .catch(() => {
+      // 配置读取失败时保持禁用提交，绝不回退为本地模拟文案。
+      const banner = $("#mode-banner");
+      if (banner) {
+        banner.textContent = "无法读取服务配置（/api/config），已暂停提交；请刷新页面重试。";
+        banner.classList.add("is-error");
+      }
+      setBusy(inflight);
+    });
 
   const $ = (sel) => document.querySelector(sel);
   const tabs = [...document.querySelectorAll('[role="tab"]')];
@@ -312,7 +348,7 @@
         `<span class="mono">${escapeHtml(data.tx_hash)}</span>` +
         `<button type="button" class="secondary" data-copy="${escapeHtml(data.tx_hash)}">复制</button>` +
         (link ? `<a class="secondary" href="${escapeHtml(link)}" target="_blank" rel="noopener">区块浏览器</a>` : "") +
-        `</div><p class="hint">${link ? "Pudge（ckb_testnet）链上交易，可在区块浏览器核对。" : "本地模拟哈希，仅可复制核对，无链上链接。"}</p></dd>`;
+        `</div><p class="hint">${link ? "Pudge（ckb_testnet）链上交易，可在区块浏览器核对。" : service.mode === "mock" ? "本地模拟哈希，仅可复制核对，无链上链接。" : "交易哈希已记录；待服务配置恢复后可核对链上链接。"}</p></dd>`;
     }
     if (rejected && data.rejection_reason) {
       html += `<dt>原因</dt><dd class="reason">${escapeHtml(data.rejection_reason)}</dd>`;

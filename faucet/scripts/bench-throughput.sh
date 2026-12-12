@@ -18,6 +18,8 @@ elif [ $# -gt 0 ]; then
   exit 2
 fi
 
-cargo build --offline --locked --release --manifest-path "$ROOT/Cargo.toml" \
+# The benchmark exercises both the explicit local-mock HTTP scenarios and the
+# real-mode loopback stub scenarios, so it opts into `--features local-mock`.
+cargo build --offline --locked --release --features local-mock --manifest-path "$ROOT/Cargo.toml" \
   --bin faucet --example pudge_stub
 python3 "$ROOT/scripts/bench_throughput.py" --out "$EVIDENCE_OUT"

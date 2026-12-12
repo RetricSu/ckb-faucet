@@ -2,9 +2,11 @@
 //!
 //! Scope (docs/architecture.md §3/§4/§6): accept claims, check quotas and
 //! occupy them in one serializable short write transaction, expose claim
-//! status. The local mock sender (`sender`) batches queued claims per asset
-//! and drives them queued -> batched -> broadcast -> confirmed against a
-//! deterministic mock RPC; no real node, wallet, funds or signing.
+//! status. The sender (`sender`) batches queued claims per asset through
+//! the real Pudge engines (`pudge`, `pudge_cwbtc`) and drives them
+//! `queued -> batched -> broadcast -> confirmed` against the gated Pudge
+//! node; the deterministic mock engine (`mock_engine` + `LocalNode`) is
+//! compiled only with `--features local-mock`.
 //!
 //! Quotas (architecture §3):
 //!   CKB   — amounts {10_000, 100_000, 300_000} CKB; per-lock natural month
@@ -18,19 +20,21 @@
 //! `batch_id` references `batches` (migration 2), and `sender::Sender` is the
 //! batching loop entry point used by `main` (disable with `--no-sender`).
 //!
-//! Service mode (task 接入原生 CKB 真实发放): `ServiceMode::Mock` is the
-//! default local-mock behaviour. `ServiceMode::PudgeReal` is the explicit
-//! real Pudge mode: it accepts CKB claims, plus cWBTC claims only when a
+//! Service mode: standard/release builds run `ServiceMode::PudgeReal`
+//! exclusively — it accepts CKB claims, plus cWBTC claims only when a
 //! dedicated cWBTC hot-wallet key file (`cwbtc_real`) is configured. Real
 //! mode labels the network as `ckb_testnet` for the UI, and its sender
 //! database must be a dedicated file claimed by the mode guard
-//! (`claim_sender_mode`) so mock inventory and real sends never mix.
+//! (`claim_sender_mode`) so legacy mock inventory and real sends never mix.
+//! `ServiceMode::Mock` and `mock_engine` are compiled only with the
+//! non-default `local-mock` feature.
 
 pub mod address;
 pub mod bech32;
 pub mod config;
 pub mod engine;
 pub mod inventory;
+#[cfg(feature = "local-mock")]
 pub mod mock_engine;
 pub mod pudge;
 pub mod pudge_cwbtc;
@@ -204,28 +208,30 @@ pub enum SubmitError {
 
 pub type SubmitResult<T> = Result<T, SubmitError>;
 
-/// How the service runs (task 接入原生 CKB 真实发放). Drives intake
-/// restriction (real Pudge CKB mode takes CKB only), UI network labels and
-/// the database mode guard. Default is the local mock.
+/// How the service runs. Standard builds only ever construct
+/// `ServiceMode::PudgeReal`; `Mock` exists only with `--features local-mock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ServiceMode {
+    #[cfg(feature = "local-mock")]
     #[default]
     Mock,
+    #[cfg_attr(not(feature = "local-mock"), default)]
     PudgeReal,
 }
 
 impl ServiceMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            #[cfg(feature = "local-mock")]
             ServiceMode::Mock => "mock",
             ServiceMode::PudgeReal => "pudge-real",
         }
     }
     /// Network label for the claim page / API. Real mode only ever reports
-    /// the actual Pudge network for actually confirmed transactions; the
-    /// mock keeps its local-mock wording.
+    /// the actual Pudge network for actually confirmed transactions.
     pub fn network_label(&self) -> &'static str {
         match self {
+            #[cfg(feature = "local-mock")]
             ServiceMode::Mock => "local-mock",
             ServiceMode::PudgeReal => "ckb_testnet",
         }
@@ -266,7 +272,7 @@ pub async fn connect(db: &str) -> Result<SqlitePool, sqlx::Error> {
 
 impl FaucetState {
     pub async fn new(db: &str, quotas: QuotaConfig) -> Result<Arc<Self>, sqlx::Error> {
-        Self::new_with_mode(db, quotas, ServiceMode::Mock).await
+        Self::new_with_mode(db, quotas, ServiceMode::default()).await
     }
 
     pub async fn new_with_mode(

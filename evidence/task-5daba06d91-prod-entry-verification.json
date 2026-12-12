@@ -1,0 +1,50 @@
+{
+  "task": "task_5daba06d91 部署前收口：正式 Pudge 运行入口与 README 整理",
+  "date": "2026-12-12",
+  "scope": "isolated worktree only; no deployment, push, cutover or real hot-wallet operation",
+  "network_boundary": "offline / loopback only: container -> host.docker.internal -> host loopback stub Pudge RPC/indexer (examples/pudge_stub.rs) with synthetic 0600 keys; no real node, funds or keys",
+  "build_isolation": {
+    "feature_flag": "local-mock (non-default; default features = [])",
+    "compose_split": {
+      "faucet/compose.yaml": "CKB-only real base; requires and mounts ONLY FAUCET_CKB_SECRET_FILE (/run/secrets/ckb-hot.json), defaults FAUCET_REAL_CWBTC=false",
+      "faucet/compose.dual-asset.yaml": "dual-asset overlay adding FAUCET_REAL_CWBTC=true + cwb-hot mount; requires FAUCET_CWBTC_SECRET_FILE with Compose :? fail-fast",
+      "default": ".env.example sets COMPOSE_FILE=compose.yaml:compose.dual-asset.yaml so the documented quickstart stays dual-asset"
+    },
+    "dockerfile_assertions": [
+      "release --help matches 'real Pudge' and contains no 'mock'",
+      "bare container start without explicit DB/secrets exits non-zero"
+    ],
+    "container_acceptance_cmd": "bash faucet/scripts/verify-container-dual-asset.sh",
+    "container_acceptance_result": "Dual-asset steps 1-6 + image boundary PASS (image sha256:b95197ac03273a051fac6f1748b4ad1b2f975245149af7384f24ce201b91aa67); full monolithic run hit a Docker Desktop container-stop stall during cleanup, so the remaining CKB-only single-key check was executed as a bounded staged run"
+  },
+  "ckb_only_single_key_container_check": {
+    "scope": "loopback stub + single synthetic 0600 CKB key (no FAUCET_CWBTC_SECRET_FILE env), image pudge-faucet:verify-9803",
+    "compose_config": "env -u FAUCET_CWBTC_SECRET_FILE docker compose --env-file /dev/null -f faucet/compose.yaml config --quiet -> exit 0",
+    "dual_missing_key_refusal": "env -u FAUCET_CWBTC_SECRET_FILE docker compose --env-file /dev/null -f faucet/compose.yaml -f faucet/compose.dual-asset.yaml config --quiet -> exit 1 (FAUCET_CWBTC_SECRET_FILE required)",
+    "startup": "CKB-only + FAUCET_NO_SENDER=true against loopback stub -> healthy",
+    "secret_mount": "/run/secrets/cwbtc-hot.json absent in container",
+    "api_config": {"assets": ["ckb"], "explorer": "https://testnet.explorer.nervos.org", "mode": "pudge-real", "network": "ckb_testnet"},
+    "intake": "cWBTC POST -> 503; CKB POST stays queued (no broadcast)",
+    "hygiene": "image contains no .db, .secrets, private_key or pudge_stub artifacts (filesystem scan in staged run; docker history private-key scan + wallet-isolation refusal passed in bbf280a full 8/8 run and remain in verify-container-dual-asset.sh + tests/pudge_cwbtc.rs)"
+  },
+  "offline_rust_tests": {
+    "default_real_only": "cargo test --offline --locked --manifest-path faucet/Cargo.toml -> 60 passed / 0 failed",
+    "explicit_local_mock": "cargo test --offline --locked --features local-mock --manifest-path faucet/Cargo.toml -> 70 passed / 0 failed",
+    "root_verify_crate": "cargo test --offline --locked -> 0 tests, pass"
+  },
+  "browser_regressions": {
+    "real_mode": "cd faucet/tests-browser && npm run check:real -> 8/8 PASS (Pudge pill, no mock wording, CKB+cWBTC confirmed with explorer links, /api/config failure disables submit without mock fallback)",
+    "mock_mode": "cd faucet/tests-browser && npm run check:mock -> page-check.js PASS + async-check.js PASS"
+  },
+  "drills_and_benchmarks": {
+    "inventory_replenishment": "bash faucet/scripts/verify-inventory-replenishment.sh -> PASS",
+    "throughput_benchmark": "bash faucet/scripts/bench-throughput.sh --evidence-out /tmp/rerun-bench.json -> PASS (mock + loopback stub real-mode scenarios)"
+  },
+  "reviewer": {
+    "agent": "Sentinel (agent_c462fdaa29)",
+    "runtime": "pi / kimi-coding / kimi-for-coding (read-only)",
+    "initial_findings": "Compose CKB-only mode blocked by unconditional FAUCET_PUDGE_CWBTC_SECRETS / FAUCET_PUDGE_CWBTC_MAX_FEE_CKB validation",
+    "resolution": "ignored unused cWBTC settings when FAUCET_REAL_CWBTC=false, added config unit test + Compose CKB-only/intake-only step 7 (fixed missing FAUCET_IMAGE passthrough)",
+    "final_verdict": "Pass (no blocking items)"
+  }
+}

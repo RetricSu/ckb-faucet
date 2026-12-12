@@ -126,9 +126,10 @@ stop_faucet() {
   fi
 }
 
-step "1/8 Offline locked Rust tests + build faucet, stub and read-only snapshot CLI"
+step "1/8 Offline locked Rust tests + build faucet (real-only), stub and read-only snapshot CLI"
 cargo test --offline --locked --manifest-path "$ROOT/Cargo.toml"
-cargo build --offline --locked --manifest-path "$ROOT/Cargo.toml" --bin faucet --example pudge_stub --example inventory_snapshot
+cargo build --offline --locked --features local-mock --manifest-path "$ROOT/Cargo.toml" --example pudge_stub
+cargo build --offline --locked --manifest-path "$ROOT/Cargo.toml" --bin faucet --example inventory_snapshot
 
 step "2/8 Generate synthetic 0600 keys + start loopback stub (port $STUB_PORT)"
 ADDRESSES="$("$ROOT/target/debug/examples/pudge_stub" --gen-synthetic-keys "$TMP/secrets")"

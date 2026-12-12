@@ -2,7 +2,24 @@
 name = "faucet"
 version = "0.1.0"
 edition = "2021"
-description = "Local CKB testnet faucet intake service: dual-asset claim API with SQLite queue (docs/architecture.md §3/§4/§6)"
+description = "Pudge testnet dual-asset faucet service: real CKB/cWBTC batching, SQLite queue and same-origin claim page (docs/architecture.md)"
+
+[features]
+default = []
+# Explicit local simulation / test boundary: deterministic mock engine,
+# built-in LocalNode and the loopback pudge_stub example. Never enabled in
+# default builds, container images or production startup.
+local-mock = []
+
+[[example]]
+name = "pudge_stub"
+path = "examples/pudge_stub.rs"
+required-features = ["local-mock"]
+
+[[test]]
+name = "sender"
+path = "tests/sender.rs"
+required-features = ["local-mock"]
 
 [dependencies]
 axum = { version = "0.8", features = ["macros"] }
@@ -12,7 +29,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-# Real Pudge CKB sender (explicit opt-in mode only; default stays local mock).
+# Real Pudge CKB sender (always enabled; standard/release builds run real Pudge only).
 ckb-sdk = "=5.1.0"
 ckb-types = "1"
 ckb-jsonrpc-types = "1"

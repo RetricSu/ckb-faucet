@@ -5,6 +5,7 @@
   "description": "Headless-Chromium checks for the same-origin claim page (see README.md)",
   "scripts": {
     "check:mock": "node check-mock.js",
+    "check:real": "node check-real.js",
     "page-check": "node page-check.js",
     "async-check": "node async-check.js"
   },

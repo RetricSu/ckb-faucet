@@ -7,9 +7,16 @@
 //! sender boundary: unique `request_id` dedup, per-IP quota serialization,
 //! atomic batch/input occupancy, and replay of persisted bytes only.
 
-use std::collections::{HashMap, HashSet};
+#[cfg(feature = "local-mock")]
+use std::collections::HashSet;
+#[cfg(feature = "local-mock")]
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+#[cfg(feature = "local-mock")]
+use std::sync::Mutex;
+#[cfg(feature = "local-mock")]
+use std::sync::Arc;
+#[cfg(feature = "local-mock")]
 use std::time::Duration;
 
 use axum::body::Body;
@@ -17,9 +24,11 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use faucet::address::LockScript;
 use faucet::routes::router;
+#[cfg(feature = "local-mock")]
 use faucet::sender::{
     hex_encode, seed_mock_inputs, LocalNode, MockNode, RpcOutcome, Sender, SenderConfig,
 };
+#[cfg(feature = "local-mock")]
 use faucet::mock_engine::MockEngine;
 use faucet::{FaucetState, QuotaConfig};
 use serde_json::{json, Value};
@@ -100,7 +109,9 @@ async fn dual_intake_shared_sqlite_dedup_and_quota() {
     for i in 0..100u32 {
         let app = if i % 2 == 0 { app_a.clone() } else { app_b.clone() };
         let body = ckb_req("shared-req-1", &addr, 10_000);
-        let peer = ip(i);
+        // Dedicated RFC 5737 TEST-NET-2 IP so whichever racing retry wins
+        // never pre-consumes the 192.0.2.8 IP used by the quota phase below.
+        let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
         handles.push(tokio::spawn(async move { post_claim(&app, peer, body).await }));
     }
     let mut ids = Vec::new();
@@ -186,11 +197,13 @@ async fn dual_intake_shared_sqlite_dedup_and_quota() {
 }
 
 /// Shared mock node wrapper that counts `send_transaction` calls per hash.
+#[cfg(feature = "local-mock")]
 struct CountingNode {
     inner: LocalNode,
     sends: Mutex<HashMap<String, usize>>,
 }
 
+#[cfg(feature = "local-mock")]
 impl CountingNode {
     fn new(confirm_after: Duration) -> Self {
         Self {
@@ -204,6 +217,7 @@ impl CountingNode {
     }
 }
 
+#[cfg(feature = "local-mock")]
 impl MockNode for CountingNode {
     fn send_transaction(&self, tx_hash: &str, tx_hex: &[u8]) -> RpcOutcome {
         self.sends
@@ -220,6 +234,7 @@ impl MockNode for CountingNode {
     }
 }
 
+#[cfg(feature = "local-mock")]
 fn sender_cfg(max_recipients: usize, confirm_after: Duration) -> SenderConfig {
     SenderConfig {
         max_recipients,
@@ -235,6 +250,7 @@ fn sender_cfg(max_recipients: usize, confirm_after: Duration) -> SenderConfig {
 /// every claim lands in at most one batch, no outpoint is shared by two
 /// batches, racing batch builds roll back whole, and each batch is sent
 /// once (no duplicate disbursement).
+#[cfg(feature = "local-mock")]
 #[tokio::test]
 async fn dual_senders_same_db_disjoint_batches_and_inputs() {
     let db = temp_db("dual-senders");
@@ -324,6 +340,7 @@ async fn dual_senders_same_db_disjoint_batches_and_inputs() {
 /// batch's persisted transaction payload (`MockTx` JSON), verify it matches
 /// that batch's occupancy rows 1-to-1, and verify the union of payload
 /// outpoints across ALL batches has no duplicate.
+#[cfg(feature = "local-mock")]
 fn assert_payload_inputs_disjoint(batches: &[(i64, Vec<u8>)], occupancy: &[(i64, Vec<u8>, i64)]) {
     let mut seen = HashSet::new();
     let mut total_payload_inputs = 0usize;
@@ -356,6 +373,7 @@ fn assert_payload_inputs_disjoint(batches: &[(i64, Vec<u8>)], occupancy: &[(i64,
     assert_eq!(seen.len(), total_payload_inputs);
 }
 
+#[cfg(feature = "local-mock")]
 #[test]
 fn payload_overlap_detector_catches_shared_outpoint() {
     let mk_tx = |op: &str| {
@@ -381,11 +399,13 @@ fn payload_overlap_detector_catches_shared_outpoint() {
 /// Node adapter whose first `send_transaction` times out (Unclear) and whose
 /// first status lookups report NotFound, forcing the dual senders to race a
 /// spaced replay of the persisted bytes.
+#[cfg(feature = "local-mock")]
 struct TimeoutOnceNode {
     inner: LocalNode,
     sends: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
+#[cfg(feature = "local-mock")]
 impl TimeoutOnceNode {
     fn new() -> Self {
         Self {
@@ -395,6 +415,7 @@ impl TimeoutOnceNode {
     }
 }
 
+#[cfg(feature = "local-mock")]
 impl MockNode for TimeoutOnceNode {
     fn send_transaction(&self, tx_hash: &str, tx_hex: &[u8]) -> RpcOutcome {
         let mut sends = self.sends.lock().unwrap();
@@ -417,6 +438,7 @@ impl MockNode for TimeoutOnceNode {
 /// When two senders race recovery of an unclear batch, both may observe
 /// NotFound after the backoff and resubmit — but ONLY the exact persisted
 /// bytes/hash (never a rebuilt second batch or a second payment).
+#[cfg(feature = "local-mock")]
 #[tokio::test]
 async fn dual_senders_unclear_replay_uses_persisted_bytes_only() {
     let db = temp_db("dual-replay");
