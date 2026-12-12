@@ -60,7 +60,14 @@
     }
     const unavailableHint = $("#cwbtc-unavailable");
     if (unavailableHint) unavailableHint.hidden = hasCwbtc;
+    const modePill = $("#mode-pill");
+    if (modePill) {
+      modePill.textContent = "Pudge 实模式";
+      modePill.dataset.mode = "pudge-real";
+    }
     if (currentAsset === "cwbtc" && !hasCwbtc) setBusy(inflight);
+    // 若申请先于 /api/config 返回，补齐实模式文案与区块浏览器链接。
+    if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
   }
 
   fetch("/api/config")
@@ -86,11 +93,13 @@
   const submitBtn = $("#submit");
   const errorBox = $("#error");
   const statusBox = $("#status");
+  const emptyState = $("#status-empty");
 
   let currentAsset = "ckb";
   let pollTimer = null;
   let pollGen = 0; // 查询代际：只有最新一代可更新 UI 并安排下一轮
   let inflight = false; // 提交防重入
+  let lastRendered = null; // 最近一次渲染输入，供迟到的服务模式配置补齐链接
 
   /* ---------- storage ---------- */
 
@@ -241,7 +250,7 @@
   /* ---------- status rendering ---------- */
 
   function escapeHtml(s) {
-    return s.replace(/[&<>"']/g, (c) => ({
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
     }[c]));
   }
@@ -251,19 +260,50 @@
     submitBtn.textContent = busy ? "提交中…" : "领取";
   }
 
+  // 紧凑四段进度：受理 → 组批 → 广播 → 确认（不拆多步提交）。
+  const PROGRESS_STEPS = ["queued", "batched", "broadcast", "confirmed"];
+  const PROGRESS_NAMES = ["受理", "组批", "广播", "确认"];
+
+  function renderSteps(stateKey, hasStatus) {
+    const failed = stateKey === "failed" || stateKey === "rejected";
+    const activeIdx = PROGRESS_STEPS.indexOf(stateKey);
+    // 公共接口把 batched/broadcast 阶段的拒绝统一记为 claims.status='failed'，
+    // 不暴露具体失败阶段；失败态只标整体失败，不误指某一阶段。
+    const items = PROGRESS_NAMES.map((name, i) => {
+      let cls = "";
+      if (failed) {
+        cls = "is-muted";
+      } else if (!hasStatus) {
+        if (i === 0) cls = "is-current";
+      } else if (stateKey === "confirmed" || i < activeIdx) {
+        cls = "is-done";
+      } else if (i === activeIdx) {
+        cls = "is-current";
+      }
+      return `<li class="claim-step${cls ? " " + cls : ""}"><span class="step-index">${i + 1}</span>${name}</li>`;
+    }).join("");
+    return `<ol class="claim-steps${failed ? " has-failed" : ""}" aria-label="发放进度">${items}</ol>`;
+  }
+
   function renderClaim(data, extraNote) {
+    lastRendered = { data, extraNote };
     const rejected = data.batch_status === "rejected";
     const stateKey = rejected ? "rejected" : data.status;
-    const label = rejected
-      ? STATUS_LABELS.failed
-      : STATUS_LABELS[data.status] || data.status;
+    const hasStatus = Boolean(data.status);
+    const label = !hasStatus
+      ? "查询中"
+      : rejected
+        ? STATUS_LABELS.failed
+        : STATUS_LABELS[data.status] || data.status;
 
     const assetLabel = data.asset === "ckb" ? "CKB" : "cWBTC";
-    let html = `<h2>申请 #${data.id}</h2><dl>`;
+    let html = `<div class="status-top"><h2>申请 #${data.id}</h2>` +
+      `<span class="state" data-state="${escapeHtml(hasStatus ? stateKey : "pending")}">${escapeHtml(label)}</span></div>`;
+    html += renderSteps(stateKey, hasStatus);
+    html += `<dl>`;
     html += `<dt>资产</dt><dd>${assetLabel}</dd>`;
     html += `<dt>金额</dt><dd>${Number(data.amount).toLocaleString("en-US")} ${assetLabel}</dd>`;
     html += `<dt>收款地址</dt><dd class="mono">${escapeHtml(data.address)}</dd>`;
-    html += `<dt>状态</dt><dd><span class="state" data-state="${escapeHtml(stateKey)}">${escapeHtml(label)}</span></dd>`;
     if (data.tx_hash) {
       const link = service.explorer
         ? `${service.explorer}/transaction/${encodeURIComponent(data.tx_hash)}`
@@ -278,8 +318,9 @@
       html += `<dt>原因</dt><dd class="reason">${escapeHtml(data.rejection_reason)}</dd>`;
     }
     html += "</dl>";
-    if (extraNote) html += `<p class="hint">${escapeHtml(extraNote)}</p>`;
+    if (extraNote) html += `<p class="hint status-note">${escapeHtml(extraNote)}</p>`;
     statusBox.innerHTML = html;
+    if (emptyState) emptyState.hidden = true;
     statusBox.hidden = false;
 
     const copyBtn = statusBox.querySelector("[data-copy]");
@@ -290,8 +331,16 @@
           await navigator.clipboard.writeText(text);
           copyBtn.textContent = "已复制";
         } catch {
-          // 剪贴板不可用时退化为选中文本提示
+          // 剪贴板不可用时选中哈希全文，便于手动复制
           copyBtn.textContent = "复制失败";
+          const hashEl = statusBox.querySelector(".hash-row .mono");
+          if (hashEl) {
+            const range = document.createRange();
+            range.selectNodeContents(hashEl);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
         }
         setTimeout(() => { copyBtn.textContent = "复制"; }, 1500);
       });

@@ -18,7 +18,8 @@ npm run check:mock  # 一键复跑：自动构建 faucet，顺序跑完两套件
 也可以手动单跑某一套件：
 
 ```sh
-# 套件 1：基础行为（56 项断言，含 Tab Home/End 键盘焦点、320px/414px 长地址与完整哈希窄屏回归、仅 CKB 实模式禁用 Tab 回路）。前置：全新 db + arm 一笔 cWBTC 冷却：
+# 套件 1：基础行为（含桌面双栏工作台、768px 单列堆叠、Tab Home/End 键盘焦点、
+# 320px/414px 长地址与完整哈希窄屏回归、仅 CKB 实模式禁用 Tab 回路）。前置：全新 db + arm 一笔 cWBTC 冷却：
 rm -f /tmp/faucet-check.db*
 cargo run -- --db /tmp/faucet-check.db --addr 127.0.0.1:3210 \
   --sender-poll-ms 300 --sender-confirm-ms 600
@@ -35,6 +36,13 @@ node async-check.js
 ```
 
 两套件均以退出码 0/1 表示全部通过/有失败，并逐行打印 PASS/FAIL。
+
+### 离线实模式只读复跑（loopback stub + 合成密钥 + `--no-sender`）
+
+无需真实钱包或节点：用 `examples/pudge_stub` 生成 0600 合成密钥并启动本地
+Pudge stub，faucet 以 `--real-ckb --real-cwbtc --no-sender` 挂接临时 SQLite
+（预置 `confirmed` 批次与申请），即可直接运行 `real-page-check.js` 核对
+实模式「已上链」标签、完整哈希与区块浏览器链接（桌面与窄屏均可复用同一方式）。
 
 注意：`page-check.js` 与 `async-check.js` 依赖申请 ID 从 1 开始按序分配，
 必须在**全新数据库**上各跑一遍；`4xx` 响应（如 429 展示）会出现在浏览器
