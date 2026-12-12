@@ -164,6 +164,13 @@ pub struct PudgeSecrets {
     pub address: String,
 }
 
+impl PudgeSecrets {
+    /// The hot wallet's public lock script (never key material).
+    pub fn lock_script(&self) -> &Script {
+        &self.lock
+    }
+}
+
 // Never includes the key: secrets must stay out of logs, errors and reviews.
 impl fmt::Debug for PudgeSecrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -678,7 +685,7 @@ impl PudgeInner {
 /// claim cannot stall the whole queue (review finding); `None` if nothing
 /// is fundable. Returns `(start, end, used_cells)` with claims[start..end]
 /// funded by cells[..used_cells]. Pure and offline-testable.
-fn select_fundable_run(
+pub(crate) fn select_fundable_run(
     out_totals: &[u64],
     cells: &[u64],
     fee: u64,
