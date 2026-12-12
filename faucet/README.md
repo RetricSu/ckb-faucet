@@ -114,7 +114,9 @@ curl -fsS http://127.0.0.1:3000/api/config
 
 ### 实模式运维：只读库存盘点与人工补仓
 
-双资产库存盘点口径、人工补仓操作稿与本地隔离演练见
+值班人员直接执行的双资产人工补仓步骤（速查清单、三缺口区分、Compose 静态盘点、授权签名/广播、补后恢复与停手路径）见
+[`../docs/dual-asset-replenishment-runbook.md`](../docs/dual-asset-replenishment-runbook.md)；
+选币口径、字段定义与演练证据见
 [`../docs/inventory-and-manual-replenishment.md`](../docs/inventory-and-manual-replenishment.md)。
 只读盘点 CLI（不建库、不迁移、不写库，默认仅允许 loopback RPC）：
 

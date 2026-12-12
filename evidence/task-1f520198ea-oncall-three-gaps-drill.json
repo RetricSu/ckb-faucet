@@ -1,0 +1,1137 @@
+{
+  "scope": "loopback stub + synthetic 0600 keys + isolated SQLite; no real chain/funds/broadcast",
+  "synthetic_wallets": {
+    "ckb": "ckt1qyqpwaat0qtglgmenzr02u9x97xnwtxncquqmdjp9z",
+    "cwbtc": "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd"
+  },
+  "recipient": "ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz",
+  "confirmed_recovery_claims": {
+    "ckb_2": {
+      "address": "ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz",
+      "amount": 10000,
+      "amount_base": 10000,
+      "asset": "ckb",
+      "batch_id": 3,
+      "batch_status": "confirmed",
+      "created_at": 1797082615,
+      "id": 3,
+      "rejection_reason": null,
+      "request_id": "3gap-ckb-2",
+      "status": "confirmed",
+      "tx_hash": "0x74ff82cb7f7ada87a1834e3b6213af3496aaf1d1cd8e8ff9f2305004051a0e0b"
+    },
+    "cwbtc_2": {
+      "address": "ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz",
+      "amount": 100,
+      "amount_base": 10000000000,
+      "asset": "cwbtc",
+      "batch_id": 4,
+      "batch_status": "confirmed",
+      "created_at": 1797082495,
+      "id": 4,
+      "rejection_reason": null,
+      "request_id": "3gap-cw-2",
+      "status": "confirmed",
+      "tx_hash": "0x5d1608620a01310787110216d18b8438796dbd80edec0dc19ee5cca90703e52c"
+    }
+  },
+  "snapshots": {
+    "s0-healthy": [
+      {
+        "asset": "ckb",
+        "available_capacity_ckb": "15000.00000000",
+        "available_capacity_shannons": 1500000000000,
+        "available_cells": [
+          {
+            "capacity_ckb": "15000.00000000",
+            "capacity_shannons": 1500000000000,
+            "outpoint": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+            "token_base": null,
+            "token_cwbtc": null
+          }
+        ],
+        "available_plain_ckb_cells": 1,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 0,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 0,
+        "in_flight_cells": 0,
+        "in_flight_output_capacity_shannons": 0,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0x70a9e400291080a82782f7eadb81e472379f1a881ebf6998a16e38e12318f855",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "0",
+        "queued_amount_display": "0 CKB",
+        "queued_claims": 0,
+        "read_at_unix": 1797082614,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "no_queued_claims"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqpwaat0qtglgmenzr02u9x97xnwtxncquqmdjp9z"
+      },
+      {
+        "asset": "cwbtc",
+        "available_capacity_ckb": "10200.00000000",
+        "available_capacity_shannons": 1020000000000,
+        "available_cells": [
+          {
+            "capacity_ckb": "200.00000000",
+            "capacity_shannons": 20000000000,
+            "outpoint": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0",
+            "token_base": 10000000000,
+            "token_cwbtc": "100.00000000"
+          },
+          {
+            "capacity_ckb": "10000.00000000",
+            "capacity_shannons": 1000000000000,
+            "outpoint": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:0",
+            "token_base": null,
+            "token_cwbtc": null
+          }
+        ],
+        "available_plain_ckb_cells": 1,
+        "available_token_base": 10000000000,
+        "available_token_cells": 1,
+        "available_token_cwbtc": "100.00000000",
+        "batch_candidate_claims": 0,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 0,
+        "in_flight_cells": 0,
+        "in_flight_output_capacity_shannons": 0,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0xd698583eecb190316dcad2f23e04ee8a611aa6fd57e91290fbe1da5508cc4a49",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "0",
+        "queued_amount_display": "0.00000000 cWBTC",
+        "queued_claims": 0,
+        "read_at_unix": 1797082614,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "no_queued_claims"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd"
+      }
+    ],
+    "s2-drained-lagging": [
+      {
+        "asset": "ckb",
+        "available_capacity_ckb": "0.00000000",
+        "available_capacity_shannons": 0,
+        "available_cells": [],
+        "available_plain_ckb_cells": 0,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 1,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [
+          {
+            "batch_id": 1,
+            "claim_count": 1,
+            "db_status": "broadcast",
+            "node_status": "accepted",
+            "occupied_inputs": [
+              {
+                "capacity_ckb": "15000.00000000",
+                "capacity_shannons": 1500000000000,
+                "outpoint": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+                "token_base": null,
+                "token_cwbtc": null
+              }
+            ],
+            "tx_hash": "0xe9883e0a59a4ed08b8256ad714c21e6945dd787410d43a91b0fd66e2f5e27165"
+          }
+        ],
+        "in_flight_capacity_shannons": 1500000000000,
+        "in_flight_capacity_unknown_cells": 0,
+        "in_flight_cells": 1,
+        "in_flight_output_capacity_shannons": 0,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0x70a9e400291080a82782f7eadb81e472379f1a881ebf6998a16e38e12318f855",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "10000",
+        "queued_amount_display": "10000 CKB",
+        "queued_claims": 1,
+        "read_at_unix": 1797082616,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "all_wallet_inputs_occupied_by_in_flight_batches",
+          "no_available_ckb_cells_replenish_same_wallet",
+          "in_flight_batches_hold_occupancy_until_confirmed_never_reuse"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqpwaat0qtglgmenzr02u9x97xnwtxncquqmdjp9z"
+      },
+      {
+        "asset": "cwbtc",
+        "available_capacity_ckb": "0.00000000",
+        "available_capacity_shannons": 0,
+        "available_cells": [],
+        "available_plain_ckb_cells": 0,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 1,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [
+          {
+            "batch_id": 2,
+            "claim_count": 1,
+            "db_status": "broadcast",
+            "node_status": "accepted",
+            "occupied_inputs": [
+              {
+                "capacity_ckb": "200.00000000",
+                "capacity_shannons": 20000000000,
+                "outpoint": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0",
+                "token_base": 10000000000,
+                "token_cwbtc": "100.00000000"
+              },
+              {
+                "capacity_ckb": "10000.00000000",
+                "capacity_shannons": 1000000000000,
+                "outpoint": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:0",
+                "token_base": null,
+                "token_cwbtc": null
+              }
+            ],
+            "tx_hash": "0xbe73965dfe23c30dd39693049c5f42eebfb9a54ca5603d0988fe36dd59d1975a"
+          }
+        ],
+        "in_flight_capacity_shannons": 1020000000000,
+        "in_flight_capacity_unknown_cells": 0,
+        "in_flight_cells": 2,
+        "in_flight_output_capacity_shannons": 0,
+        "in_flight_token_base": 10000000000,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0xd698583eecb190316dcad2f23e04ee8a611aa6fd57e91290fbe1da5508cc4a49",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "10000000000",
+        "queued_amount_display": "100.00000000 cWBTC",
+        "queued_claims": 1,
+        "read_at_unix": 1797082616,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "all_wallet_inputs_occupied_by_in_flight_batches",
+          "insufficient_cwbtc_token_balance_replenish_token",
+          "in_flight_batches_hold_occupancy_until_confirmed_never_reuse"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd"
+      }
+    ],
+    "s3-ckb-5000-cwbtc-plain-only": [
+      {
+        "asset": "ckb",
+        "available_capacity_ckb": "5000.00000000",
+        "available_capacity_shannons": 500000000000,
+        "available_cells": [
+          {
+            "capacity_ckb": "5000.00000000",
+            "capacity_shannons": 500000000000,
+            "outpoint": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:0",
+            "token_base": null,
+            "token_cwbtc": null
+          }
+        ],
+        "available_plain_ckb_cells": 1,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 1,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [
+          {
+            "batch_id": 1,
+            "claim_count": 1,
+            "db_status": "broadcast",
+            "node_status": "accepted",
+            "occupied_inputs": [
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+                "token_base": null,
+                "token_cwbtc": null
+              }
+            ],
+            "tx_hash": "0xe9883e0a59a4ed08b8256ad714c21e6945dd787410d43a91b0fd66e2f5e27165"
+          }
+        ],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 1,
+        "in_flight_cells": 1,
+        "in_flight_output_capacity_shannons": 1499999998540,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0x70a9e400291080a82782f7eadb81e472379f1a881ebf6998a16e38e12318f855",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "10000",
+        "queued_amount_display": "10000 CKB",
+        "queued_claims": 1,
+        "read_at_unix": 1797082617,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "insufficient_ckb_for_outputs_min_change_and_fee",
+          "in_flight_batches_hold_occupancy_until_confirmed_never_reuse",
+          "in_flight_input_capacity_not_in_caught_up_indexer_see_tx_hex_outputs_plus_fee"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqpwaat0qtglgmenzr02u9x97xnwtxncquqmdjp9z"
+      },
+      {
+        "asset": "cwbtc",
+        "available_capacity_ckb": "0.00000000",
+        "available_capacity_shannons": 0,
+        "available_cells": [],
+        "available_plain_ckb_cells": 0,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 1,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [
+          {
+            "batch_id": 2,
+            "claim_count": 1,
+            "db_status": "broadcast",
+            "node_status": "accepted",
+            "occupied_inputs": [
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0",
+                "token_base": null,
+                "token_cwbtc": null
+              },
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:0",
+                "token_base": null,
+                "token_cwbtc": null
+              }
+            ],
+            "tx_hash": "0xbe73965dfe23c30dd39693049c5f42eebfb9a54ca5603d0988fe36dd59d1975a"
+          }
+        ],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 2,
+        "in_flight_cells": 2,
+        "in_flight_output_capacity_shannons": 1019999998123,
+        "in_flight_token_base": 10000000000,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0xd698583eecb190316dcad2f23e04ee8a611aa6fd57e91290fbe1da5508cc4a49",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "10000000000",
+        "queued_amount_display": "100.00000000 cWBTC",
+        "queued_claims": 1,
+        "read_at_unix": 1797082617,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "all_wallet_inputs_occupied_by_in_flight_batches",
+          "insufficient_cwbtc_token_balance_replenish_token",
+          "in_flight_batches_hold_occupancy_until_confirmed_never_reuse",
+          "in_flight_input_capacity_not_in_caught_up_indexer_see_tx_hex_outputs_plus_fee"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd"
+      }
+    ],
+    "s4-ckb-ready-cwbtc-token-no-capacity": [
+      {
+        "asset": "ckb",
+        "available_capacity_ckb": "20000.00000000",
+        "available_capacity_shannons": 2000000000000,
+        "available_cells": [
+          {
+            "capacity_ckb": "5000.00000000",
+            "capacity_shannons": 500000000000,
+            "outpoint": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:0",
+            "token_base": null,
+            "token_cwbtc": null
+          },
+          {
+            "capacity_ckb": "15000.00000000",
+            "capacity_shannons": 1500000000000,
+            "outpoint": "0xdededededededededededededededededededededededededededededededede:0",
+            "token_base": null,
+            "token_cwbtc": null
+          }
+        ],
+        "available_plain_ckb_cells": 2,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 1,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [
+          {
+            "batch_id": 1,
+            "claim_count": 1,
+            "db_status": "broadcast",
+            "node_status": "accepted",
+            "occupied_inputs": [
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+                "token_base": null,
+                "token_cwbtc": null
+              }
+            ],
+            "tx_hash": "0xe9883e0a59a4ed08b8256ad714c21e6945dd787410d43a91b0fd66e2f5e27165"
+          }
+        ],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 1,
+        "in_flight_cells": 1,
+        "in_flight_output_capacity_shannons": 1499999998540,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0x70a9e400291080a82782f7eadb81e472379f1a881ebf6998a16e38e12318f855",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 1,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "10000",
+        "queued_amount_display": "10000 CKB",
+        "queued_claims": 1,
+        "read_at_unix": 1797082617,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "in_flight_batches_hold_occupancy_until_confirmed_never_reuse",
+          "in_flight_input_capacity_not_in_caught_up_indexer_see_tx_hex_outputs_plus_fee"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqpwaat0qtglgmenzr02u9x97xnwtxncquqmdjp9z"
+      },
+      {
+        "asset": "cwbtc",
+        "available_capacity_ckb": "200.00000000",
+        "available_capacity_shannons": 20000000000,
+        "available_cells": [
+          {
+            "capacity_ckb": "200.00000000",
+            "capacity_shannons": 20000000000,
+            "outpoint": "0xdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf:0",
+            "token_base": 10000000000,
+            "token_cwbtc": "100.00000000"
+          }
+        ],
+        "available_plain_ckb_cells": 0,
+        "available_token_base": 10000000000,
+        "available_token_cells": 1,
+        "available_token_cwbtc": "100.00000000",
+        "batch_candidate_claims": 1,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [
+          {
+            "batch_id": 2,
+            "claim_count": 1,
+            "db_status": "broadcast",
+            "node_status": "accepted",
+            "occupied_inputs": [
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0",
+                "token_base": null,
+                "token_cwbtc": null
+              },
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:0",
+                "token_base": null,
+                "token_cwbtc": null
+              }
+            ],
+            "tx_hash": "0xbe73965dfe23c30dd39693049c5f42eebfb9a54ca5603d0988fe36dd59d1975a"
+          }
+        ],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 2,
+        "in_flight_cells": 2,
+        "in_flight_output_capacity_shannons": 1019999998123,
+        "in_flight_token_base": 10000000000,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0xd698583eecb190316dcad2f23e04ee8a611aa6fd57e91290fbe1da5508cc4a49",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "10000000000",
+        "queued_amount_display": "100.00000000 cWBTC",
+        "queued_claims": 1,
+        "read_at_unix": 1797082617,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "insufficient_ckb_capacity_for_recipients_token_change_plain_change_and_fee",
+          "in_flight_batches_hold_occupancy_until_confirmed_never_reuse",
+          "in_flight_input_capacity_not_in_caught_up_indexer_see_tx_hex_outputs_plus_fee"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd"
+      }
+    ],
+    "s5-all-gaps-closed": [
+      {
+        "asset": "ckb",
+        "available_capacity_ckb": "20000.00000000",
+        "available_capacity_shannons": 2000000000000,
+        "available_cells": [
+          {
+            "capacity_ckb": "5000.00000000",
+            "capacity_shannons": 500000000000,
+            "outpoint": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:0",
+            "token_base": null,
+            "token_cwbtc": null
+          },
+          {
+            "capacity_ckb": "15000.00000000",
+            "capacity_shannons": 1500000000000,
+            "outpoint": "0xdededededededededededededededededededededededededededededededede:0",
+            "token_base": null,
+            "token_cwbtc": null
+          }
+        ],
+        "available_plain_ckb_cells": 2,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 1,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [
+          {
+            "batch_id": 1,
+            "claim_count": 1,
+            "db_status": "broadcast",
+            "node_status": "accepted",
+            "occupied_inputs": [
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+                "token_base": null,
+                "token_cwbtc": null
+              }
+            ],
+            "tx_hash": "0xe9883e0a59a4ed08b8256ad714c21e6945dd787410d43a91b0fd66e2f5e27165"
+          }
+        ],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 1,
+        "in_flight_cells": 1,
+        "in_flight_output_capacity_shannons": 1499999998540,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0x70a9e400291080a82782f7eadb81e472379f1a881ebf6998a16e38e12318f855",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 1,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "10000",
+        "queued_amount_display": "10000 CKB",
+        "queued_claims": 1,
+        "read_at_unix": 1797082617,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "in_flight_batches_hold_occupancy_until_confirmed_never_reuse",
+          "in_flight_input_capacity_not_in_caught_up_indexer_see_tx_hex_outputs_plus_fee"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqpwaat0qtglgmenzr02u9x97xnwtxncquqmdjp9z"
+      },
+      {
+        "asset": "cwbtc",
+        "available_capacity_ckb": "2200.00000000",
+        "available_capacity_shannons": 220000000000,
+        "available_cells": [
+          {
+            "capacity_ckb": "200.00000000",
+            "capacity_shannons": 20000000000,
+            "outpoint": "0xdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf:0",
+            "token_base": 10000000000,
+            "token_cwbtc": "100.00000000"
+          },
+          {
+            "capacity_ckb": "2000.00000000",
+            "capacity_shannons": 200000000000,
+            "outpoint": "0xe0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0:0",
+            "token_base": null,
+            "token_cwbtc": null
+          }
+        ],
+        "available_plain_ckb_cells": 1,
+        "available_token_base": 10000000000,
+        "available_token_cells": 1,
+        "available_token_cwbtc": "100.00000000",
+        "batch_candidate_claims": 1,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [
+          {
+            "batch_id": 2,
+            "claim_count": 1,
+            "db_status": "broadcast",
+            "node_status": "accepted",
+            "occupied_inputs": [
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0",
+                "token_base": null,
+                "token_cwbtc": null
+              },
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:0",
+                "token_base": null,
+                "token_cwbtc": null
+              }
+            ],
+            "tx_hash": "0xbe73965dfe23c30dd39693049c5f42eebfb9a54ca5603d0988fe36dd59d1975a"
+          }
+        ],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 2,
+        "in_flight_cells": 2,
+        "in_flight_output_capacity_shannons": 1019999998123,
+        "in_flight_token_base": 10000000000,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0xd698583eecb190316dcad2f23e04ee8a611aa6fd57e91290fbe1da5508cc4a49",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 1,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "10000000000",
+        "queued_amount_display": "100.00000000 cWBTC",
+        "queued_claims": 1,
+        "read_at_unix": 1797082617,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "in_flight_batches_hold_occupancy_until_confirmed_never_reuse",
+          "in_flight_input_capacity_not_in_caught_up_indexer_see_tx_hex_outputs_plus_fee"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd"
+      }
+    ],
+    "s6-unconfirmed-simulated": [
+      {
+        "asset": "ckb",
+        "available_capacity_ckb": "0.00000000",
+        "available_capacity_shannons": 0,
+        "available_cells": [],
+        "available_plain_ckb_cells": 0,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 1,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [
+          {
+            "batch_id": 1,
+            "claim_count": 1,
+            "db_status": "broadcast",
+            "node_status": "accepted",
+            "occupied_inputs": [
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0",
+                "token_base": null,
+                "token_cwbtc": null
+              }
+            ],
+            "tx_hash": "0xe9883e0a59a4ed08b8256ad714c21e6945dd787410d43a91b0fd66e2f5e27165"
+          }
+        ],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 1,
+        "in_flight_cells": 1,
+        "in_flight_output_capacity_shannons": 1499999998540,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0x70a9e400291080a82782f7eadb81e472379f1a881ebf6998a16e38e12318f855",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 5000,
+        "queued_amount_base": "10000",
+        "queued_amount_display": "10000 CKB",
+        "queued_claims": 1,
+        "read_at_unix": 1797082617,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "all_wallet_inputs_occupied_by_in_flight_batches",
+          "no_available_ckb_cells_replenish_same_wallet",
+          "in_flight_batches_hold_occupancy_until_confirmed_never_reuse",
+          "in_flight_input_capacity_not_in_caught_up_indexer_see_tx_hex_outputs_plus_fee",
+          "unconfirmed_cells_wait_min_confirmations_and_indexer_tip"
+        ],
+        "unconfirmed_cells": 2,
+        "wallet_address": "ckt1qyqpwaat0qtglgmenzr02u9x97xnwtxncquqmdjp9z"
+      },
+      {
+        "asset": "cwbtc",
+        "available_capacity_ckb": "0.00000000",
+        "available_capacity_shannons": 0,
+        "available_cells": [],
+        "available_plain_ckb_cells": 0,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 1,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [
+          {
+            "batch_id": 2,
+            "claim_count": 1,
+            "db_status": "broadcast",
+            "node_status": "accepted",
+            "occupied_inputs": [
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0",
+                "token_base": null,
+                "token_cwbtc": null
+              },
+              {
+                "capacity_ckb": "0.00000000",
+                "capacity_shannons": 0,
+                "outpoint": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:0",
+                "token_base": null,
+                "token_cwbtc": null
+              }
+            ],
+            "tx_hash": "0xbe73965dfe23c30dd39693049c5f42eebfb9a54ca5603d0988fe36dd59d1975a"
+          }
+        ],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 2,
+        "in_flight_cells": 2,
+        "in_flight_output_capacity_shannons": 1019999998123,
+        "in_flight_token_base": 10000000000,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0xd698583eecb190316dcad2f23e04ee8a611aa6fd57e91290fbe1da5508cc4a49",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 5000,
+        "queued_amount_base": "10000000000",
+        "queued_amount_display": "100.00000000 cWBTC",
+        "queued_claims": 1,
+        "read_at_unix": 1797082617,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "all_wallet_inputs_occupied_by_in_flight_batches",
+          "insufficient_cwbtc_token_balance_replenish_token",
+          "in_flight_batches_hold_occupancy_until_confirmed_never_reuse",
+          "in_flight_input_capacity_not_in_caught_up_indexer_see_tx_hex_outputs_plus_fee",
+          "unconfirmed_cells_wait_min_confirmations_and_indexer_tip"
+        ],
+        "unconfirmed_cells": 2,
+        "wallet_address": "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd"
+      }
+    ],
+    "s7-post-confirm": [
+      {
+        "asset": "ckb",
+        "available_capacity_ckb": "14999.99997028",
+        "available_capacity_shannons": 1499999997028,
+        "available_cells": [
+          {
+            "capacity_ckb": "4999.99998540",
+            "capacity_shannons": 499999998540,
+            "outpoint": "0xe9883e0a59a4ed08b8256ad714c21e6945dd787410d43a91b0fd66e2f5e27165:1",
+            "token_base": null,
+            "token_cwbtc": null
+          },
+          {
+            "capacity_ckb": "9999.99998488",
+            "capacity_shannons": 999999998488,
+            "outpoint": "0x74ff82cb7f7ada87a1834e3b6213af3496aaf1d1cd8e8ff9f2305004051a0e0b:1",
+            "token_base": null,
+            "token_cwbtc": null
+          }
+        ],
+        "available_plain_ckb_cells": 2,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 0,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 0,
+        "in_flight_cells": 0,
+        "in_flight_output_capacity_shannons": 0,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0x70a9e400291080a82782f7eadb81e472379f1a881ebf6998a16e38e12318f855",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "0",
+        "queued_amount_display": "0 CKB",
+        "queued_claims": 0,
+        "read_at_unix": 1797082618,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "no_queued_claims"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqpwaat0qtglgmenzr02u9x97xnwtxncquqmdjp9z"
+      },
+      {
+        "asset": "cwbtc",
+        "available_capacity_ckb": "11999.99996246",
+        "available_capacity_shannons": 1199999996246,
+        "available_cells": [
+          {
+            "capacity_ckb": "146.00000000",
+            "capacity_shannons": 14600000000,
+            "outpoint": "0xbe73965dfe23c30dd39693049c5f42eebfb9a54ca5603d0988fe36dd59d1975a:1",
+            "token_base": 0,
+            "token_cwbtc": "0.00000000"
+          },
+          {
+            "capacity_ckb": "9853.99998123",
+            "capacity_shannons": 985399998123,
+            "outpoint": "0xbe73965dfe23c30dd39693049c5f42eebfb9a54ca5603d0988fe36dd59d1975a:2",
+            "token_base": null,
+            "token_cwbtc": null
+          },
+          {
+            "capacity_ckb": "146.00000000",
+            "capacity_shannons": 14600000000,
+            "outpoint": "0x5d1608620a01310787110216d18b8438796dbd80edec0dc19ee5cca90703e52c:1",
+            "token_base": 0,
+            "token_cwbtc": "0.00000000"
+          },
+          {
+            "capacity_ckb": "1853.99998123",
+            "capacity_shannons": 185399998123,
+            "outpoint": "0x5d1608620a01310787110216d18b8438796dbd80edec0dc19ee5cca90703e52c:2",
+            "token_base": null,
+            "token_cwbtc": null
+          }
+        ],
+        "available_plain_ckb_cells": 2,
+        "available_token_base": 0,
+        "available_token_cells": 2,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 0,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 0,
+        "in_flight_cells": 0,
+        "in_flight_output_capacity_shannons": 0,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 4096,
+        "indexer_tip_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0xd698583eecb190316dcad2f23e04ee8a611aa6fd57e91290fbe1da5508cc4a49",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "0",
+        "queued_amount_display": "0.00000000 cWBTC",
+        "queued_claims": 0,
+        "read_at_unix": 1797082618,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "no_queued_claims"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd"
+      }
+    ]
+  },
+  "final_stub": {
+    "replenishments": [
+      {
+        "cells": [
+          {
+            "capacity_shannons": 500000000000,
+            "out_point": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:0",
+            "token_base": null
+          }
+        ],
+        "wallet": "ckb"
+      },
+      {
+        "cells": [
+          {
+            "capacity_shannons": 1500000000000,
+            "out_point": "0xdededededededededededededededededededededededededededededededede:0",
+            "token_base": null
+          }
+        ],
+        "wallet": "ckb"
+      },
+      {
+        "cells": [
+          {
+            "capacity_shannons": 20000000000,
+            "out_point": "0xdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf:0",
+            "token_base": 10000000000
+          }
+        ],
+        "wallet": "cwbtc"
+      },
+      {
+        "cells": [
+          {
+            "capacity_shannons": 200000000000,
+            "out_point": "0xe0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0:0",
+            "token_base": null
+          }
+        ],
+        "wallet": "cwbtc"
+      }
+    ],
+    "rpc_calls": {
+      "estimate_cycles": 6,
+      "get_block_by_number": 2,
+      "get_block_hash": 22,
+      "get_blockchain_info": 22,
+      "get_cells": 31,
+      "get_indexer_tip": 31,
+      "get_live_cell": 24,
+      "get_transaction": 46,
+      "send_transaction": 4
+    },
+    "send_calls": 4,
+    "spent_outpoints": 7,
+    "transactions": [
+      {
+        "bytes": 460,
+        "fee_shannons": 1460,
+        "input_capacity_shannons": 1500000000000,
+        "input_token_base": 0,
+        "inputs": 1,
+        "kind": "ckb",
+        "output_capacity_shannons": 1499999998540,
+        "output_token_base": 0,
+        "outputs": 2,
+        "tx_hash": "0xe9883e0a59a4ed08b8256ad714c21e6945dd787410d43a91b0fd66e2f5e27165"
+      },
+      {
+        "bytes": 868,
+        "fee_shannons": 1877,
+        "input_capacity_shannons": 1020000000000,
+        "input_token_base": 10000000000,
+        "inputs": 2,
+        "kind": "cwbtc",
+        "output_capacity_shannons": 1019999998123,
+        "output_token_base": 10000000000,
+        "outputs": 3,
+        "tx_hash": "0xbe73965dfe23c30dd39693049c5f42eebfb9a54ca5603d0988fe36dd59d1975a"
+      },
+      {
+        "bytes": 512,
+        "fee_shannons": 1512,
+        "input_capacity_shannons": 2000000000000,
+        "input_token_base": 0,
+        "inputs": 2,
+        "kind": "ckb",
+        "output_capacity_shannons": 1999999998488,
+        "output_token_base": 0,
+        "outputs": 2,
+        "tx_hash": "0x74ff82cb7f7ada87a1834e3b6213af3496aaf1d1cd8e8ff9f2305004051a0e0b"
+      },
+      {
+        "bytes": 868,
+        "fee_shannons": 1877,
+        "input_capacity_shannons": 220000000000,
+        "input_token_base": 10000000000,
+        "inputs": 2,
+        "kind": "cwbtc",
+        "output_capacity_shannons": 219999998123,
+        "output_token_base": 10000000000,
+        "outputs": 3,
+        "tx_hash": "0x5d1608620a01310787110216d18b8438796dbd80edec0dc19ee5cca90703e52c"
+      }
+    ],
+    "wallets": {
+      "ckb": {
+        "total_cells": 5,
+        "unspent_capacity_shannons": 1499999997028,
+        "unspent_cells": 2
+      },
+      "cwbtc": {
+        "total_cells": 8,
+        "unspent_capacity_shannons": 1199999996246,
+        "unspent_cells": 4,
+        "unspent_plain_cells": 2,
+        "unspent_token_base": 0,
+        "unspent_token_cells": 2
+      }
+    }
+  },
+  "cli_refusals": {
+    "same_wallet_for_both_assets": "Error: \"cWBTC hot wallet must differ from the native CKB hot wallet\"",
+    "non_loopback_without_flag": "Error: \"refusing non-loopback RPC/indexer (pass --allow-non-loopback only with explicit authorization)\""
+  }
+}
