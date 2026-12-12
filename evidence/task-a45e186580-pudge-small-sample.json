@@ -1,0 +1,636 @@
+{
+  "task": "task_a45e186580",
+  "started_at_utc": "2026-12-12T13:10:59.553686+00:00",
+  "upstream": {
+    "rpc": "https://testnet.ckb.dev",
+    "indexer": "https://testnet.ckb.dev/indexer",
+    "chain": "ckb_testnet",
+    "genesis_hash": "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606"
+  },
+  "wallets": {
+    "ckb_hot": "ckt1qyqqqu7l88fuwwg5t004hvwjujhtgulx4f3smex7jc",
+    "cwbtc_hot": "ckt1qyq2hvgv8qn9d6tfjl8w7ydxwmz6mdgyg53qrz8vnm"
+  },
+  "recipients": [
+    "ckt1qyqqqu7l88fuwwg5t004hvwjujhtgulx4f3smex7jc",
+    "ckt1qyqrfxwkcl3gw0renxj7f9kfvmnytnczkq5sk9zntc",
+    "ckt1qyqrd6qscvmcj63jhq6arxkwhvv6xzgjsztqhy0ch4",
+    "ckt1qyqrf9wr3v87l0rvnpku6kw20hcrh585smwsdd48l0",
+    "ckt1qyqxq76wkjy5hvqavh5qmwnm5vlaq6zkuxhs2drw0k"
+  ],
+  "read_only_latency_baseline_ms": {
+    "get_blockchain_info": {
+      "n": 5,
+      "min_ms": 952.12,
+      "p50_ms": 1585.8,
+      "max_ms": 2162.55,
+      "mean_ms": 1547.15,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)"
+    },
+    "get_indexer_tip": {
+      "n": 5,
+      "min_ms": 796.75,
+      "p50_ms": 1103.18,
+      "max_ms": 1425.77,
+      "mean_ms": 1144.96,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)"
+    },
+    "get_block_by_number": {
+      "n": 5,
+      "min_ms": 1153.32,
+      "p50_ms": 2159.41,
+      "max_ms": 8214.44,
+      "mean_ms": 3150.23,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)"
+    }
+  },
+  "intake": [
+    {
+      "tag": "ckb-a",
+      "asset": "ckb",
+      "address": "ckt1qyqqqu7l88fuwwg5t004hvwjujhtgulx4f3smex7jc",
+      "amount": 10000,
+      "submitted_at_unix": 1797081168.591,
+      "http_status": 200,
+      "latency_ms": 6.04,
+      "response": {
+        "deduped": false,
+        "id": 1,
+        "status": "queued"
+      }
+    },
+    {
+      "tag": "ckb-b",
+      "asset": "ckb",
+      "address": "ckt1qyqrfxwkcl3gw0renxj7f9kfvmnytnczkq5sk9zntc",
+      "amount": 10000,
+      "submitted_at_unix": 1797081168.598,
+      "http_status": 200,
+      "latency_ms": 1.68,
+      "response": {
+        "deduped": false,
+        "id": 2,
+        "status": "queued"
+      }
+    },
+    {
+      "tag": "cwbtc-a",
+      "asset": "cwbtc",
+      "address": "ckt1qyqrd6qscvmcj63jhq6arxkwhvv6xzgjsztqhy0ch4",
+      "amount": 100,
+      "submitted_at_unix": 1797081168.6,
+      "http_status": 200,
+      "latency_ms": 1.49,
+      "response": {
+        "deduped": false,
+        "id": 3,
+        "status": "queued"
+      }
+    },
+    {
+      "tag": "cwbtc-b",
+      "asset": "cwbtc",
+      "address": "ckt1qyqrf9wr3v87l0rvnpku6kw20hcrh585smwsdd48l0",
+      "amount": 100,
+      "submitted_at_unix": 1797081233.599,
+      "http_status": 200,
+      "latency_ms": 7.71,
+      "response": {
+        "deduped": false,
+        "id": 4,
+        "status": "queued"
+      }
+    }
+  ],
+  "intake_errors": [],
+  "notes": [
+    "Small sample only: 2 CKB recipients (10,000 CKB each) + up to 2 cWBTC recipients (100 cWBTC each).",
+    "No sustained load against shared public RPC; cannot extrapolate dedicated-node peak throughput from this sample.",
+    "DB status 'confirmed' means 1-block Committed (PudgeNode::tx_status), NOT >=4 confirmations."
+  ],
+  "inventory_before": {
+    "loopback_only": false,
+    "read_only": true,
+    "reports": [
+      {
+        "asset": "ckb",
+        "available_capacity_ckb": "19999.99696976",
+        "available_capacity_shannons": 1999999696976,
+        "available_cells": [
+          {
+            "capacity_ckb": "9999.99796976",
+            "capacity_shannons": 999999796976,
+            "outpoint": "0x35239a9d3b8d298d32f0ab689c9f25f29e747cb02e7537539c9fadcb7c3d6f74:1",
+            "token_base": null,
+            "token_cwbtc": null
+          },
+          {
+            "capacity_ckb": "9999.99900000",
+            "capacity_shannons": 999999900000,
+            "outpoint": "0x586cf4fb478680ac3656963e8d48a0d0da091d89c24363e0ee8cc91575aa8984:0",
+            "token_base": null,
+            "token_cwbtc": null
+          }
+        ],
+        "available_plain_ckb_cells": 2,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 0,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 0,
+        "in_flight_cells": 0,
+        "in_flight_output_capacity_shannons": 0,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 23363168,
+        "indexer_tip_hash": "0x01bdcc4bbb209c7c6cc7ac23e97f4614b20ee932acfcbb8d4ceea4b65f082af3",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0x52d34bf3185a5253637aa6644c0106de99c1c482773ccf1697067f7510a44b01",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "0",
+        "queued_amount_display": "0 CKB",
+        "queued_claims": 0,
+        "read_at_unix": 1797081138,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "no_queued_claims"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyqqqu7l88fuwwg5t004hvwjujhtgulx4f3smex7jc"
+      },
+      {
+        "asset": "cwbtc",
+        "available_capacity_ckb": "10399.99897859",
+        "available_capacity_shannons": 1039999897859,
+        "available_cells": [
+          {
+            "capacity_ckb": "146.00000000",
+            "capacity_shannons": 14600000000,
+            "outpoint": "0xf9b8866d906dccb39b03c6b064b393232e5794862e7619b97a9a36e707a44287:2",
+            "token_base": 0,
+            "token_cwbtc": "0.00000000"
+          },
+          {
+            "capacity_ckb": "9853.99897859",
+            "capacity_shannons": 985399897859,
+            "outpoint": "0xf9b8866d906dccb39b03c6b064b393232e5794862e7619b97a9a36e707a44287:3",
+            "token_base": null,
+            "token_cwbtc": null
+          },
+          {
+            "capacity_ckb": "200.00000000",
+            "capacity_shannons": 20000000000,
+            "outpoint": "0x37ae83c4932eb53af0850d9220624738c348e20d3d39f5ee510764fa600b746f:0",
+            "token_base": 10000000000,
+            "token_cwbtc": "100.00000000"
+          },
+          {
+            "capacity_ckb": "200.00000000",
+            "capacity_shannons": 20000000000,
+            "outpoint": "0xe08761a358977bb5e7723b8649f490f549fab59e148375135b98b8ac1982f1ab:0",
+            "token_base": 10000000000,
+            "token_cwbtc": "100.00000000"
+          }
+        ],
+        "available_plain_ckb_cells": 1,
+        "available_token_base": 20000000000,
+        "available_token_cells": 3,
+        "available_token_cwbtc": "200.00000000",
+        "batch_candidate_claims": 0,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 0,
+        "in_flight_cells": 0,
+        "in_flight_output_capacity_shannons": 0,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 23363171,
+        "indexer_tip_hash": "0xe043577380b026373c2c99e00a32121d2148596d05d1a994e1c92487abb648ee",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0xcff98f55b31154db8c1201f6bfac2a2b10e8a7b44c77ff13ad00de6a8382c483",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "0",
+        "queued_amount_display": "0.00000000 cWBTC",
+        "queued_claims": 0,
+        "read_at_unix": 1797081138,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "no_queued_claims"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyq2hvgv8qn9d6tfjl8w7ydxwmz6mdgyg53qrz8vnm"
+      }
+    ]
+  },
+  "cwbtc_immediate_retry_http_status": 429,
+  "sender_started_at_unix": 1797081233.61,
+  "proxy_rpc_summary": {
+    "estimate_cycles": {
+      "n": 4,
+      "min_ms": 1756.32,
+      "p50_ms": 3292.82,
+      "max_ms": 4942.89,
+      "mean_ms": 2942.88,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)",
+      "http_errors": 0,
+      "rpc_errors": 0
+    },
+    "get_block_by_number": {
+      "n": 2,
+      "min_ms": 51126.59,
+      "p50_ms": 51126.59,
+      "max_ms": 67720.08,
+      "mean_ms": 59423.33,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)",
+      "http_errors": 0,
+      "rpc_errors": 0
+    },
+    "get_block_hash": {
+      "n": 9,
+      "min_ms": 791.95,
+      "p50_ms": 1490.28,
+      "max_ms": 3243.92,
+      "mean_ms": 1799.34,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)",
+      "http_errors": 0,
+      "rpc_errors": 0
+    },
+    "get_blockchain_info": {
+      "n": 9,
+      "min_ms": 763.11,
+      "p50_ms": 1174.62,
+      "max_ms": 8269.05,
+      "mean_ms": 2103.08,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)",
+      "http_errors": 0,
+      "rpc_errors": 0
+    },
+    "get_live_cell": {
+      "n": 14,
+      "min_ms": 839.42,
+      "p50_ms": 1289.24,
+      "max_ms": 3359.18,
+      "mean_ms": 1483.26,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)",
+      "http_errors": 0,
+      "rpc_errors": 0
+    },
+    "get_transaction": {
+      "n": 32,
+      "min_ms": 837.62,
+      "p50_ms": 1627.44,
+      "max_ms": 5896.03,
+      "mean_ms": 1989.78,
+      "p95_ms": 3922.03,
+      "http_errors": 0,
+      "rpc_errors": 0
+    },
+    "send_transaction": {
+      "n": 3,
+      "min_ms": 807.01,
+      "p50_ms": 962.23,
+      "max_ms": 1362.45,
+      "mean_ms": 1043.9,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)",
+      "http_errors": 0,
+      "rpc_errors": 0
+    }
+  },
+  "proxy_rpc_errors": [],
+  "indexer_rpc_summary": {
+    "get_cells": {
+      "n": 18,
+      "min_ms": 780.38,
+      "p50_ms": 1773.98,
+      "max_ms": 5153.83,
+      "mean_ms": 2220.58,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)",
+      "http_errors": 0,
+      "rpc_errors": 0
+    },
+    "get_indexer_tip": {
+      "n": 9,
+      "min_ms": 854.55,
+      "p50_ms": 1276.25,
+      "max_ms": 3503.73,
+      "mean_ms": 1737.93,
+      "p95_note": "omitted for n<20 (nearest-rank p95 would just equal max)",
+      "http_errors": 0,
+      "rpc_errors": 0
+    }
+  },
+  "indexer_rpc_errors": [],
+  "inventory_after": {
+    "loopback_only": false,
+    "read_only": true,
+    "reports": [
+      {
+        "asset": "ckb",
+        "available_capacity_ckb": "0.00000000",
+        "available_capacity_shannons": 0,
+        "available_cells": [],
+        "available_plain_ckb_cells": 0,
+        "available_token_base": 0,
+        "available_token_cells": 0,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 0,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 0,
+        "in_flight_cells": 0,
+        "in_flight_output_capacity_shannons": 0,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 23363201,
+        "indexer_tip_hash": "0x0c2cc61d4514e772c640f8f1b281f9339be7df5e47c846a13eb0989cd56fb389",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0x52d34bf3185a5253637aa6644c0106de99c1c482773ccf1697067f7510a44b01",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "0",
+        "queued_amount_display": "0 CKB",
+        "queued_claims": 0,
+        "read_at_unix": 1797081435,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "no_queued_claims",
+          "unconfirmed_cells_wait_min_confirmations_and_indexer_tip"
+        ],
+        "unconfirmed_cells": 1,
+        "wallet_address": "ckt1qyqqqu7l88fuwwg5t004hvwjujhtgulx4f3smex7jc"
+      },
+      {
+        "asset": "cwbtc",
+        "available_capacity_ckb": "9999.99895665",
+        "available_capacity_shannons": 999999895665,
+        "available_cells": [
+          {
+            "capacity_ckb": "146.00000000",
+            "capacity_shannons": 14600000000,
+            "outpoint": "0xe5832799a70a4fbd8041f87c1d16890d766c7e965a45420bab2794bffb3a314e:2",
+            "token_base": 0,
+            "token_cwbtc": "0.00000000"
+          },
+          {
+            "capacity_ckb": "9853.99895665",
+            "capacity_shannons": 985399895665,
+            "outpoint": "0xe5832799a70a4fbd8041f87c1d16890d766c7e965a45420bab2794bffb3a314e:3",
+            "token_base": null,
+            "token_cwbtc": null
+          }
+        ],
+        "available_plain_ckb_cells": 1,
+        "available_token_base": 0,
+        "available_token_cells": 1,
+        "available_token_cwbtc": "0.00000000",
+        "batch_candidate_claims": 0,
+        "chain": "ckb_testnet",
+        "in_flight_batches": [],
+        "in_flight_capacity_shannons": 0,
+        "in_flight_capacity_unknown_cells": 0,
+        "in_flight_cells": 0,
+        "in_flight_output_capacity_shannons": 0,
+        "in_flight_token_base": 0,
+        "indexer_tip_block": 23363201,
+        "indexer_tip_hash": "0x0c2cc61d4514e772c640f8f1b281f9339be7df5e47c846a13eb0989cd56fb389",
+        "lagged_spent_cells": 0,
+        "lock_script_hash": "0xcff98f55b31154db8c1201f6bfac2a2b10e8a7b44c77ff13ad00de6a8382c483",
+        "max_fee_ckb": "0.01000000",
+        "max_fee_shannons": 1000000,
+        "max_fundable_queued_claims": 0,
+        "max_recipients": 100,
+        "min_confirmations": 4,
+        "queued_amount_base": "0",
+        "queued_amount_display": "0.00000000 cWBTC",
+        "queued_claims": 0,
+        "read_at_unix": 1797081435,
+        "rejected_batch_count": 0,
+        "rejected_occupied_capacity_shannons": 0,
+        "rejected_occupied_capacity_unknown_cells": 0,
+        "rejected_occupied_cells": 0,
+        "rejected_occupied_token_base": 0,
+        "sender_mode": "pudge-ckb-real",
+        "skipped_cells": 0,
+        "stop_reasons": [
+          "no_queued_claims"
+        ],
+        "unconfirmed_cells": 0,
+        "wallet_address": "ckt1qyq2hvgv8qn9d6tfjl8w7ydxwmz6mdgyg53qrz8vnm"
+      }
+    ]
+  },
+  "onchain_cross_batch_inputs_disjoint": true,
+  "batches": [
+    {
+      "id": 1,
+      "asset": "ckb",
+      "tx_hash": "0x6ccc570c37199788eda534089b0d257ba110c9d0b3dbd4e6a3f33c7421eb38c8",
+      "serialized_tx_bytes": 512,
+      "status": "confirmed",
+      "created_at": 1797081300,
+      "broadcast_at": 1797081304,
+      "confirmed_at": 1797081328,
+      "send_attempts": 1,
+      "rejected_at": null,
+      "rejection_reason": null,
+      "member_count": 1,
+      "members": [
+        {
+          "id": 1,
+          "address": "ckt1qyqqqu7l88fuwwg5t004hvwjujhtgulx4f3smex7jc",
+          "amount_base": 10000,
+          "created_at": 1797081168
+        }
+      ],
+      "created_to_broadcast_s": 4,
+      "broadcast_to_1block_committed_s": 24,
+      "onchain_inputs": [
+        {
+          "tx_hash": "0x35239a9d3b8d298d32f0ab689c9f25f29e747cb02e7537539c9fadcb7c3d6f74",
+          "index": "0x1"
+        },
+        {
+          "tx_hash": "0x586cf4fb478680ac3656963e8d48a0d0da091d89c24363e0ee8cc91575aa8984",
+          "index": "0x0"
+        }
+      ],
+      "conservation": {
+        "input_capacity_shannons": 1999999696976,
+        "output_capacity_shannons": 1999999695464,
+        "fee_shannons": 1512,
+        "input_token_base": 0,
+        "output_token_base": 0,
+        "token_conserved": true,
+        "capacity_conserved": true
+      },
+      "committed_block_hash": "0x4aa706c2b405489b773e6e6c79cf52fd6a28d82b7fe52faf1e6104899b4ef5e3",
+      "committed_block_number": 23363190,
+      "committed_block_timestamp_unix": 1797081324,
+      "cycles": 1649915,
+      "indexer_tip_number": 23363203,
+      "indexer_confirmations_observed": 13
+    },
+    {
+      "id": 2,
+      "asset": "cwbtc",
+      "tx_hash": "0xe5832799a70a4fbd8041f87c1d16890d766c7e965a45420bab2794bffb3a314e",
+      "serialized_tx_bytes": 1186,
+      "status": "confirmed",
+      "created_at": 1797081322,
+      "broadcast_at": 1797081326,
+      "confirmed_at": 1797081364,
+      "send_attempts": 1,
+      "rejected_at": null,
+      "rejection_reason": null,
+      "member_count": 2,
+      "members": [
+        {
+          "id": 3,
+          "address": "ckt1qyqrd6qscvmcj63jhq6arxkwhvv6xzgjsztqhy0ch4",
+          "amount_base": 10000000000,
+          "created_at": 1797081168
+        },
+        {
+          "id": 4,
+          "address": "ckt1qyqrf9wr3v87l0rvnpku6kw20hcrh585smwsdd48l0",
+          "amount_base": 10000000000,
+          "created_at": 1797081233
+        }
+      ],
+      "created_to_broadcast_s": 4,
+      "broadcast_to_1block_committed_s": 38,
+      "onchain_inputs": [
+        {
+          "tx_hash": "0xe08761a358977bb5e7723b8649f490f549fab59e148375135b98b8ac1982f1ab",
+          "index": "0x0"
+        },
+        {
+          "tx_hash": "0x37ae83c4932eb53af0850d9220624738c348e20d3d39f5ee510764fa600b746f",
+          "index": "0x0"
+        },
+        {
+          "tx_hash": "0xf9b8866d906dccb39b03c6b064b393232e5794862e7619b97a9a36e707a44287",
+          "index": "0x2"
+        },
+        {
+          "tx_hash": "0xf9b8866d906dccb39b03c6b064b393232e5794862e7619b97a9a36e707a44287",
+          "index": "0x3"
+        }
+      ],
+      "conservation": {
+        "input_capacity_shannons": 1039999897859,
+        "output_capacity_shannons": 1039999895665,
+        "fee_shannons": 2194,
+        "input_token_base": 20000000000,
+        "output_token_base": 20000000000,
+        "token_conserved": true,
+        "capacity_conserved": true
+      },
+      "committed_block_hash": "0x593dd9579a11380d3bc4e58508c21c6097e187c13c81fe4b704c39ed0b3aa560",
+      "committed_block_number": 23363193,
+      "committed_block_timestamp_unix": 1797081360,
+      "cycles": 1676362,
+      "indexer_tip_number": 23363206,
+      "indexer_confirmations_observed": 13
+    },
+    {
+      "id": 3,
+      "asset": "ckb",
+      "tx_hash": "0x334aa0f165fea9280a5beceb43494b4042551477c8e2743ba970f3eb6bc7d7ad",
+      "serialized_tx_bytes": 512,
+      "status": "confirmed",
+      "created_at": 1797081376,
+      "broadcast_at": 1797081381,
+      "confirmed_at": 1797081433,
+      "send_attempts": 1,
+      "rejected_at": null,
+      "rejection_reason": null,
+      "member_count": 1,
+      "members": [
+        {
+          "id": 2,
+          "address": "ckt1qyqrfxwkcl3gw0renxj7f9kfvmnytnczkq5sk9zntc",
+          "amount_base": 10000,
+          "created_at": 1797081168
+        }
+      ],
+      "created_to_broadcast_s": 5,
+      "broadcast_to_1block_committed_s": 52,
+      "onchain_inputs": [
+        {
+          "tx_hash": "0x6ccc570c37199788eda534089b0d257ba110c9d0b3dbd4e6a3f33c7421eb38c8",
+          "index": "0x1"
+        },
+        {
+          "tx_hash": "0x6ccc570c37199788eda534089b0d257ba110c9d0b3dbd4e6a3f33c7421eb38c8",
+          "index": "0x0"
+        }
+      ],
+      "conservation": {
+        "input_capacity_shannons": 1999999695464,
+        "output_capacity_shannons": 1999999693952,
+        "fee_shannons": 1512,
+        "input_token_base": 0,
+        "output_token_base": 0,
+        "token_conserved": true,
+        "capacity_conserved": true
+      },
+      "committed_block_hash": "0x3b21c36a11f622cc9e6c86fa3920bef052453371db1f85510227680f19c877fe",
+      "committed_block_number": 23363198,
+      "committed_block_timestamp_unix": 1797081428,
+      "cycles": 1659737,
+      "indexer_tip_number": 23363207,
+      "indexer_confirmations_observed": 9
+    }
+  ],
+  "claim_timings": {
+    "1": {
+      "first_broadcast_seen_unix": 1797081302.799,
+      "first_confirmed_seen_unix": 1797081329.913
+    },
+    "2": {
+      "first_broadcast_seen_unix": 1797081378.091,
+      "first_confirmed_seen_unix": 1797081435.295
+    },
+    "3": {
+      "first_broadcast_seen_unix": 1797081323.897,
+      "first_confirmed_seen_unix": 1797081366.057
+    },
+    "4": {
+      "first_broadcast_seen_unix": 1797081323.896,
+      "first_confirmed_seen_unix": 1797081366.057
+    }
+  },
+  "finished_at_utc": "2026-12-12T13:18:05.458459+00:00"
+}

@@ -1,0 +1,997 @@
+{
+  "task": "task_a45e186580",
+  "generated_at_utc": "2026-12-12T12:46:22.644924+00:00",
+  "scope": "loopback 127.0.0.1 only; isolated temp SQLite DBs; synthetic 0600 keys; no real chain/wallet/network-drive",
+  "host": {
+    "os": "macOS-15.7.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "python": "3.9.6",
+    "logical_cpus": 8
+  },
+  "faucet_config": {
+    "sender_poll_ms": 100,
+    "sender_max_recipients": 20,
+    "mock_confirm_ms": 400,
+    "sqlite": "WAL + synchronous=FULL + busy_timeout=5000ms",
+    "quotas": "CKB 300k/address/month (Beijing) + 600k/IP/24h; cWBTC 10min/address + 60s/IP cooldown"
+  },
+  "mock_http": [
+    {
+      "topology": "single",
+      "engine": "local-mock",
+      "concurrency": 25,
+      "http": {
+        "concurrency": 25,
+        "wall_s": 0.052,
+        "http_rps": 480.66,
+        "accepted_rps": 480.66,
+        "counts": {
+          "200_new": 25,
+          "200_deduped": 0,
+          "429_quota": 0,
+          "409_conflict": 0,
+          "5xx": 0,
+          "transport": 0
+        },
+        "submit_latency_ms": {
+          "n": 25,
+          "min": 1.338,
+          "p50": 2.403,
+          "p95": 28.592,
+          "max": 51.025,
+          "mean": 7.538
+        }
+      },
+      "accepted_claims": 25,
+      "pending_after_timeout": 0,
+      "observed_broadcast_lag_from_burst_start_ms": {
+        "n": 25,
+        "min": 126.404,
+        "p50": 129.245,
+        "p95": 195.34,
+        "max": 195.344,
+        "mean": 142.028
+      },
+      "observed_e2e_confirm_from_burst_start_ms": {
+        "n": 25,
+        "min": 630.174,
+        "p50": 636.806,
+        "p95": 702.206,
+        "max": 702.211,
+        "mean": 648.549
+      },
+      "timing_note": "client-observed from before burst start; 50ms poll interval + Python thread scheduling adds up to ~\u00b1100ms quantization",
+      "confirmed_claims_per_s": 35.6,
+      "batch_recipient_counts": [
+        1,
+        20,
+        5
+      ],
+      "invariants": {
+        "duplicate_request_ids": 0,
+        "shared_outpoints": 0,
+        "orphan_members": 0,
+        "claims_by_status": {
+          "confirmed": 26
+        }
+      },
+      "dedup_probe": {
+        "concurrent_retries": 50,
+        "fresh_inserts": 1,
+        "deduped_ok": 49,
+        "conflicting_retry_status": 409,
+        "ok": true
+      },
+      "process_errors": {
+        "faucet-single": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    },
+    {
+      "topology": "single",
+      "engine": "local-mock",
+      "concurrency": 100,
+      "http": {
+        "concurrency": 100,
+        "wall_s": 0.0791,
+        "http_rps": 1264.06,
+        "accepted_rps": 745.8,
+        "counts": {
+          "200_new": 59,
+          "200_deduped": 0,
+          "429_quota": 41,
+          "409_conflict": 0,
+          "5xx": 0,
+          "transport": 0
+        },
+        "submit_latency_ms": {
+          "n": 100,
+          "min": 1.275,
+          "p50": 3.499,
+          "p95": 26.66,
+          "max": 76.247,
+          "mean": 7.021
+        }
+      },
+      "accepted_claims": 59,
+      "pending_after_timeout": 0,
+      "observed_broadcast_lag_from_burst_start_ms": {
+        "n": 59,
+        "min": 84.883,
+        "p50": 156.132,
+        "p95": 296.558,
+        "max": 297.209,
+        "mean": 180.446
+      },
+      "observed_e2e_confirm_from_burst_start_ms": {
+        "n": 59,
+        "min": 546.836,
+        "p50": 708.556,
+        "p95": 787.578,
+        "max": 787.989,
+        "mean": 679.719
+      },
+      "timing_note": "client-observed from before burst start; 50ms poll interval + Python thread scheduling adds up to ~\u00b1100ms quantization",
+      "confirmed_claims_per_s": 74.87,
+      "batch_recipient_counts": [
+        20,
+        20,
+        20
+      ],
+      "invariants": {
+        "duplicate_request_ids": 0,
+        "shared_outpoints": 0,
+        "orphan_members": 0,
+        "claims_by_status": {
+          "confirmed": 60
+        }
+      },
+      "dedup_probe": {
+        "concurrent_retries": 50,
+        "fresh_inserts": 1,
+        "deduped_ok": 49,
+        "conflicting_retry_status": 409,
+        "ok": true
+      },
+      "process_errors": {
+        "faucet-single": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    },
+    {
+      "topology": "single",
+      "engine": "local-mock",
+      "concurrency": 200,
+      "http": {
+        "concurrency": 200,
+        "wall_s": 0.1119,
+        "http_rps": 1787.16,
+        "accepted_rps": 527.21,
+        "counts": {
+          "200_new": 59,
+          "200_deduped": 0,
+          "429_quota": 141,
+          "409_conflict": 0,
+          "5xx": 0,
+          "transport": 0
+        },
+        "submit_latency_ms": {
+          "n": 200,
+          "min": 0.904,
+          "p50": 4.251,
+          "p95": 15.055,
+          "max": 103.201,
+          "mean": 6.615
+        }
+      },
+      "accepted_claims": 59,
+      "pending_after_timeout": 0,
+      "observed_broadcast_lag_from_burst_start_ms": {
+        "n": 59,
+        "min": 117.705,
+        "p50": 183.105,
+        "p95": 252.664,
+        "max": 253.121,
+        "mean": 185.07
+      },
+      "observed_e2e_confirm_from_burst_start_ms": {
+        "n": 59,
+        "min": 580.314,
+        "p50": 667.188,
+        "p95": 809.884,
+        "max": 809.97,
+        "mean": 678.075
+      },
+      "timing_note": "client-observed from before burst start; 50ms poll interval + Python thread scheduling adds up to ~\u00b1100ms quantization",
+      "confirmed_claims_per_s": 72.84,
+      "batch_recipient_counts": [
+        20,
+        20,
+        20
+      ],
+      "invariants": {
+        "duplicate_request_ids": 0,
+        "shared_outpoints": 0,
+        "orphan_members": 0,
+        "claims_by_status": {
+          "confirmed": 60
+        }
+      },
+      "dedup_probe": {
+        "concurrent_retries": 50,
+        "fresh_inserts": 1,
+        "deduped_ok": 49,
+        "conflicting_retry_status": 409,
+        "ok": true
+      },
+      "process_errors": {
+        "faucet-single": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    },
+    {
+      "topology": "dual-intake",
+      "engine": "local-mock",
+      "concurrency": 25,
+      "http": {
+        "concurrency": 25,
+        "wall_s": 0.1127,
+        "http_rps": 221.9,
+        "accepted_rps": 221.9,
+        "counts": {
+          "200_new": 25,
+          "200_deduped": 0,
+          "429_quota": 0,
+          "409_conflict": 0,
+          "5xx": 0,
+          "transport": 0
+        },
+        "submit_latency_ms": {
+          "n": 25,
+          "min": 1.216,
+          "p50": 6.716,
+          "p95": 80.429,
+          "max": 109.445,
+          "mean": 21.539
+        }
+      },
+      "accepted_claims": 25,
+      "pending_after_timeout": 0,
+      "observed_broadcast_lag_from_burst_start_ms": {
+        "n": 25,
+        "min": 118.169,
+        "p50": 118.188,
+        "p95": 179.284,
+        "max": 179.564,
+        "mean": 137.707
+      },
+      "observed_e2e_confirm_from_burst_start_ms": {
+        "n": 25,
+        "min": 540.237,
+        "p50": 545.243,
+        "p95": 547.452,
+        "max": 547.511,
+        "mean": 544.618
+      },
+      "timing_note": "client-observed from before burst start; 50ms poll interval + Python thread scheduling adds up to ~\u00b1100ms quantization",
+      "confirmed_claims_per_s": 45.66,
+      "batch_recipient_counts": [
+        18,
+        8
+      ],
+      "invariants": {
+        "duplicate_request_ids": 0,
+        "shared_outpoints": 0,
+        "orphan_members": 0,
+        "claims_by_status": {
+          "confirmed": 26
+        }
+      },
+      "dedup_probe": {
+        "concurrent_retries": 50,
+        "fresh_inserts": 1,
+        "deduped_ok": 49,
+        "conflicting_retry_status": 409,
+        "ok": true
+      },
+      "process_errors": {
+        "intake-a": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "intake-b": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "sender": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    },
+    {
+      "topology": "dual-intake",
+      "engine": "local-mock",
+      "concurrency": 100,
+      "http": {
+        "concurrency": 100,
+        "wall_s": 0.1854,
+        "http_rps": 539.44,
+        "accepted_rps": 318.27,
+        "counts": {
+          "200_new": 59,
+          "200_deduped": 0,
+          "429_quota": 41,
+          "409_conflict": 0,
+          "5xx": 0,
+          "transport": 0
+        },
+        "submit_latency_ms": {
+          "n": 100,
+          "min": 1.11,
+          "p50": 4.001,
+          "p95": 71.21,
+          "max": 177.821,
+          "mean": 12.747
+        }
+      },
+      "accepted_claims": 59,
+      "pending_after_timeout": 0,
+      "observed_broadcast_lag_from_burst_start_ms": {
+        "n": 59,
+        "min": 195.378,
+        "p50": 200.987,
+        "p95": 274.171,
+        "max": 274.863,
+        "mean": 223.765
+      },
+      "observed_e2e_confirm_from_burst_start_ms": {
+        "n": 59,
+        "min": 605.745,
+        "p50": 692.778,
+        "p95": 770.531,
+        "max": 770.965,
+        "mean": 691.89
+      },
+      "timing_note": "client-observed from before burst start; 50ms poll interval + Python thread scheduling adds up to ~\u00b1100ms quantization",
+      "confirmed_claims_per_s": 76.53,
+      "batch_recipient_counts": [
+        20,
+        20,
+        20
+      ],
+      "invariants": {
+        "duplicate_request_ids": 0,
+        "shared_outpoints": 0,
+        "orphan_members": 0,
+        "claims_by_status": {
+          "confirmed": 60
+        }
+      },
+      "dedup_probe": {
+        "concurrent_retries": 50,
+        "fresh_inserts": 1,
+        "deduped_ok": 49,
+        "conflicting_retry_status": 409,
+        "ok": true
+      },
+      "process_errors": {
+        "intake-a": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "intake-b": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "sender": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    },
+    {
+      "topology": "dual-intake",
+      "engine": "local-mock",
+      "concurrency": 200,
+      "http": {
+        "concurrency": 200,
+        "wall_s": 0.1765,
+        "http_rps": 1132.92,
+        "accepted_rps": 334.21,
+        "counts": {
+          "200_new": 59,
+          "200_deduped": 0,
+          "429_quota": 141,
+          "409_conflict": 0,
+          "5xx": 0,
+          "transport": 0
+        },
+        "submit_latency_ms": {
+          "n": 200,
+          "min": 0.939,
+          "p50": 6.179,
+          "p95": 70.78,
+          "max": 168.592,
+          "mean": 16.352
+        }
+      },
+      "accepted_claims": 59,
+      "pending_after_timeout": 0,
+      "observed_broadcast_lag_from_burst_start_ms": {
+        "n": 59,
+        "min": 183.712,
+        "p50": 190.481,
+        "p95": 330.943,
+        "max": 331.696,
+        "mean": 242.144
+      },
+      "observed_e2e_confirm_from_burst_start_ms": {
+        "n": 59,
+        "min": 586.319,
+        "p50": 750.092,
+        "p95": 830.597,
+        "max": 831.063,
+        "mean": 737.906
+      },
+      "timing_note": "client-observed from before burst start; 50ms poll interval + Python thread scheduling adds up to ~\u00b1100ms quantization",
+      "confirmed_claims_per_s": 70.99,
+      "batch_recipient_counts": [
+        1,
+        20,
+        20,
+        19
+      ],
+      "invariants": {
+        "duplicate_request_ids": 0,
+        "shared_outpoints": 0,
+        "orphan_members": 0,
+        "claims_by_status": {
+          "confirmed": 60
+        }
+      },
+      "dedup_probe": {
+        "concurrent_retries": 50,
+        "fresh_inserts": 1,
+        "deduped_ok": 49,
+        "conflicting_retry_status": 409,
+        "ok": true
+      },
+      "process_errors": {
+        "intake-a": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "intake-b": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "sender": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    }
+  ],
+  "cold_start_empty_db_race": [
+    {
+      "trial": 1,
+      "exit_codes": [
+        -15,
+        -15
+      ],
+      "logs": {
+        "cold-a": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "cold-b": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "exit_codes": [
+        -15,
+        -15
+      ],
+      "logs": {
+        "cold-a": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "cold-b": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    },
+    {
+      "trial": 3,
+      "exit_codes": [
+        -15,
+        1
+      ],
+      "logs": {
+        "cold-a": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "cold-b": {
+          "sqlite_busy": 1,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": [
+            "Error: Database(SqliteError { code: 5, message: \"database is locked\" })"
+          ]
+        }
+      }
+    },
+    {
+      "trial": 4,
+      "exit_codes": [
+        -15,
+        1
+      ],
+      "logs": {
+        "cold-a": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "cold-b": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": [
+            "Error: Migrate(ExecuteMigration(Database(SqliteError { code: 1, message: \"duplicate column name: batch_id\" }), 2))"
+          ]
+        }
+      }
+    },
+    {
+      "trial": 5,
+      "exit_codes": [
+        -15,
+        1
+      ],
+      "logs": {
+        "cold-a": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "cold-b": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": [
+            "Error: Migrate(Execute(Database(SqliteError { code: 1555, message: \"UNIQUE constraint failed: _sqlx_migrations.version\" })))"
+          ]
+        }
+      }
+    }
+  ],
+  "stub_real_engine": [
+    {
+      "topology": "single",
+      "engine": "real-pudge-engine-on-loopback-stub",
+      "ckb_concurrency": 60,
+      "ckb_submit_wall_s": 0.1843,
+      "ckb_http_counts": {
+        "200_new": 60,
+        "200_deduped": 0,
+        "429_quota": 0,
+        "409_conflict": 0,
+        "5xx": 0,
+        "transport": 0
+      },
+      "ckb_submit_latency_ms": {
+        "n": 60,
+        "min": 6.099,
+        "p50": 7.623,
+        "p95": 84.35,
+        "max": 180.488,
+        "mean": 19.817
+      },
+      "cwbtc_http_accepted": 200,
+      "cwbtc_immediate_retry_status": 429,
+      "total_accepted_claims": 61,
+      "pending_after_timeout": 0,
+      "batch_recipient_counts": [
+        20,
+        20,
+        20,
+        5,
+        20
+      ],
+      "time_to_all_broadcast_s": 0.321,
+      "broadcast_to_confirm_ms": {
+        "n": 61,
+        "min": 2116.957,
+        "p50": 2234.704,
+        "p95": 2242.742,
+        "max": 2245.796,
+        "mean": 2199.096
+      },
+      "enqueue_to_confirm_ms": {
+        "n": 61,
+        "min": 2420.693,
+        "p50": 2433.716,
+        "p95": 2439.77,
+        "max": 2440.071,
+        "mean": 2432.377
+      },
+      "stub_send_calls": 5,
+      "db_batch_count": 5,
+      "duplicate_send_calls_same_hash": 0,
+      "cross_batch_inputs_disjoint_stub": true,
+      "stub_rpc_calls_pre_confirm": {
+        "estimate_cycles": 7,
+        "get_block_by_number": 1,
+        "get_block_hash": 7,
+        "get_blockchain_info": 7,
+        "get_cells": 5,
+        "get_indexer_tip": 5,
+        "get_live_cell": 235,
+        "get_transaction": 6,
+        "send_transaction": 5
+      },
+      "stub_rpc_calls_final": {
+        "estimate_cycles": 7,
+        "get_block_by_number": 1,
+        "get_block_hash": 7,
+        "get_blockchain_info": 7,
+        "get_cells": 5,
+        "get_indexer_tip": 5,
+        "get_live_cell": 235,
+        "get_transaction": 111,
+        "send_transaction": 5
+      },
+      "fee_and_token_conservation_ok": true,
+      "invariants": {
+        "duplicate_request_ids": 0,
+        "shared_outpoints": 0,
+        "orphan_members": 0,
+        "claims_by_status": {
+          "confirmed": 85
+        }
+      },
+      "process_errors": {
+        "pudge_stub": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "faucet-single": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    },
+    {
+      "topology": "dual-intake",
+      "engine": "real-pudge-engine-on-loopback-stub",
+      "ckb_concurrency": 60,
+      "ckb_submit_wall_s": 0.1495,
+      "ckb_http_counts": {
+        "200_new": 60,
+        "200_deduped": 0,
+        "429_quota": 0,
+        "409_conflict": 0,
+        "5xx": 0,
+        "transport": 0
+      },
+      "ckb_submit_latency_ms": {
+        "n": 60,
+        "min": 2.03,
+        "p50": 7.582,
+        "p95": 77.212,
+        "max": 140.464,
+        "mean": 22.162
+      },
+      "cwbtc_http_accepted": 200,
+      "cwbtc_immediate_retry_status": 429,
+      "total_accepted_claims": 61,
+      "pending_after_timeout": 0,
+      "batch_recipient_counts": [
+        20,
+        20,
+        20,
+        5,
+        20
+      ],
+      "time_to_all_broadcast_s": 0.2944,
+      "broadcast_to_confirm_ms": {
+        "n": 61,
+        "min": 2116.018,
+        "p50": 2179.159,
+        "p95": 2244.422,
+        "max": 2248.175,
+        "mean": 2180.924
+      },
+      "enqueue_to_confirm_ms": {
+        "n": 61,
+        "min": 2394.712,
+        "p50": 2405.884,
+        "p95": 2412.534,
+        "max": 2412.903,
+        "mean": 2405.318
+      },
+      "stub_send_calls": 5,
+      "db_batch_count": 5,
+      "duplicate_send_calls_same_hash": 0,
+      "cross_batch_inputs_disjoint_stub": true,
+      "stub_rpc_calls_pre_confirm": {
+        "estimate_cycles": 7,
+        "get_block_by_number": 3,
+        "get_block_hash": 11,
+        "get_blockchain_info": 11,
+        "get_cells": 5,
+        "get_indexer_tip": 5,
+        "get_live_cell": 235,
+        "get_transaction": 6,
+        "send_transaction": 5
+      },
+      "stub_rpc_calls_final": {
+        "estimate_cycles": 7,
+        "get_block_by_number": 3,
+        "get_block_hash": 11,
+        "get_blockchain_info": 11,
+        "get_cells": 5,
+        "get_indexer_tip": 5,
+        "get_live_cell": 235,
+        "get_transaction": 111,
+        "send_transaction": 5
+      },
+      "fee_and_token_conservation_ok": true,
+      "invariants": {
+        "duplicate_request_ids": 0,
+        "shared_outpoints": 0,
+        "orphan_members": 0,
+        "claims_by_status": {
+          "confirmed": 85
+        }
+      },
+      "process_errors": {
+        "pudge_stub": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "intake-a": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "intake-b": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "sender": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    },
+    {
+      "topology": "dual-sender",
+      "engine": "real-pudge-engine-on-loopback-stub",
+      "ckb_concurrency": 60,
+      "ckb_submit_wall_s": 0.136,
+      "ckb_http_counts": {
+        "200_new": 60,
+        "200_deduped": 0,
+        "429_quota": 0,
+        "409_conflict": 0,
+        "5xx": 0,
+        "transport": 0
+      },
+      "ckb_submit_latency_ms": {
+        "n": 60,
+        "min": 2.035,
+        "p50": 13.217,
+        "p95": 73.328,
+        "max": 133.47,
+        "mean": 20.816
+      },
+      "cwbtc_http_accepted": 200,
+      "cwbtc_immediate_retry_status": 429,
+      "total_accepted_claims": 61,
+      "pending_after_timeout": 0,
+      "batch_recipient_counts": [
+        20,
+        20,
+        20,
+        5,
+        20
+      ],
+      "time_to_all_broadcast_s": 0.2037,
+      "broadcast_to_confirm_ms": {
+        "n": 61,
+        "min": 2115.424,
+        "p50": 2169.189,
+        "p95": 2175.389,
+        "max": 2177.256,
+        "mean": 2152.997
+      },
+      "enqueue_to_confirm_ms": {
+        "n": 61,
+        "min": 2303.428,
+        "p50": 2315.251,
+        "p95": 2322.192,
+        "max": 2322.604,
+        "mean": 2314.681
+      },
+      "stub_send_calls": 5,
+      "db_batch_count": 5,
+      "duplicate_send_calls_same_hash": 0,
+      "cross_batch_inputs_disjoint_stub": true,
+      "stub_rpc_calls_pre_confirm": {
+        "estimate_cycles": 7,
+        "get_block_by_number": 2,
+        "get_block_hash": 9,
+        "get_blockchain_info": 9,
+        "get_cells": 5,
+        "get_indexer_tip": 5,
+        "get_live_cell": 235,
+        "get_transaction": 11,
+        "send_transaction": 5
+      },
+      "stub_rpc_calls_final": {
+        "estimate_cycles": 7,
+        "get_block_by_number": 2,
+        "get_block_hash": 9,
+        "get_blockchain_info": 9,
+        "get_cells": 5,
+        "get_indexer_tip": 5,
+        "get_live_cell": 235,
+        "get_transaction": 216,
+        "send_transaction": 5
+      },
+      "fee_and_token_conservation_ok": true,
+      "invariants": {
+        "duplicate_request_ids": 0,
+        "shared_outpoints": 0,
+        "orphan_members": 0,
+        "claims_by_status": {
+          "confirmed": 85
+        }
+      },
+      "process_errors": {
+        "pudge_stub": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "sender-a": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        },
+        "sender-b": {
+          "sqlite_busy": 0,
+          "tick_errors": 0,
+          "internal_errors": 0,
+          "error_lines": []
+        }
+      }
+    }
+  ],
+  "dual_sender_contention": {
+    "topology": "dual-sender-contention",
+    "poll_ms": 10,
+    "max_recipients": 10,
+    "seeded_claims": 200,
+    "db_batch_count": 20,
+    "stub_send_calls": 20,
+    "duplicate_send_calls_same_hash": 0,
+    "cross_batch_inputs_disjoint_stub": true,
+    "broadcast_wall_s": 0.2066,
+    "stub_rpc_calls_at_broadcast": {
+      "estimate_cycles": 31,
+      "get_block_by_number": 2,
+      "get_block_hash": 24,
+      "get_blockchain_info": 24,
+      "get_cells": 31,
+      "get_indexer_tip": 31,
+      "get_live_cell": 516,
+      "get_transaction": 455,
+      "send_transaction": 20
+    },
+    "stub_rpc_calls_final": {
+      "estimate_cycles": 31,
+      "get_block_by_number": 2,
+      "get_block_hash": 24,
+      "get_blockchain_info": 24,
+      "get_cells": 31,
+      "get_indexer_tip": 31,
+      "get_live_cell": 516,
+      "get_transaction": 493,
+      "send_transaction": 20
+    },
+    "invariants": {
+      "duplicate_request_ids": 0,
+      "shared_outpoints": 0,
+      "orphan_members": 0,
+      "claims_by_status": {
+        "confirmed": 200
+      }
+    },
+    "process_errors": {
+      "pudge_stub": {
+        "sqlite_busy": 0,
+        "tick_errors": 0,
+        "internal_errors": 0,
+        "error_lines": []
+      },
+      "sender-a": {
+        "sqlite_busy": 0,
+        "tick_errors": 0,
+        "internal_errors": 0,
+        "error_lines": []
+      },
+      "sender-b": {
+        "sqlite_busy": 0,
+        "tick_errors": 0,
+        "internal_errors": 0,
+        "error_lines": []
+      }
+    }
+  }
+}

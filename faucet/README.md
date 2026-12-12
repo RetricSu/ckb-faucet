@@ -296,7 +296,9 @@ cargo test
 
 ```sh
 cd faucet
-cargo test --offline --locked             # 全部 64 项（含新增 5 项配置/env 测试）
+cargo test --offline --locked             # 全部 70 项（含新增 5 项配置/env 测试与 4 项多实例并发边界测试）
+cargo test --offline --locked --test concurrency  # 双接单共享 SQLite 去重/限额、同库双发送器无重复批次/占用、超时原字节重播
+bash scripts/bench-throughput.sh --evidence-out ../evidence/rerun-local.json  # 回环 HTTP 25/100/200 并发 + stub 双资产多实例压测
 cargo test --offline --locked --test pudge_cwbtc                # cWBTC 实模式离线 10 项（代币找零/多输入/容量不足/前缀选批/占用跳过/钱包隔离/独立费上限/双资产接单/重启重播/索引滞后）
 cargo test --test pudge_cwbtc restart_after_send_timeout  # 真实 cWBTC 引擎 + 本地 stub RPC：超时且查无后重启原库重播
 cargo test --test pudge_cwbtc lagging_index  # 索引滞后时在途（broadcast/batched）批次不复用代币与普通 CKB 输入
