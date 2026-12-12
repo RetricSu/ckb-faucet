@@ -232,8 +232,9 @@ cargo test
 
 ```sh
 cd faucet
-cargo test                                   # 全部 57 项（含原生 CKB 实模式 18 项、cWBTC 实模式离线 8 项、既有套件）
-cargo test --test pudge_cwbtc                # cWBTC 实模式离线 8 项（代币找零/多输入/容量不足/前缀选批/占用跳过/钱包隔离/独立费上限/双资产接单）
+cargo test                                   # 全部 58 项（含原生 CKB 实模式 18 项、cWBTC 实模式离线 9 项、既有套件）
+cargo test --test pudge_cwbtc                # cWBTC 实模式离线 9 项（代币找零/多输入/容量不足/前缀选批/占用跳过/钱包隔离/独立费上限/双资产接单/重启重播）
+cargo test --test pudge_cwbtc restart_after_send_timeout  # 真实 cWBTC 引擎 + 本地 stub RPC：超时且查无后重启原库重播
 cargo test --test sender                     # 发送器 10 项
 cargo test --test sender restart_recovers    # 窗口 1：批次写入后未发送就中止
 cargo test --test sender node_accepted       # 窗口 2：节点已接受但响应断掉
@@ -244,8 +245,9 @@ cargo test --test sender definite_rejection  # 拒绝 / 输入冲突终态
 
 ## 给下一单的扩展点
 
-- 发送器恢复已覆盖重启重播与拒绝/冲突终态；仍属本地模拟（无真实签名、真实节点）。
-  备份恢复核对、输入冲突后的库存再投放、监控面板属后续任务。
+- 发送器恢复已覆盖重启重播与拒绝/冲突终态；真实 cWBTC 引擎另在本地 loopback stub RPC
+  下覆盖「首次发送超时且节点查无 → 关闭重开同一 SQLite → 退避后按原字节/原哈希重播 → 确认」。
+  真实节点验证、备份恢复核对、输入冲突后的库存再投放、监控面板属后续任务。
 - `GET /api/claims/{id}` 的 `batch_status` 区分 `batched`（已持久未广播）与
   `broadcast`/`confirmed`，供前端展示等待组批/已广播/已上链。
 - `pending_claims()`（`src/lib.rs`）仍是取件入口视图；`request_id` 幂等语义在发送器重试时

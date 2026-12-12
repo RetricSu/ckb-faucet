@@ -6,16 +6,22 @@
 //!   * insufficient CKB capacity and insufficient token balance -> stay queued;
 //!   * occupied outpoints skipped (token + plain CKB cells) against SQLite;
 //!   * CKB / cWBTC hot-wallet isolation and recipient / fee / tamper checks;
-//!   * dual-asset real intake + `/api/config` + existing real CKB data query.
+//!   * dual-asset real intake + `/api/config` + existing real CKB data query;
+//!   * restart recovery (architecture §6–§7): real cWBTC batch persisted,
+//!     first `send_transaction` times out and the node then reports not
+//!     found -> reopening the same SQLite file replays the exact persisted
+//!     bytes/hash after backoff and confirms under the original hash.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use ckb_sdk::constants::SIGHASH_TYPE_HASH;
@@ -28,13 +34,14 @@ use ckb_types::{
 };
 use faucet::address::{LockScript, SIGHASH_CODE_HASH};
 use faucet::engine::TxEngine;
-use faucet::pudge::{PudgeConfig, PudgeError, CKB_SHANNONS};
+use faucet::pudge::{PudgeConfig, PudgeError, PudgeNode, CKB_SHANNONS};
 use faucet::pudge_cwbtc::{
     build_signed_cwbtc_tx, cwbtc_cell_dep, cwbtc_recipient_outputs, cwbtc_type_script,
     pudge_address_of_lock, select_cwbtc_prefix, token_amount, validate_cwbtc_tx,
     verify_hot_wallet_signature, PudgeRealEngine, RECIPIENT_CAPACITY_SHANNONS,
 };
 use faucet::routes::router;
+use faucet::sender::{Sender, SenderConfig};
 use faucet::{
     connect, ClaimRow, FaucetState, QuotaConfig, ServiceMode, SENDER_MODE_MOCK,
     SENDER_MODE_PUDGE_REAL, CWBTC_CLAIM_BASE,
@@ -424,6 +431,24 @@ struct StubPudge {
     chain: String,
     genesis: String,
     cells: Arc<Mutex<Vec<LiveCell>>>,
+    send_gate: Option<Arc<StubSendGate>>,
+}
+
+/// Scriptable loopback broadcast/status state for the restart-recovery
+/// regression: records every `send_transaction` payload, fails the first
+/// send with HTTP 504 (upstream timeout; node keeps no record of the tx),
+/// and later reports the replayed hash as committed.
+#[derive(Default)]
+struct StubSendGate {
+    sent_params: Mutex<Vec<Value>>,
+    timeout_next_send: AtomicBool,
+    committed: AtomicBool,
+}
+
+impl StubSendGate {
+    fn sent_params(&self) -> Vec<Value> {
+        self.sent_params.lock().unwrap().clone()
+    }
 }
 
 fn write_key_file(dir: &std::path::Path, name: &str, sk: &SecretKey) -> PathBuf {
@@ -499,9 +524,23 @@ fn stub_genesis_block() -> Value {
 }
 
 async fn stub_rpc_server(stub: StubPudge) -> (String, tokio::task::JoinHandle<()>) {
-    async fn handler(State(stub): State<StubPudge>, Json(req): Json<Value>) -> Json<Value> {
+    async fn handler(State(stub): State<StubPudge>, Json(req): Json<Value>) -> axum::response::Response {
         let method = req["method"].as_str().unwrap_or("");
         let params = req["params"].as_array().cloned().unwrap_or_default();
+        if method == "send_transaction" {
+            if let Some(gate) = &stub.send_gate {
+                gate.sent_params.lock().unwrap().push(req["params"].clone());
+                if gate.timeout_next_send.swap(false, Ordering::SeqCst) {
+                    // Upstream node timeout behind the RPC endpoint: no JSON-RPC
+                    // result reaches the sender, and the node never saw the tx.
+                    return (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "stub upstream send_transaction timeout",
+                    )
+                        .into_response();
+                }
+            }
+        }
         let result = match method {
             "get_blockchain_info" => json!({
                 "chain": stub.chain, "alerts": [], "difficulty": "0x1", "epoch": "0x1",
@@ -555,9 +594,40 @@ async fn stub_rpc_server(stub: StubPudge) -> (String, tokio::task::JoinHandle<()
                 }
             }
             "estimate_cycles" => json!({"cycles": "0x19639f"}), // 1,663,103 cycles -> weight ~283B
+            "send_transaction" => {
+                json!(sent_tx_hash(&Value::Array(params.clone())))
+            }
+            "get_transaction" => {
+                let requested: ckb_types::H256 = serde_json::from_value(params[0].clone()).unwrap();
+                let committed = stub.send_gate.as_ref().is_some_and(|gate| {
+                    gate.committed.load(Ordering::SeqCst)
+                        && gate.sent_params.lock().unwrap().last().is_some_and(|p| {
+                            sent_tx_hash(p)
+                                == format!("0x{}", hex::encode(requested.as_bytes()))
+                        })
+                });
+                if committed {
+                    serde_json::to_value(ckb_jsonrpc_types::TransactionWithStatusResponse {
+                        transaction: None,
+                        cycles: None,
+                        time_added_to_pool: None,
+                        tx_status: ckb_jsonrpc_types::TxStatus::committed(
+                            0x100u64.into(),
+                            ckb_types::H256::from([0x22u8; 32]),
+                            0u32.into(),
+                        ),
+                        fee: None,
+                        min_replace_fee: None,
+                    })
+                    .unwrap()
+                } else {
+                    // Definitively not in mempool or chain.
+                    Value::Null
+                }
+            }
             other => json!({"error": format!("unexpected {other}")}),
         };
-        Json(json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": result}))
+        Json(json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": result})).into_response()
     }
     let app = Router::new().route("/", post(handler)).with_state(stub);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -591,6 +661,7 @@ async fn dual_engine_wallet_isolation_and_occupied_skip() {
         chain: "ckb_testnet".into(),
         genesis: faucet::pudge::PUDGE_GENESIS_HASH.into(),
         cells: Arc::new(Mutex::new(cells)),
+        send_gate: None,
     })
     .await;
 
@@ -726,6 +797,7 @@ async fn dual_engine_independent_cwbtc_fee_cap() {
         chain: "ckb_testnet".into(),
         genesis: faucet::pudge::PUDGE_GENESIS_HASH.into(),
         cells: Arc::new(Mutex::new(cells)),
+        send_gate: None,
     }).await;
     let engine = tokio::task::spawn_blocking({
         let url = url.0.clone();
@@ -763,11 +835,15 @@ async fn dual_engine_independent_cwbtc_fee_cap() {
 // ---------------------------------------------------------------------------
 
 async fn post_claim(app: &Router, body: Value) -> (StatusCode, Value) {
+    post_claim_from(app, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)), body).await
+}
+
+async fn post_claim_from(app: &Router, ip: IpAddr, body: Value) -> (StatusCode, Value) {
     let req = Request::builder()
         .method("POST")
         .uri("/api/claims")
         .header("content-type", "application/json")
-        .extension(ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)), 0)))
+        .extension(ConnectInfo(SocketAddr::new(ip, 0)))
         .body(Body::from(body.to_string()))
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -847,4 +923,287 @@ async fn dual_real_intake_config_and_existing_ckb_query() {
     let err = faucet::claim_sender_mode(&state.pool, SENDER_MODE_MOCK).await.unwrap_err();
     assert!(err.to_string().contains("conflict"));
     std::fs::remove_file(&db).ok();
+}
+
+// ---------------------------------------------------------------------------
+// 8. Restart recovery with the REAL cWBTC engine + PudgeNode (architecture §6–§7)
+// ---------------------------------------------------------------------------
+
+async fn real_state(db: &str, clock: Arc<AtomicI64>) -> Arc<FaucetState> {
+    let state = Arc::new(FaucetState {
+        pool: connect(db).await.unwrap(),
+        now: {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        },
+        quotas: QuotaConfig::default(),
+        mode: ServiceMode::PudgeReal,
+        cwbtc_real: true,
+    });
+    faucet::claim_sender_mode(&state.pool, SENDER_MODE_PUDGE_REAL)
+        .await
+        .unwrap();
+    state
+}
+
+async fn connect_dual_engine(url: &str, ckb_key: PathBuf, cwbtc_key: PathBuf) -> Arc<PudgeRealEngine> {
+    let url = url.to_string();
+    Arc::new(
+        tokio::task::spawn_blocking(move || {
+            let ckb_cfg = PudgeConfig {
+                rpc: url.clone(), indexer: url.clone(), secrets_path: ckb_key,
+                ..Default::default()
+            };
+            let cw_cfg = PudgeConfig {
+                rpc: url.clone(), indexer: url, secrets_path: cwbtc_key,
+                ..Default::default()
+            };
+            PudgeRealEngine::connect(&ckb_cfg, Some(&cw_cfg))
+        })
+        .await
+        .unwrap()
+        .unwrap(),
+    )
+}
+
+fn recovery_sender_cfg() -> SenderConfig {
+    SenderConfig {
+        max_recipients: 100,
+        poll_interval: Duration::from_millis(50),
+        confirm_after: Duration::ZERO,
+        replay_base: Duration::from_secs(30),
+        replay_max: Duration::from_secs(300),
+    }
+}
+
+/// Decode the `send_transaction` JSON params captured by the loopback stub
+/// back into raw molecule bytes so the replay can be compared bit-for-bit
+/// with the persisted signed cWBTC transaction.
+fn sent_tx_bytes(params: &Value) -> Vec<u8> {
+    let json_tx: ckb_jsonrpc_types::Transaction =
+        serde_json::from_value(params[0].clone()).unwrap();
+    let packed: ckb_types::packed::Transaction = json_tx.into();
+    packed.into_view().data().as_bytes().to_vec()
+}
+
+fn sent_tx_hash(params: &Value) -> String {
+    let json_tx: ckb_jsonrpc_types::Transaction =
+        serde_json::from_value(params[0].clone()).unwrap();
+    let packed: ckb_types::packed::Transaction = json_tx.into();
+    format!("0x{}", hex::encode(packed.into_view().hash().as_slice()))
+}
+
+/// Single fault scenario over loopback JSON-RPC only: a real signed Pudge
+/// cWBTC batch is persisted, its first `send_transaction` times out (HTTP
+/// 504), and the node subsequently reports the hash as NOT FOUND. After a
+/// sender restart reopening the SAME SQLite file, recovery must respect the
+/// replay backoff, resend the exact persisted bytes/hash once due, keep
+/// batch membership and input occupancy intact without a duplicate batch,
+/// and confirm the claims under the original hash once the node commits.
+#[tokio::test]
+async fn restart_after_send_timeout_replays_persisted_cwbtc_tx() {
+    let dir = std::env::temp_dir().join(format!(
+        "faucet-cwbtc-replay-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ckb_key_path = write_key_file(&dir, "ckb.json", &key(0x41));
+    let cwbtc_key_path = write_key_file(&dir, "cwbtc.json", &key(0x42));
+    let cwbtc_lock = lock_of(0x42);
+
+    // Two 100-cWBTC cells (exact cover) + one plain CKB capacity/fee cell.
+    let cells = vec![
+        live_cell(1, &cwbtc_lock, Some(cwbtc_type_script()), 200, Some(TOKEN_100)),
+        live_cell(2, &cwbtc_lock, Some(cwbtc_type_script()), 200, Some(TOKEN_100)),
+        live_cell(3, &cwbtc_lock, None, 10_000, None),
+    ];
+    let gate = Arc::new(StubSendGate {
+        sent_params: Mutex::new(Vec::new()),
+        timeout_next_send: AtomicBool::new(true),
+        committed: AtomicBool::new(false),
+    });
+    let (url, server) = stub_rpc_server(StubPudge {
+        chain: "ckb_testnet".into(),
+        genesis: faucet::pudge::PUDGE_GENESIS_HASH.into(),
+        cells: Arc::new(Mutex::new(cells)),
+        send_gate: Some(gate.clone()),
+    })
+    .await;
+    let node = Arc::new(PudgeNode::from_rpc(url.clone()));
+
+    let db = temp_db("cwbtc-restart-replay");
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state1 = real_state(&db, clock.clone()).await;
+    let app1 = router(state1.clone());
+    let mut claim_ids = Vec::new();
+    for (i, tag) in [0x61u8, 0x62u8].into_iter().enumerate() {
+        let (status, body) = post_claim_from(
+            &app1,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20 + i as u8)),
+            json!({
+                "asset": "cwbtc",
+                "address": LockScript::short_address(&[tag; 20]),
+                "amount": 100,
+                "request_id": format!("replay-cw-{i}"),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        claim_ids.push(body["id"].as_i64().unwrap());
+    }
+
+    // Process 1: real SDK build + sign, persist before broadcast, then the
+    // first send_transaction times out on the loopback stub.
+    let engine1 = connect_dual_engine(&url, ckb_key_path.clone(), cwbtc_key_path.clone()).await;
+    let sender1 = Sender::new(
+        state1.clone(),
+        node.clone(),
+        engine1,
+        recovery_sender_cfg(),
+    );
+    let r1 = sender1.tick().await.unwrap();
+    assert_eq!(r1.batches_created, 1);
+    assert_eq!(r1.batches_broadcast, 0, "timed-out send is not a broadcast");
+    assert_eq!(gate.sent_params().len(), 1, "first send reached the stub");
+
+    let (tx_hash0, tx_hex0, status0): (String, Vec<u8>, String) = sqlx::query_as(
+        "SELECT tx_hash, tx_hex, status FROM batches WHERE id = 1",
+    )
+    .fetch_one(&state1.pool)
+    .await
+    .unwrap();
+    assert_eq!(status0, "batched");
+    let attempts0: i64 = sqlx::query_scalar("SELECT send_attempts FROM batches WHERE id = 1")
+        .fetch_one(&state1.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts0, 1);
+    let members0: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, status, batch_id FROM claims ORDER BY id",
+    )
+    .fetch_all(&state1.pool)
+    .await
+    .unwrap();
+    let occupancies0: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT tx_hash, output_index FROM input_occupancies ORDER BY tx_hash, output_index",
+    )
+    .fetch_all(&state1.pool)
+    .await
+    .unwrap();
+    assert_eq!(members0.len(), 2);
+    assert_eq!(occupancies0.len(), 3);
+    assert_eq!(sent_tx_bytes(&gate.sent_params()[0]), tx_hex0);
+
+    // --- restart: close the pool, reopen the SAME SQLite file, and build a
+    // fresh real engine + sender against the stub node (which still has no
+    // record of the timed-out transaction).
+    drop(sender1);
+    drop(app1);
+    state1.pool.close().await;
+    drop(state1);
+
+    let state2 = real_state(&db, clock.clone()).await;
+    let app2 = router(state2.clone());
+    let engine2 = connect_dual_engine(&url, ckb_key_path, cwbtc_key_path).await;
+    let sender2 = Sender::new(
+        state2.clone(),
+        node.clone(),
+        engine2,
+        recovery_sender_cfg(),
+    );
+
+    // Inside the backoff window: definite NOT FOUND must NOT trigger an
+    // immediate resend; persisted bytes, members and occupancy stay intact.
+    let r2 = sender2.tick().await.unwrap();
+    assert_eq!(r2.replays, 0);
+    assert_eq!(r2.batches_created, 0);
+    assert_eq!(gate.sent_params().len(), 1, "no short-poll resubmit");
+    let (hash1, hex1, status1): (String, Vec<u8>, String) = sqlx::query_as(
+        "SELECT tx_hash, tx_hex, status FROM batches WHERE id = 1",
+    )
+    .fetch_one(&state2.pool)
+    .await
+    .unwrap();
+    assert_eq!((hash1, hex1, status1), (tx_hash0.clone(), tx_hex0.clone(), "batched".into()));
+
+    // Advance past replay_base (30s): the exact persisted signed transaction
+    // is replayed and adopted as broadcast.
+    clock.store(T0 + 30, Ordering::SeqCst);
+    let r3 = sender2.tick().await.unwrap();
+    assert_eq!(r3.replays, 1);
+    assert_eq!(r3.batches_created, 0);
+    assert_eq!(r3.batches_broadcast, 1);
+    let sent = gate.sent_params();
+    assert_eq!(sent.len(), 2, "exactly one replay after the first timeout");
+    assert_eq!(sent_tx_bytes(&sent[0]), tx_hex0);
+    assert_eq!(sent_tx_bytes(&sent[1]), tx_hex0, "replayed full tx bytes identical");
+    assert_eq!(sent[0], sent[1], "identical JSON-RPC transaction payload + hash");
+
+    // Node confirms the hash: claims converge to confirmed under the
+    // original hash, with no second batch and unchanged input occupancy.
+    gate.committed.store(true, Ordering::SeqCst);
+    let r4 = sender2.tick().await.unwrap();
+    assert_eq!(r4.batches_confirmed, 1);
+    assert_eq!(r4.batches_created, 0);
+    assert_eq!(gate.sent_params().len(), 2, "no further sends after confirmation");
+
+    let batch_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM batches")
+        .fetch_one(&state2.pool)
+        .await
+        .unwrap();
+    assert_eq!(batch_count, 1, "never regrouped into a duplicate batch");
+    let (hash2, hex2, status2, attempts2): (String, Vec<u8>, String, i64) = sqlx::query_as(
+        "SELECT tx_hash, tx_hex, status, send_attempts FROM batches WHERE id = 1",
+    )
+    .fetch_one(&state2.pool)
+    .await
+    .unwrap();
+    assert_eq!(status2, "confirmed");
+    assert_eq!(hash2, tx_hash0, "original hash preserved");
+    assert_eq!(hex2, tx_hex0, "original signed bytes preserved");
+    assert_eq!(attempts2, 2);
+
+    let members2: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, status, batch_id FROM claims ORDER BY id",
+    )
+    .fetch_all(&state2.pool)
+    .await
+    .unwrap();
+    assert_eq!(members2.len(), members0.len());
+    for (member, (id0, _, batch0)) in members2.iter().zip(&members0) {
+        assert_eq!(member.0, *id0);
+        assert_eq!(member.1, "confirmed");
+        assert_eq!(member.2, *batch0);
+    }
+    let occupancies2: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT tx_hash, output_index FROM input_occupancies ORDER BY tx_hash, output_index",
+    )
+    .fetch_all(&state2.pool)
+    .await
+    .unwrap();
+    assert_eq!(occupancies2, occupancies0, "input occupancy unchanged");
+
+    for (claim_id, tag) in claim_ids.iter().zip([0x61u8, 0x62u8]) {
+        let req = Request::builder()
+            .uri(format!("/api/claims/{claim_id}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app2.clone().oneshot(req).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "confirmed", "recipient {tag:#x}");
+        assert_eq!(body["batch_status"], "confirmed");
+        assert_eq!(body["tx_hash"], tx_hash0, "claim still linked to original hash");
+    }
+
+    drop(sender2);
+    drop(app2);
+    state2.pool.close().await;
+    std::fs::remove_file(&db).ok();
+    std::fs::remove_dir_all(&dir).ok();
+    server.abort();
 }

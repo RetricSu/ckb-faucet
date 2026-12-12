@@ -22,13 +22,13 @@
 ## 3. 离线验证
 
 ```sh
-cargo test --manifest-path faucet/Cargo.toml --locked
-# 57 passed: 11 lib + 10 intake + 18 pudge (CKB 回归) + 8 pudge_cwbtc + 10 sender
+cargo test --offline --locked --manifest-path faucet/Cargo.toml
+# 58 passed: 11 lib + 10 intake + 18 pudge (CKB 回归) + 9 pudge_cwbtc + 10 sender
 cd faucet/tests-browser && npm ci && npm run check:mock
 # page-check.js (56 断言：51 项基础含 Home/End 键盘回归 + 仅 CKB 实模式 5 项) + async-check.js (32 断言) 全部 PASS
 ```
 
-`faucet/tests/pudge_cwbtc.rs` 8 项离线测试（不访问外部网络，含本地脚本化 Pudge JSON-RPC）：
+`faucet/tests/pudge_cwbtc.rs` 9 项离线测试（不访问外部网络，含本地脚本化 Pudge JSON-RPC）：
 
 1. `token_change_single_input`：单 150 cWBTC 输入支付 100 cWBTC，50 cWBTC 代币找零 @146 CKB + 普通 CKB 找零，签名可恢复专用钱包公钥哈希；
 2. `multi_token_inputs_merge_and_exact_cover`：50+80+100 三枚小额代币输入合并支付两笔 100 cWBTC（找零 30 cWBTC），以及 100+100 精确覆盖（0 cWBTC 找零）；
@@ -37,7 +37,8 @@ cd faucet/tests-browser && npm ci && npm run check:mock
 5. `dual_engine_wallet_isolation_and_occupied_skip`：同密钥文件作 CKB+cWBTC 钱包拒绝启动；已占用代币与 CKB outpoint 跳过，最终输入精确等于未占用的专用钱包 cell；
 6. `cwbtc_prefix_selection_and_duplicate_recipient_outputs`：可负担前缀选批（3 笔排队、200 cWBTC 库存只组 2 笔）与同收款人输出严格 1-to-1 校验；
 7. `dual_engine_independent_cwbtc_fee_cap`：CKB 与 cWBTC 独立手续费上限分别生效；
-8. `dual_real_intake_config_and_existing_ckb_query`：双资产实模式接单、`/api/config` 资产列表、既有已确认 CKB 申请查询与 mock 混库拒绝。
+8. `dual_real_intake_config_and_existing_ckb_query`：双资产实模式接单、`/api/config` 资产列表、既有已确认 CKB 申请查询与 mock 混库拒绝；
+9. `restart_after_send_timeout_replays_persisted_cwbtc_tx`（architecture §6–§7）：真实 `PudgeRealEngine` / `PudgeCwbtcEngine` + `PudgeNode` 接本地 loopback stub RPC，2 笔 100 cWBTC 组批（2 枚代币输入 + 1 枚普通 CKB 输入）签名落库后首次 `send_transaction` 返回 504 超时且节点查无；关闭重开同一 SQLite 并重建发送器后，退避期内不重发，退避后重播与存库逐位一致的完整交易及原哈希，成员与 3 条输入占用不变、无重复批次，节点确认后申请仍关联原哈希并 `confirmed`。
 
 > 离线测试曾捕获 SDK `InputIterator::clone` 在自定义 collector 未去重时重复产出同一代币 cell 的问题，已在 `VerifiedCellCollector` 中按 `apply_changes` 去重修复。
 
@@ -97,3 +98,10 @@ cd faucet/tests-browser && npm ci && npm run check:mock
 集成最新本地 `main`（`28935bd`，含 Tab Home/End 键盘焦点回归）后，方向键循环、Home/End 跳首末可用 Tab、焦点与 `aria-selected` 一致及地址输入保留全部保留；合并后复跑 `npm run check:mock`（88 项断言）与 `cargo test --locked`（57 项）全部通过。
 
 评审另记录的后续优化项（非本轮阻断）：候选 cell 逐枚 `get_live_cell` 的 RPC 放大可随库存规模优化；SDK `estimate_tx_size=128KB` 仅用于 `check_balance`，最终费用由实际无签名体积与节点 cycles 决定，不影响实发。
+
+## 7. 重启重播离线回归与复核收敛（architecture §6–§7）
+
+- **回归场景**：`restart_after_send_timeout_replays_persisted_cwbtc_tx`（`faucet/tests/pudge_cwbtc.rs`）。真实 `PudgeRealEngine` / `PudgeCwbtcEngine` + `PudgeNode` 接 `127.0.0.1` loopback stub RPC，测试生成 0600 密钥 + 临时隔离 SQLite；2 笔 100 cWBTC 组批签名落库后，首次 `send_transaction` 返回 HTTP 504 超时且节点查无（`get_transaction = null`）。关闭连接池重启发送器并重开同一 SQLite 后：退避期内不重发；退避后重播完整交易与哈希逐位等于存库记录；成员与 3 条输入占用不变、无重复批次；节点确认后申请仍关联原哈希并 `confirmed`。
+- **检查结果**：`cargo test --offline --locked --manifest-path faucet/Cargo.toml --test pudge_cwbtc`（9 项通过）、`cargo clippy --offline --locked --manifest-path faucet/Cargo.toml --test pudge_cwbtc`（0 警告）、`cargo test --offline --locked --manifest-path faucet/Cargo.toml`（58 项全部通过）。未复现生产代码缺陷，未修改 `src/`。
+- **独立只读复核收敛（Pi `kimi-coding/kimi-for-coding`，Sentinel）**：首轮无阻断/高/中危项，给出 3 项低危可选建议；已采纳 2 项（stub `get_transaction` 按请求哈希与最近重播交易哈希比对一致才返回 committed；成员 `zip` 前补长度相等断言），第 3 项（HTTP 504 纯文本经 SDK 解析错误映射 `Unclear`，与网关超时同变体）保持现状，终审 **Pass**。
+- **剩余风险**：仅覆盖本地 loopback stub 与单故障窗口，未验证真实节点传输超时、多批次并发在途恢复及真实 Pudge 广播（需另行授权）。
