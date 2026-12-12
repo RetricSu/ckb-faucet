@@ -1,8 +1,9 @@
-/* 领取页浏览器验证 — 基础行为套件（43 项断言）
+/* 领取页浏览器验证 — 基础行为套件（51 项断言）
  *
  * 覆盖：页面加载、默认 CKB Tab、?asset=cwbtc 深链、双资产金额展示、客户端
  * 基本检查、CKB 提交到 mock confirmed、模拟哈希可复制且无链上链接、429 展示、
- * Tab 键盘操作、切换保留地址、URL 更新、刷新经 hash 恢复、同参数复用申请 ID、
+ * Tab 键盘操作（方向键 / End / Home、焦点与 aria-selected 一致）、切换保留地址、
+ * URL 更新、刷新经 hash 恢复、同参数复用申请 ID、
  * 改参数开新申请、窄屏 375px 无横向滚动、焦点可见、320px/414px 下长 Pudge
  * 地址与完整交易哈希的显示/复制/逐元素无横向溢出/键盘焦点可见回归。
  *
@@ -109,10 +110,38 @@ const ok = (name, cond, extra = "") => {
   const errText = await page.locator("#error").textContent();
   ok("429 quota message shown", errText.includes("429"), errText.slice(0, 60));
 
-  // 7. 键盘操作 Tab：聚焦 CKB tab，ArrowRight 切到 cWBTC
-  await page.click("#tab-ckb", { force: true });
+  // 7. 键盘操作 Tab：方向键 / End / Home 切换，焦点、aria-selected 与 roving tabindex
+  // 一致，地址输入保留，URL 同步更新
+  const tabFocusState = () => page.evaluate(() => ({
+    active: document.activeElement.id,
+    selected: [...document.querySelectorAll('[role="tab"]')]
+      .filter((t) => t.getAttribute("aria-selected") === "true").map((t) => t.id),
+    tabbable: [...document.querySelectorAll('[role="tab"]')]
+      .filter((t) => t.tabIndex === 0).map((t) => t.id),
+  }));
+  const onSelectedTab = async (id) => {
+    const s = await tabFocusState();
+    return s.active === id && s.selected.join() === id && s.tabbable.join() === id;
+  };
+
+  await page.click("#tab-ckb");
   await page.locator("#tab-ckb").press("ArrowRight");
-  ok("arrow key switches tab", (await page.locator("#tab-cwbtc").getAttribute("aria-selected")) === "true");
+  ok("arrow key switches tab", await onSelectedTab("tab-cwbtc"));
+  await page.locator("#tab-cwbtc").press("ArrowLeft");
+  ok("ArrowLeft returns to first tab", await onSelectedTab("tab-ckb"));
+
+  await page.locator("#tab-ckb").press("End");
+  ok("End jumps to last tab", await onSelectedTab("tab-cwbtc"));
+  ok("End preserves address", (await page.inputValue("#address")) === ADDR);
+  ok("End updates URL to cwbtc", page.url().includes("asset=cwbtc"));
+
+  await page.locator("#tab-cwbtc").press("Home");
+  ok("Home jumps to first tab", await onSelectedTab("tab-ckb"));
+  ok("Home preserves address", (await page.inputValue("#address")) === ADDR);
+  ok("Home updates URL to CKB", !page.url().includes("asset="));
+
+  await page.keyboard.press("Tab");
+  ok("Tab from selected tab enters address", (await tabFocusState()).active === "address");
 
   // 8. 刷新恢复：URL hash 指向 CKB 申请
   await page.goto(claimUrl);
