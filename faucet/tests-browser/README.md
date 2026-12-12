@@ -18,7 +18,7 @@ npm run check:mock  # 一键复跑：自动构建 faucet，顺序跑完两套件
 也可以手动单跑某一套件：
 
 ```sh
-# 套件 1：基础行为（43 项断言，含 320px/414px 长地址与完整哈希窄屏回归）。前置：全新 db + arm 一笔 cWBTC 冷却：
+# 套件 1：基础行为（51 项断言，含 Tab Home/End 键盘焦点、320px/414px 长地址与完整哈希窄屏回归）。前置：全新 db + arm 一笔 cWBTC 冷却：
 rm -f /tmp/faucet-check.db*
 cargo run -- --db /tmp/faucet-check.db --addr 127.0.0.1:3210 \
   --sender-poll-ms 300 --sender-confirm-ms 600
