@@ -12,3 +12,4 @@ CKB Pudge 测试网水龙头的重构项目。目标是在 `faucet.nervos.org` �
 - **真实 Pudge cWBTC（`--real-ckb --real-cwbtc`）**：独立 0600 密钥文件 + 与 CKB 不同的专用 Pudge 热钱包，复用 ckb-sdk 5.1.0 `SudtTransactionBuilder` 与既有持久化/广播/对账状态机；已完成一笔双收款各 100 cWBTC 的真实链上发放与封闭库页面验证（[验证报告](docs/verification-faucet-cwbtc.md)、[试发证据](evidence/task-56da5fadf6-real-cwbtc-batch.json)）。
 - **链上验证工具（`verify/` 与根 crate）**：原生 CKB 两批互不重叠输入背靠背广播并上链（[验证报告](docs/pudge-native-ckb-batch-verification.md)）；cWBTC 多收款转账验证（[验证报告](docs/verification-cwbtc.md)）。
 - **高峰吞吐与多实例并发边界实测（`task_a45e186580`）**：同库多接单 + 单发送器基线、同库双发送器受控探索（保留单发送器约束）、空库迁移竞态与真实 Pudge 双资产小样本确认延迟，详见 [实测报告](docs/pudge-concurrency-throughput-benchmark.md)。
+- **只读库存盘点与人工补仓运维**：值班人员直接执行入口见 [双资产人工补仓值班 Runbook](docs/dual-asset-replenishment-runbook.md)（三缺口区分、授权签名/广播、补后恢复与停手路径）；字段口径、选币公式与演练证据见 [库存盘点与人工补仓操作稿](docs/inventory-and-manual-replenishment.md)。

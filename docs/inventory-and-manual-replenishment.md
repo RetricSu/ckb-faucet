@@ -3,6 +3,10 @@
 任务：`task_8c8b1323b6`。依据：已合入本地 `main` 的预发布准备（容器构建 / `FAUCET_*` 配置 / loopback stub）与 `docs/architecture.md` §5「批量发放与输入库存」。
 脱敏证据：[`../evidence/task-8c8b1323b6-inventory-replenishment.json`](../evidence/task-8c8b1323b6-inventory-replenishment.json)。
 
+> **值班入口**：值班人员直接执行的速查清单、三缺口对照、Compose 盘点与授权恢复步骤见
+> [`dual-asset-replenishment-runbook.md`](dual-asset-replenishment-runbook.md)（含三缺口独立隔离演练记录
+> [`../evidence/task-1f520198ea-oncall-three-gaps-drill.json`](../evidence/task-1f520198ea-oncall-three-gaps-drill.json)）；本文保留权威选币口径、实现边界与首轮全链路证据，避免双份说明漂移。
+
 **范围与红线**：仅交付只读盘点口径、人工补仓操作稿与本地隔离演练工具；不建设生产库存 HTTP 接口、不做自动补仓、不接真实链、不动真实钱包或资产、不广播任何真实转账（实际转账签名与广播留待后续明确授权）、不部署、不切流、不推远程、不改生产权限、不变更 Context。旧站兼容、UI、备份恢复、故障处置均不在本单范围。
 
 ## 1. 交付物与改动边界
