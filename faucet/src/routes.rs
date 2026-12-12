@@ -225,7 +225,7 @@ mod tests {
             pool,
             now: Arc::new(|| 0),
             quotas: crate::QuotaConfig::default(),
-            mode: crate::ServiceMode::Mock,
+            mode: crate::ServiceMode::PudgeReal,
             cwbtc_real: false,
         });
         let app = router(state.clone());

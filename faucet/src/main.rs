@@ -1,66 +1,82 @@
-//! Local faucet server: intake API + sender (local mock by default, or the
-//! explicit real Pudge CKB mode).
+//! Faucet server: real Pudge intake API + batch sender.
 //!
-//! Usage (local mock, default):
-//!   faucet [--db PATH] [--addr HOST:PORT]
-//!          [--no-sender] [--sender-max-recipients N] [--sender-poll-ms N]
-//!          [--sender-confirm-ms N] [--mock-seed S]
-//!          [--mock-ckb-inputs N] [--mock-cwbtc-inputs N]
-//! Defaults: --db faucet.db --addr 127.0.0.1:3000, sender ENABLED with a
-//! deterministic mock RPC (no real node/wallet/funds). Pass `--no-sender`
-//! to keep intake-only mode (queued claims are never batched or "sent").
-//!
-//! Configuration precedence: CLI flags > `FAUCET_*` env vars > defaults
-//! (see `faucet::config` and `faucet/README.md`).
-//!
-//! Real Pudge CKB mode (explicit opt-in, CKB claims only):
-//!   faucet --real-ckb --db PATH (dedicated, non-mock database)
+//! Standard / release builds (default, `--features` empty) ONLY run real
+//! Pudge mode — there is no mock fallback:
+//!   faucet --db PATH (dedicated, non-mock database)
 //!          --pudge-secrets PATH        (JSON key file, chmod 600, gitignored)
+//!          [--real-cwbtc --pudge-cwbtc-secrets PATH]  (dual-asset mode)
+//!          [--addr HOST:PORT] [--no-sender]
 //!          [--pudge-rpc URL]           (default https://testnet.ckb.dev)
 //!          [--pudge-indexer URL]       (default https://testnet.ckb.dev/indexer)
 //!          [--pudge-max-fee-ckb X]     (default 0.01)
 //!          [--pudge-confirmations N]   (default 4)
 //!
-//! Adding real Pudge cWBTC (requires --real-ckb and a SEPARATE cWBTC wallet):
-//!   faucet --real-ckb --real-cwbtc --db PATH \
-//!          --pudge-secrets CKB_JSON --pudge-cwbtc-secrets CWBTC_JSON
+//! `--real-ckb` / `FAUCET_REAL_CKB=true` is still accepted for compatibility
+//! with existing runbooks; omitting it no longer selects a mock sender.
+//! Missing `--db`, missing key files, a legacy mock database or a non-Pudge
+//! node refuses startup with a non-zero exit.
+//!
+//! Configuration precedence: CLI flags > `FAUCET_*` env vars > defaults
+//! (see `faucet::config` and `faucet/README.md`).
+//!
 //! Real mode gates the RPC to Pudge by chain name AND genesis hash before
 //! construction and again before every broadcast, sends only confirmed live
 //! cells of the configured hot wallet(s), and never touches an asset that
 //! is not enabled (intake rejects disabled assets with 503).
+//!
+//! Local simulation (`--features local-mock` only) keeps the legacy default
+//! mock sender, `--mock-*` flags and `FAUCET_MOCK_*` env vars for offline
+//! tests and page regression; it is never compiled into release images.
 
 use std::sync::Arc;
 
-use faucet::config::{FaucetConfig, USAGE};
+use faucet::config::{usage, FaucetConfig};
+#[cfg(feature = "local-mock")]
 use faucet::mock_engine::{seed_mock_inputs, MockEngine};
 use faucet::pudge::PudgeNode;
 use faucet::pudge_cwbtc::PudgeRealEngine;
 use faucet::routes::router;
-use faucet::sender::{LocalNode, Sender};
+#[cfg(feature = "local-mock")]
+use faucet::sender::LocalNode;
+use faucet::sender::Sender;
+#[cfg(feature = "local-mock")]
+use faucet::SENDER_MODE_MOCK;
 use faucet::{
-    claim_sender_mode, FaucetState, QuotaConfig, ServiceMode, SENDER_MODE_MOCK,
-    SENDER_MODE_PUDGE_REAL,
+    claim_sender_mode, FaucetState, QuotaConfig, ServiceMode, SENDER_MODE_PUDGE_REAL,
 };
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("faucet startup error: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let resolved = FaucetConfig::from_args_and_env(std::env::args().skip(1).collect())?;
     if resolved.help {
-        println!("{USAGE}");
+        println!("{}", usage());
         return Ok(());
     }
     let db = &resolved.db;
     let addr = &resolved.addr;
     let sender_on = resolved.sender_on;
     let mut cfg = resolved.sender.clone();
+    #[cfg(feature = "local-mock")]
     let seed = &resolved.mock_seed;
+    #[cfg(feature = "local-mock")]
     let ckb_inputs = resolved.mock_ckb_inputs;
+    #[cfg(feature = "local-mock")]
     let cwbtc_inputs = resolved.mock_cwbtc_inputs;
     let real_ckb = resolved.real_ckb;
     let real_cwbtc = resolved.real_cwbtc;
     let pudge = &resolved.pudge;
     let cwbtc_pudge = resolved.cwbtc_pudge_config();
 
+    #[cfg(not(feature = "local-mock"))]
+    let mode = ServiceMode::PudgeReal;
+    #[cfg(feature = "local-mock")]
     let mode = if real_ckb {
         ServiceMode::PudgeReal
     } else {
@@ -124,22 +140,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     } else if sender_on {
-        claim_sender_mode(&state.pool, SENDER_MODE_MOCK).await?;
-        seed_mock_inputs(&state, &seed, ckb_inputs, cwbtc_inputs).await?;
-        let node = Arc::new(LocalNode::new(cfg.confirm_after));
-        let sender = Arc::new(Sender::new(
-            state.clone(),
-            node,
-            Arc::new(MockEngine::new()),
-            cfg.clone(),
-        ));
-        tokio::spawn(async move { sender.run().await });
-        println!(
-            "faucet mock sender enabled (max {}/batch, poll {:?}, confirm after {:?}, \
-             seed {seed:?}, ckb inputs {ckb_inputs}, cwbtc inputs {cwbtc_inputs})",
-            cfg.max_recipients, cfg.poll_interval, cfg.confirm_after
-        );
+        #[cfg(not(feature = "local-mock"))]
+        unreachable!("standard build always sets real_ckb = true");
+        #[cfg(feature = "local-mock")]
+        {
+            claim_sender_mode(&state.pool, SENDER_MODE_MOCK).await?;
+            seed_mock_inputs(&state, seed, ckb_inputs, cwbtc_inputs).await?;
+            let node = Arc::new(LocalNode::new(cfg.confirm_after));
+            let sender = Arc::new(Sender::new(
+                state.clone(),
+                node,
+                Arc::new(MockEngine::new()),
+                cfg.clone(),
+            ));
+            tokio::spawn(async move { sender.run().await });
+            println!(
+                "faucet mock sender enabled (max {}/batch, poll {:?}, confirm after {:?}, \
+                 seed {seed:?}, ckb inputs {ckb_inputs}, cwbtc inputs {cwbtc_inputs})",
+                cfg.max_recipients, cfg.poll_interval, cfg.confirm_after
+            );
+        }
     } else {
+        #[cfg(not(feature = "local-mock"))]
+        unreachable!("standard build always sets real_ckb = true");
+        #[cfg(feature = "local-mock")]
         println!(
             "faucet sender DISABLED (--no-sender): intake-only mode ({})",
             mode.as_str()

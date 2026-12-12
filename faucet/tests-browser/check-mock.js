@@ -164,7 +164,7 @@ async function startServer(dbPath, extraArgs) {
 }
 
 async function main() {
-  const build = spawnSync("cargo", ["build", "--manifest-path", path.join(FAUCET_DIR, "Cargo.toml")], {
+  const build = spawnSync("cargo", ["build", "--features", "local-mock", "--manifest-path", path.join(FAUCET_DIR, "Cargo.toml")], {
     stdio: "inherit",
   });
   if (build.error) throw build.error;

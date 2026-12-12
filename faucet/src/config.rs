@@ -22,8 +22,11 @@ pub struct FaucetConfig {
     pub sender: SenderConfig,
     /// True when `--sender-poll-ms` or `FAUCET_SENDER_POLL_MS` was explicitly set.
     pub poll_explicit: bool,
+    #[cfg(feature = "local-mock")]
     pub mock_seed: String,
+    #[cfg(feature = "local-mock")]
     pub mock_ckb_inputs: u32,
+    #[cfg(feature = "local-mock")]
     pub mock_cwbtc_inputs: u32,
     pub real_ckb: bool,
     pub real_cwbtc: bool,
@@ -69,9 +72,24 @@ impl FaucetConfig {
             sender_on: !parse_bool("FAUCET_NO_SENDER")?.unwrap_or(false),
             sender: SenderConfig::default(),
             poll_explicit: false,
+            #[cfg(feature = "local-mock")]
             mock_seed: get("FAUCET_MOCK_SEED").unwrap_or_else(|| "faucet-local-demo".into()),
+            #[cfg(feature = "local-mock")]
             mock_ckb_inputs: 8,
+            #[cfg(feature = "local-mock")]
             mock_cwbtc_inputs: 8,
+            // Standard/release builds ONLY run real Pudge mode; an explicit
+            // FAUCET_REAL_CKB=false fails closed instead of falling back to mock.
+            #[cfg(not(feature = "local-mock"))]
+            real_ckb: {
+                if parse_bool("FAUCET_REAL_CKB")? == Some(false) {
+                    return Err(
+                        "FAUCET_REAL_CKB=false is not supported in this build: the production binary only runs real Pudge mode (rebuild with --features local-mock for local simulation)".into(),
+                    );
+                }
+                true
+            },
+            #[cfg(feature = "local-mock")]
             real_ckb: parse_bool("FAUCET_REAL_CKB")?.unwrap_or(false),
             real_cwbtc: parse_bool("FAUCET_REAL_CWBTC")?.unwrap_or(false),
             pudge: PudgeConfig::default(),
@@ -81,6 +99,20 @@ impl FaucetConfig {
             help: false,
         };
 
+        #[cfg(not(feature = "local-mock"))]
+        for name in [
+            "FAUCET_MOCK_SEED",
+            "FAUCET_MOCK_CKB_INPUTS",
+            "FAUCET_MOCK_CWBTC_INPUTS",
+            "FAUCET_SENDER_CONFIRM_MS",
+        ] {
+            if get(name).is_some() {
+                return Err(format!(
+                    "{name} is only available in local-mock builds (--features local-mock)"
+                ));
+            }
+        }
+
         if let Some(v) = get("FAUCET_SENDER_MAX_RECIPIENTS") {
             cfg.sender.max_recipients = parse("FAUCET_SENDER_MAX_RECIPIENTS", &v)? as usize;
         }
@@ -88,13 +120,16 @@ impl FaucetConfig {
             cfg.sender.poll_interval = Duration::from_millis(parse("FAUCET_SENDER_POLL_MS", &v)?);
             cfg.poll_explicit = true;
         }
+        #[cfg(feature = "local-mock")]
         if let Some(v) = get("FAUCET_SENDER_CONFIRM_MS") {
             cfg.sender.confirm_after = Duration::from_millis(parse("FAUCET_SENDER_CONFIRM_MS", &v)?);
         }
+        #[cfg(feature = "local-mock")]
         if let Some(v) = get("FAUCET_MOCK_CKB_INPUTS") {
             cfg.mock_ckb_inputs = u32::try_from(parse("FAUCET_MOCK_CKB_INPUTS", &v)?)
                 .map_err(|_| format!("FAUCET_MOCK_CKB_INPUTS out of u32 range: {v:?}"))?;
         }
+        #[cfg(feature = "local-mock")]
         if let Some(v) = get("FAUCET_MOCK_CWBTC_INPUTS") {
             cfg.mock_cwbtc_inputs = u32::try_from(parse("FAUCET_MOCK_CWBTC_INPUTS", &v)?)
                 .map_err(|_| format!("FAUCET_MOCK_CWBTC_INPUTS out of u32 range: {v:?}"))?;
@@ -139,17 +174,39 @@ impl FaucetConfig {
                     cfg.poll_explicit = true;
                 }
                 "--sender-confirm-ms" => {
-                    let v = value("--sender-confirm-ms")?;
-                    cfg.sender.confirm_after = Duration::from_millis(v.parse::<u64>().map_err(|_| format!("invalid integer for --sender-confirm-ms: {v:?}"))?);
+                    #[cfg(not(feature = "local-mock"))]
+                    return Err("--sender-confirm-ms is only available in local-mock builds (--features local-mock)".into());
+                    #[cfg(feature = "local-mock")]
+                    {
+                        let v = value("--sender-confirm-ms")?;
+                        cfg.sender.confirm_after = Duration::from_millis(v.parse::<u64>().map_err(|_| format!("invalid integer for --sender-confirm-ms: {v:?}"))?);
+                    }
                 }
-                "--mock-seed" => cfg.mock_seed = value("--mock-seed")?,
+                "--mock-seed" => {
+                    #[cfg(not(feature = "local-mock"))]
+                    return Err("--mock-seed is only available in local-mock builds (--features local-mock)".into());
+                    #[cfg(feature = "local-mock")]
+                    {
+                        cfg.mock_seed = value("--mock-seed")?;
+                    }
+                }
                 "--mock-ckb-inputs" => {
-                    let v = value("--mock-ckb-inputs")?;
-                    cfg.mock_ckb_inputs = v.parse::<u32>().map_err(|_| format!("invalid integer for --mock-ckb-inputs: {v:?}"))?;
+                    #[cfg(not(feature = "local-mock"))]
+                    return Err("--mock-ckb-inputs is only available in local-mock builds (--features local-mock)".into());
+                    #[cfg(feature = "local-mock")]
+                    {
+                        let v = value("--mock-ckb-inputs")?;
+                        cfg.mock_ckb_inputs = v.parse::<u32>().map_err(|_| format!("invalid integer for --mock-ckb-inputs: {v:?}"))?;
+                    }
                 }
                 "--mock-cwbtc-inputs" => {
-                    let v = value("--mock-cwbtc-inputs")?;
-                    cfg.mock_cwbtc_inputs = v.parse::<u32>().map_err(|_| format!("invalid integer for --mock-cwbtc-inputs: {v:?}"))?;
+                    #[cfg(not(feature = "local-mock"))]
+                    return Err("--mock-cwbtc-inputs is only available in local-mock builds (--features local-mock)".into());
+                    #[cfg(feature = "local-mock")]
+                    {
+                        let v = value("--mock-cwbtc-inputs")?;
+                        cfg.mock_cwbtc_inputs = v.parse::<u32>().map_err(|_| format!("invalid integer for --mock-cwbtc-inputs: {v:?}"))?;
+                    }
                 }
                 "--real-ckb" => cfg.real_ckb = true,
                 "--real-cwbtc" => cfg.real_cwbtc = true,
@@ -200,12 +257,9 @@ impl FaucetConfig {
         if self.real_cwbtc && !self.real_ckb {
             return Err("--real-cwbtc / FAUCET_REAL_CWBTC requires --real-ckb / FAUCET_REAL_CKB (real Pudge mode)".into());
         }
-        if self.pudge_cwbtc_secrets.is_some() && !self.real_cwbtc {
-            return Err("--pudge-cwbtc-secrets / FAUCET_PUDGE_CWBTC_SECRETS requires --real-cwbtc".into());
-        }
-        if self.pudge_cwbtc_max_fee_shannons.is_some() && !self.real_cwbtc {
-            return Err("--pudge-cwbtc-max-fee-ckb / FAUCET_PUDGE_CWBTC_MAX_FEE_CKB requires --real-cwbtc".into());
-        }
+        // Unused cWBTC key path / fee cap (e.g. passed by compose.yaml while
+        // FAUCET_REAL_CWBTC=false) are ignored until real cWBTC is enabled;
+        // enabling --real-cwbtc without a key path is still rejected below.
         if self.real_cwbtc && self.pudge_cwbtc_secrets.is_none() {
             return Err("real Pudge cWBTC mode requires an explicit --pudge-cwbtc-secrets PATH or FAUCET_PUDGE_CWBTC_SECRETS (0600, gitignored)".into());
         }
@@ -253,25 +307,42 @@ pub fn parse_ckb(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("CKB amount out of range {s:?}"))
 }
 
+/// Render `--help` for the compiled feature set. Standard builds only list
+/// the real Pudge entry points; `local-mock` builds append the simulation flags.
+pub fn usage() -> String {
+    #[cfg(feature = "local-mock")]
+    return format!("{USAGE}{MOCK_USAGE}");
+    #[cfg(not(feature = "local-mock"))]
+    USAGE.to_string()
+}
+
 pub const USAGE: &str = "\
-Usage: faucet [--db PATH] [--addr HOST:PORT] [--no-sender] \
-[--sender-max-recipients N] [--sender-poll-ms N] [--sender-confirm-ms N] \
-[--mock-seed S] [--mock-ckb-inputs N] [--mock-cwbtc-inputs N]\n\
-Real Pudge CKB mode: --real-ckb --db PATH --pudge-secrets PATH \
+Usage (real Pudge CKB-only): faucet --db PATH --pudge-secrets PATH \
+[--addr HOST:PORT] [--no-sender] \
 [--pudge-rpc URL] [--pudge-indexer URL] [--pudge-max-fee-ckb X] \
-[--pudge-confirmations N]\n\
-Real Pudge CKB + cWBTC mode: --real-ckb --real-cwbtc --db PATH \
+[--pudge-confirmations N] [--sender-max-recipients N] [--sender-poll-ms N]\n\
+Real Pudge CKB + cWBTC:     faucet --real-cwbtc --db PATH \
 --pudge-secrets PATH --pudge-cwbtc-secrets PATH \
 [--pudge-cwbtc-max-fee-ckb X]\n\
+Standard/release builds run real Pudge mode only: an explicit --db / FAUCET_DB \
+and 0600 --pudge-secrets / FAUCET_PUDGE_SECRETS are always required.\n\
 Every flag also accepts a FAUCET_* environment variable (CLI flags win):\n\
   FAUCET_DB, FAUCET_ADDR, FAUCET_NO_SENDER,\n\
-  FAUCET_SENDER_MAX_RECIPIENTS, FAUCET_SENDER_POLL_MS, FAUCET_SENDER_CONFIRM_MS,\n\
-  FAUCET_MOCK_SEED, FAUCET_MOCK_CKB_INPUTS, FAUCET_MOCK_CWBTC_INPUTS,\n\
-  FAUCET_REAL_CKB, FAUCET_REAL_CWBTC, FAUCET_PUDGE_SECRETS,\n\
-  FAUCET_PUDGE_CWBTC_SECRETS, FAUCET_PUDGE_RPC, FAUCET_PUDGE_INDEXER,\n\
+  FAUCET_SENDER_MAX_RECIPIENTS, FAUCET_SENDER_POLL_MS,\n\
+  FAUCET_REAL_CKB (accepted as true for compatibility; real mode is always on),\n\
+  FAUCET_REAL_CWBTC, FAUCET_PUDGE_SECRETS, FAUCET_PUDGE_CWBTC_SECRETS,\n\
+  FAUCET_PUDGE_RPC, FAUCET_PUDGE_INDEXER,\n\
   FAUCET_PUDGE_MAX_FEE_CKB, FAUCET_PUDGE_CWBTC_MAX_FEE_CKB, FAUCET_PUDGE_CONFIRMATIONS\n\
 Boolean env vars accept true/false or 1/0. Secret env vars hold mounted 0600\n\
 JSON key-file paths only; raw private keys are never read from env vars.";
+
+#[cfg(feature = "local-mock")]
+const MOCK_USAGE: &str = "\n\
+Local mock (enabled with --features local-mock only):\n\
+  omit --real-ckb / FAUCET_REAL_CKB to run the deterministic local mock sender\n\
+  [--sender-confirm-ms N] [--mock-seed S] [--mock-ckb-inputs N] [--mock-cwbtc-inputs N]\n\
+  Env: FAUCET_MOCK_SEED, FAUCET_MOCK_CKB_INPUTS, FAUCET_MOCK_CWBTC_INPUTS,\n\
+       FAUCET_SENDER_CONFIRM_MS";
 
 #[cfg(test)]
 mod tests {
@@ -286,6 +357,7 @@ mod tests {
         move |k| map.get(k).cloned()
     }
 
+    #[cfg(feature = "local-mock")]
     #[test]
     fn defaults_preserve_local_mock_startup() {
         let cfg = FaucetConfig::from_sources(vec![], &env_of(&[])).unwrap();
@@ -296,6 +368,43 @@ mod tests {
         assert!(!cfg.real_ckb);
         assert!(!cfg.real_cwbtc);
         assert_eq!(cfg.sender.poll_interval, Duration::from_millis(500));
+        assert!(usage().contains("--mock-seed"));
+    }
+
+    #[cfg(not(feature = "local-mock"))]
+    #[test]
+    fn prod_defaults_require_real_db_and_secrets_and_hide_mock_help() {
+        let err = FaucetConfig::from_sources(vec![], &env_of(&[])).unwrap_err();
+        assert!(err.contains("explicit dedicated --db"), "unexpected: {err}");
+
+        // --help short-circuits validation without requiring db or key files.
+        let help = FaucetConfig::from_sources(vec!["--help".into()], &env_of(&[])).unwrap();
+        assert!(help.help);
+        assert!(!usage().to_ascii_lowercase().contains("mock"), "prod help leaked mock usage: {}", usage());
+
+        // Explicit FAUCET_REAL_CKB=false fails closed instead of running mock.
+        let err = FaucetConfig::from_sources(
+            vec![],
+            &env_of(&[("FAUCET_DB", "/data/real.db"), ("FAUCET_PUDGE_SECRETS", "/run/secrets/ckb.json"), ("FAUCET_REAL_CKB", "false")]),
+        )
+        .unwrap_err();
+        assert!(err.contains("FAUCET_REAL_CKB=false"), "unexpected: {err}");
+
+        // Mock-only flags and env vars are rejected with an explicit boundary error.
+        for flag in ["--mock-seed", "--mock-ckb-inputs", "--mock-cwbtc-inputs", "--sender-confirm-ms"] {
+            let err = FaucetConfig::from_sources(
+                vec![flag.into(), "1".into()],
+                &env_of(&[("FAUCET_DB", "/data/real.db"), ("FAUCET_PUDGE_SECRETS", "/run/secrets/ckb.json")]),
+            )
+            .unwrap_err();
+            assert!(err.contains("local-mock"), "{flag}: unexpected {err}");
+        }
+        let err = FaucetConfig::from_sources(
+            vec![],
+            &env_of(&[("FAUCET_DB", "/data/real.db"), ("FAUCET_PUDGE_SECRETS", "/run/secrets/ckb.json"), ("FAUCET_MOCK_SEED", "x")]),
+        )
+        .unwrap_err();
+        assert!(err.contains("FAUCET_MOCK_SEED"), "unexpected: {err}");
     }
 
     #[test]
@@ -380,13 +489,17 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("FAUCET_PUDGE_CWBTC_SECRETS"));
 
-        // cWBTC without CKB real mode is rejected.
-        let err = FaucetConfig::from_sources(
-            vec![],
-            &env_of(&[("FAUCET_REAL_CWBTC", "yes")]),
-        )
-        .unwrap_err();
-        assert!(err.contains("requires --real-ckb"));
+        // cWBTC without CKB real mode is rejected (local-mock builds only;
+        // production builds always run real CKB mode).
+        #[cfg(feature = "local-mock")]
+        {
+            let err = FaucetConfig::from_sources(
+                vec![],
+                &env_of(&[("FAUCET_REAL_CWBTC", "yes")]),
+            )
+            .unwrap_err();
+            assert!(err.contains("requires --real-ckb"));
+        }
 
         // Bad boolean fails closed instead of silently enabling real mode.
         let err = FaucetConfig::from_sources(
@@ -395,6 +508,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("invalid boolean FAUCET_REAL_CKB"));
+    }
+
+    #[cfg(not(feature = "local-mock"))]
+    #[test]
+    fn ckb_only_intake_only_compose_env_ignores_unused_cwbtc_settings() {
+        let cfg = FaucetConfig::from_sources(
+            vec![],
+            &env_of(&[
+                ("FAUCET_DB", "/var/lib/faucet/pudge-dual.db"),
+                ("FAUCET_REAL_CKB", "true"),
+                ("FAUCET_REAL_CWBTC", "false"),
+                ("FAUCET_NO_SENDER", "true"),
+                ("FAUCET_PUDGE_SECRETS", "/run/secrets/ckb-hot.json"),
+                ("FAUCET_PUDGE_CWBTC_SECRETS", "/run/secrets/cwbtc-hot.json"),
+                ("FAUCET_PUDGE_CWBTC_MAX_FEE_CKB", "0.01"),
+            ]),
+        )
+        .expect("compose CKB-only + intake-only env must validate");
+        assert!(cfg.real_ckb && !cfg.real_cwbtc && !cfg.sender_on);
     }
 
     #[test]

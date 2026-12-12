@@ -30,11 +30,16 @@ COPY src ./src
 
 # BuildKit cache mounts keep crates/target across rebuilds without shipping
 # them in the image. --locked enforces faucet/Cargo.lock (matches CI).
+# Default features are empty (real Pudge only): assert `--help` exposes no
+# local-mock entry points and bare startup without config fails closed.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
     cargo build --release --locked --bin faucet \
-    && cp /build/target/release/faucet /usr/local/bin/faucet
+    && cp /build/target/release/faucet /usr/local/bin/faucet \
+    && /usr/local/bin/faucet --help | grep -qi "real Pudge" \
+    && ! /usr/local/bin/faucet --help | grep -qi "mock" \
+    && ! /usr/local/bin/faucet >/dev/null 2>&1
 
 FROM ${RUNTIME_IMAGE} AS runtime
 RUN apt-get update \

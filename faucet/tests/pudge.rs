@@ -101,12 +101,11 @@ async fn count(state: &FaucetState, sql: &str) -> i64 {
 
 #[tokio::test]
 async fn mode_guard_refuses_mock_real_mixing() {
+    // Legacy mock sender marker in `meta` refuses real mode (and vice versa).
     let db = temp_db("guard-mix");
-    let state = test_state(&db, ServiceMode::Mock).await;
-    // Same mode claim is idempotent.
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
     claim_sender_mode(&state.pool, SENDER_MODE_MOCK).await.unwrap();
     claim_sender_mode(&state.pool, SENDER_MODE_MOCK).await.unwrap();
-    // A real sender must refuse a mock database.
     let err = claim_sender_mode(&state.pool, SENDER_MODE_PUDGE_REAL)
         .await
         .unwrap_err();
@@ -116,12 +115,17 @@ async fn mode_guard_refuses_mock_real_mixing() {
     );
     std::fs::remove_file(&db).ok();
 
-    // Mock inventory in the database refuses real mode even without a marker.
+    // Legacy mock inventory rows in `mock_inputs` refuse real mode even
+    // without a stored sender_mode marker (no local-mock feature needed).
     let db = temp_db("guard-inventory");
-    let state = test_state(&db, ServiceMode::Mock).await;
-    faucet::mock_engine::seed_mock_inputs(&state, "guard", 2, 0)
-        .await
-        .unwrap();
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    sqlx::query(
+        "INSERT INTO mock_inputs (asset, tx_hash, output_index, amount_base, created_at) \
+         VALUES ('ckb', zeroblob(32), 0, 500000, 0)",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
     let err = claim_sender_mode(&state.pool, SENDER_MODE_PUDGE_REAL)
         .await
         .unwrap_err();
@@ -129,11 +133,13 @@ async fn mode_guard_refuses_mock_real_mixing() {
         err.to_string().contains("mock input inventory"),
         "unexpected error: {err}"
     );
+    std::fs::remove_file(&db).ok();
+
     // A mock-era INTAKE-ONLY database (--no-sender) has neither the marker
     // nor mock inventory, but holds claim rows: real mode must refuse it
     // (review finding: foreign non-empty databases were previously accepted).
     let db = temp_db("guard-foreign");
-    let state = test_state(&db, ServiceMode::Mock).await;
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
     let app = router(state.clone());
     let addr = LockScript::short_address(&[0xb1; 20]);
     let (s, _) = post_claim(&app, ckb_req("foreign-1", &addr, 10_000)).await;

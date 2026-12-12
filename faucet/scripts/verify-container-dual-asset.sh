@@ -12,8 +12,8 @@
 #     CKB + cWBTC POST /api/claims -> queued -> confirmed (real ckb-sdk tx
 #     construction/signing + Pudge gate + SQLite occupancy + broadcast),
 #     idempotency + 409 conflict, container restart persistence without
-#     duplicate broadcast, wallet-isolation startup refusal, and image/sample
-#     credential hygiene.
+#     duplicate broadcast, wallet-isolation startup refusal, CKB-only +
+#     intake-only (paused) Compose modes, and image/sample credential hygiene.
 #   * Does NOT touch a real CKB node, real testnet funds, or production secrets.
 #
 # Usage (from repo root or faucet/):
@@ -74,6 +74,12 @@ cleanup() {
       docker compose -p "$PROJECT" -f "$ROOT/compose.yaml" down -v --remove-orphans >/dev/null 2>&1 || true
     # Compose `down -v` leaves custom-named volumes (FAUCET_VOLUME_NAME) behind.
     docker volume rm "$VOLUME" >/dev/null 2>&1 || true
+    if [ -n "${INTAKE_PROJECT:-}" ]; then
+      FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
+      FAUCET_CWBTC_SECRET_FILE="$TMP/secrets/cwbtc-hot.json" \
+        docker compose -p "$INTAKE_PROJECT" -f "$ROOT/compose.yaml" down -v --remove-orphans >/dev/null 2>&1 || true
+      docker volume rm "${INTAKE_VOLUME:-}" >/dev/null 2>&1 || true
+    fi
     docker rmi "$IMAGE" >/dev/null 2>&1 || true
     rm -rf "$TMP"
   fi
@@ -110,12 +116,21 @@ wait_healthy() {
   fail "timed out waiting for container $cid to become healthy"
 }
 
-step "1/8 Offline locked Rust tests + build loopback stub"
+step "1/8 Offline locked Rust tests (real-only default + local-mock suite) + build loopback stub"
 cargo test --offline --locked --manifest-path "$ROOT/Cargo.toml"
-cargo build --offline --locked --manifest-path "$ROOT/Cargo.toml" --example pudge_stub
+cargo test --offline --locked --features local-mock --manifest-path "$ROOT/Cargo.toml"
+cargo build --offline --locked --features local-mock --manifest-path "$ROOT/Cargo.toml" --example pudge_stub
 
-step "2/8 Build container image ($IMAGE)"
+step "2/8 Build container image ($IMAGE) + verify real-only binary boundary"
 docker build -t "$IMAGE" "$ROOT"
+IMG_HELP="$(docker run --rm "$IMAGE" --help)"
+! echo "$IMG_HELP" | grep -qi "mock" || fail "release image --help still exposes mock options"
+set +e
+docker run --rm "$IMAGE" >/dev/null 2>&1
+BARE_CODE=$?
+set -e
+[ "$BARE_CODE" -ne 0 ] || fail "release image started without explicit DB/secrets (must fail closed)"
+echo "Release image boundary OK: --help has no mock options, bare start exits $BARE_CODE"
 
 step "3/8 Generate synthetic 0600 keys + start loopback Pudge stub (port $STUB_PORT)"
 ADDRESSES="$("$ROOT/target/debug/examples/pudge_stub" --gen-synthetic-keys "$TMP/secrets")"
@@ -238,7 +253,48 @@ EOF
 echo "Restart persistence OK: claim $CKB_ID unchanged, stub send_calls still 2"
 echo "Volume files: $(docker run --rm -v "${VOLUME}:/data:ro" --entrypoint ls "$IMAGE" -1 /data | tr '\n' ' ')"
 
-step "7/8 Wallet-isolation guard refuses identical CKB/cWBTC hot wallets"
+INTAKE_PROJECT="pudge-faucet-intake-${RUN_ID}"
+INTAKE_VOLUME="pudge-faucet-intake-data-${RUN_ID}"
+INTAKE_PORT="$(free_port)"
+
+step "7/8 CKB-only + intake-only Compose mode & wallet-isolation guards"
+FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
+FAUCET_CWBTC_SECRET_FILE="$TMP/secrets/cwbtc-hot.json" \
+FAUCET_COMPOSE_PROJECT="$INTAKE_PROJECT" \
+FAUCET_IMAGE="$IMAGE" \
+FAUCET_VOLUME_NAME="$INTAKE_VOLUME" \
+FAUCET_PORT="$INTAKE_PORT" \
+FAUCET_REAL_CWBTC=false \
+FAUCET_NO_SENDER=true \
+  docker compose -p "$INTAKE_PROJECT" -f "$ROOT/compose.yaml" up -d --no-build >/dev/null
+INTAKE_CID="$(FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" FAUCET_CWBTC_SECRET_FILE="$TMP/secrets/cwbtc-hot.json" docker compose -p "$INTAKE_PROJECT" -f "$ROOT/compose.yaml" ps -q faucet)"
+wait_healthy "$INTAKE_CID"
+INTAKE_CFG="$(curl -fsS "http://127.0.0.1:${INTAKE_PORT}/api/config")"
+python3 -c '
+import json, sys
+cfg = json.loads(sys.argv[1])
+assert cfg["mode"] == "pudge-real" and cfg["assets"] == ["ckb"], cfg
+' "$INTAKE_CFG" || fail "CKB-only intake mode reported unexpected config: $INTAKE_CFG"
+CW_OFF_CODE="$(curl -sS -o "$TMP/cw-off.json" -w '%{http_code}' -X POST "http://127.0.0.1:${INTAKE_PORT}/api/claims" \
+  -H 'content-type: application/json' \
+  -d "{\"asset\":\"cwbtc\",\"address\":\"${CWBTC_ADDR}\",\"amount\":100,\"request_id\":\"intake-cw-off\"}")"
+[ "$CW_OFF_CODE" = "503" ] || fail "expected 503 asset_unavailable for cWBTC in CKB-only mode, got $CW_OFF_CODE"
+PAUSED_SUB="$(curl -fsS -X POST "http://127.0.0.1:${INTAKE_PORT}/api/claims" -H 'content-type: application/json' \
+  -d "{\"asset\":\"ckb\",\"address\":\"${CKB_ADDR}\",\"amount\":10000,\"request_id\":\"intake-paused-ckb\"}")"
+PAUSED_ID="$(echo "$PAUSED_SUB" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+sleep 1.5
+PAUSED_AFTER="$(curl -fsS "http://127.0.0.1:${INTAKE_PORT}/api/claims/${PAUSED_ID}")"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "queued" and d["tx_hash"] is None, d
+' "$PAUSED_AFTER" || fail "intake-only mode unexpectedly broadcast a claim: $PAUSED_AFTER"
+echo "CKB-only + intake-only Compose OK: /api/config assets=[ckb], cWBTC=503, CKB stays queued"
+FAUCET_CKB_SECRET_FILE="$TMP/secrets/ckb-hot.json" \
+FAUCET_CWBTC_SECRET_FILE="$TMP/secrets/cwbtc-hot.json" \
+  docker compose -p "$INTAKE_PROJECT" -f "$ROOT/compose.yaml" down -v --remove-orphans >/dev/null 2>&1 || true
+docker volume rm "$INTAKE_VOLUME" >/dev/null 2>&1 || true
+
 set +e
 ISO_LOG="$(docker run --rm --add-host host.docker.internal:host-gateway \
   -e FAUCET_DB=/tmp/isolation.db \

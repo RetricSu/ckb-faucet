@@ -48,8 +48,8 @@ async fn test_state(db: &str, now_secs: i64, quotas: QuotaConfig) -> Arc<FaucetS
             Arc::new(move || clock.load(Ordering::SeqCst))
         },
         quotas,
-        mode: ServiceMode::Mock,
-        cwbtc_real: false,
+        mode: ServiceMode::PudgeReal,
+        cwbtc_real: true,
     })
 }
 
@@ -443,8 +443,8 @@ async fn cwbtc_cooldown_concurrent_and_rolling_windows() {
             Arc::new(move || clock.load(Ordering::SeqCst))
         },
         quotas: QuotaConfig::default(),
-        mode: ServiceMode::Mock,
-        cwbtc_real: false,
+        mode: ServiceMode::PudgeReal,
+        cwbtc_real: true,
     });
     let app = build_app(state);
     for i in 0..3u8 {
@@ -496,8 +496,8 @@ async fn cwbtc_cooldown_concurrent_and_rolling_windows() {
             Arc::new(move || clock.load(Ordering::SeqCst))
         },
         quotas: small,
-        mode: ServiceMode::Mock,
-        cwbtc_real: false,
+        mode: ServiceMode::PudgeReal,
+        cwbtc_real: true,
     });
     let app = build_app(state);
     let mut oks = 0;

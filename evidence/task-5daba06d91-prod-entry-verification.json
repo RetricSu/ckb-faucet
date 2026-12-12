@@ -1,0 +1,35 @@
+{
+  "task": "task_5daba06d91 部署前收口：正式 Pudge 运行入口与 README 整理",
+  "date": "2026-12-12",
+  "scope": "isolated worktree only; no deployment, push, cutover or real hot-wallet operation",
+  "network_boundary": "offline / loopback only: container -> host.docker.internal -> host loopback stub Pudge RPC/indexer (examples/pudge_stub.rs) with synthetic 0600 keys; no real node, funds or keys",
+  "build_isolation": {
+    "feature_flag": "local-mock (non-default; default features = [])",
+    "dockerfile_assertions": [
+      "release --help matches 'real Pudge' and contains no 'mock'",
+      "bare container start without explicit DB/secrets exits non-zero"
+    ],
+    "container_acceptance_cmd": "bash faucet/scripts/verify-container-dual-asset.sh",
+    "container_acceptance_result": "PASS 8/8 (image sha256:13717e085d70012493294bca8e7c98dac4adcf468de27a8ab3e21758354554e2 reused via BuildKit cache)"
+  },
+  "offline_rust_tests": {
+    "default_real_only": "cargo test --offline --locked --manifest-path faucet/Cargo.toml -> 60 passed / 0 failed",
+    "explicit_local_mock": "cargo test --offline --locked --features local-mock --manifest-path faucet/Cargo.toml -> 70 passed / 0 failed",
+    "root_verify_crate": "cargo test --offline --locked -> 0 tests, pass"
+  },
+  "browser_regressions": {
+    "real_mode": "cd faucet/tests-browser && npm run check:real -> 8/8 PASS (Pudge pill, no mock wording, CKB+cWBTC confirmed with explorer links, /api/config failure disables submit without mock fallback)",
+    "mock_mode": "cd faucet/tests-browser && npm run check:mock -> page-check.js PASS + async-check.js PASS"
+  },
+  "drills_and_benchmarks": {
+    "inventory_replenishment": "bash faucet/scripts/verify-inventory-replenishment.sh -> PASS",
+    "throughput_benchmark": "bash faucet/scripts/bench-throughput.sh --evidence-out /tmp/rerun-bench.json -> PASS (mock + loopback stub real-mode scenarios)"
+  },
+  "reviewer": {
+    "agent": "Sentinel (agent_c462fdaa29)",
+    "runtime": "pi / kimi-coding / kimi-for-coding (read-only)",
+    "initial_findings": "Compose CKB-only mode blocked by unconditional FAUCET_PUDGE_CWBTC_SECRETS / FAUCET_PUDGE_CWBTC_MAX_FEE_CKB validation",
+    "resolution": "ignored unused cWBTC settings when FAUCET_REAL_CWBTC=false, added config unit test + Compose CKB-only/intake-only step 7 (fixed missing FAUCET_IMAGE passthrough)",
+    "final_verdict": "Pass (no blocking items)"
+  }
+}

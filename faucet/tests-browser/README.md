@@ -5,23 +5,35 @@
 的 chromium-**** 或系统 Chrome）。
 
 ```sh
-npm ci              # 本目录一次性安装 playwright-core
-npm run check:mock  # 一键复跑：自动构建 faucet，顺序跑完两套件并汇总结果
+npm ci               # 本目录一次性安装 playwright-core
+npm run check:real   # 正式实模式回归（推荐）：默认 real-only faucet + loopback stub
+npm run check:mock   # 旧 mock 页面回归：显式 --features local-mock 构建并跑两套件
 ```
 
-`check-mock.js` 会为两个套件各建一个独立临时 SQLite 数据库和动态空闲端口，
+## 正式实模式回归（`check:real`）
+
+`check-real.js` 构建**默认（不含 local-mock）**的 `faucet` 二进制与 loopback
+`pudge_stub`（`--features local-mock --example pudge_stub`），生成临时 0600 合成
+密钥和临时 SQLite，核对正式页面：Pudge 实模式标识、无「本地模拟」文案、CKB 与
+cWBTC 提交至 `confirmed`（「已上链」+ Pudge 区块浏览器链接），以及 `/api/config`
+失败时禁用提交且不回退 mock 文案。结束自动清理子进程和临时目录。
+
+## 旧 mock 浏览器回归（`check:mock`）
+
+`check-mock.js` 以 `cargo build --features local-mock` 构建测试二进制，为
+`page-check.js` 与 `async-check.js` 各建一个独立临时 SQLite 数据库和动态空闲端口，
 启动本地 mock 服务（基础套件预先领取一笔 cWBTC 测 429；异步套件带
 `--mock-ckb-inputs 16`）。运行结束（含失败或 Ctrl+C）只停止自己启动的
 服务并删除自己的临时目录；单套件默认超时 240 秒（可用 `CHECK_MOCK_TIMEOUT_MS`
 调整），任一套件失败或超时则退出码非 0。
 
-也可以手动单跑某一套件：
+也可以手动单跑某一套件（**必须带 `--features local-mock`**）：
 
 ```sh
 # 套件 1：基础行为（含桌面双栏工作台、768px 单列堆叠、Tab Home/End 键盘焦点、
 # 320px/414px 长地址与完整哈希窄屏回归、仅 CKB 实模式禁用 Tab 回路）。前置：全新 db + arm 一笔 cWBTC 冷却：
 rm -f /tmp/faucet-check.db*
-cargo run -- --db /tmp/faucet-check.db --addr 127.0.0.1:3210 \
+cargo run --features local-mock -- --db /tmp/faucet-check.db --addr 127.0.0.1:3210 \
   --sender-poll-ms 300 --sender-confirm-ms 600
 curl -s -X POST 127.0.0.1:3210/api/claims -H 'content-type: application/json' \
   -d '{"asset":"cwbtc","address":"ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz","amount":100,"request_id":"arm-cwbtc-cooldown"}'
@@ -30,7 +42,7 @@ node page-check.js       # 截图输出到 /tmp/faucet-wide-cwbtc.png、/tmp/fau
 # 套件 2：异步竞态（32 项断言）。前置：另一个全新 db（不要 arm；
 # 本套件消耗 8 个 CKB 模拟输入，库存需加大到 16）：
 rm -f /tmp/faucet-async.db*
-cargo run -- --db /tmp/faucet-async.db --addr 127.0.0.1:3210 \
+cargo run --features local-mock -- --db /tmp/faucet-async.db --addr 127.0.0.1:3210 \
   --sender-poll-ms 300 --sender-confirm-ms 600 --mock-ckb-inputs 16
 node async-check.js
 ```

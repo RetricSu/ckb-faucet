@@ -67,7 +67,7 @@ const ok = (name, cond, extra = "") => {
   ok("ckb amounts visible", await page.locator("#amount-ckb").isVisible());
   ok("cwbtc amounts hidden", !(await page.locator("#amount-cwbtc").isVisible()));
   ok("Fiber guide hidden on CKB tab", !(await fiberGuide.isVisible()));
-  ok("mock banner visible", await page.locator(".mock-banner").isVisible());
+  ok("mode banner visible", await page.locator(".mode-banner").isVisible());
 
   // 2. 客户端基本检查：空地址、非法地址
   await page.click("#submit");
@@ -398,7 +398,7 @@ const ok = (name, cond, extra = "") => {
     await rejCtx.close();
   }
 
-  // 11e. /api/config 晚于已确认申请返回：先按 mock 渲染，配置到达后补齐实模式链接与「已上链」
+  // 11e. /api/config 晚于已确认申请返回：先按正式 Pudge 默认文案渲染，配置到达后补齐实模式链接
   {
     const cfgCtx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
     const cfgPage = await cfgCtx.newPage();
@@ -422,7 +422,8 @@ const ok = (name, cond, extra = "") => {
     await cfgPage.goto(`${BASE}/#claim=10`);
     await cfgPage.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
     const beforeCfg = await cfgPage.locator("#status .state").textContent();
-    ok("late config: claim renders in default mock wording first", beforeCfg.includes("本地模拟"));
+    ok("late config: claim renders in default Pudge wording first (no mock wording)",
+      beforeCfg.trim() === "已上链" && !(await cfgPage.locator("body").textContent()).includes("本地模拟"));
     releaseCfg();
     await cfgPage.waitForSelector('.hash-row a[href^="https://testnet.explorer.nervos.org/transaction/"]');
     ok("late config: confirmed claim re-renders real label and explorer link",

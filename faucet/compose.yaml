@@ -1,10 +1,14 @@
-# Secret-free dual-asset Pudge startup sample (pre-release).
+# Secret-free dual-asset Pudge startup sample (deployment preparation).
 # Usage:
 #   cd faucet
-#   cp .env.example .env   # edit FAUCET_* paths to your runtime 0600 key files
+#   cp .env.example .env   # REQUIRED: edit FAUCET_CKB_SECRET_FILE / FAUCET_CWBTC_SECRET_FILE
 #   docker compose up --build -d
 #   curl -fsS http://127.0.0.1:3000/healthz
 #   curl -fsS http://127.0.0.1:3000/api/config
+#
+# Defaults to the dual-asset real Pudge sender (FAUCET_REAL_CWBTC=true,
+# FAUCET_NO_SENDER=false). Set FAUCET_REAL_CWBTC=false for CKB-only mode, or
+# FAUCET_NO_SENDER=true for real intake-only / disbursement-paused mode.
 #
 # No private key material belongs in this file, in .env, or in the image.
 # Keys are injected by the runtime as 0600 JSON files mounted via Compose
@@ -29,7 +33,8 @@ services:
       FAUCET_ADDR: "0.0.0.0:3000"
       FAUCET_DB: "/var/lib/faucet/pudge-dual.db"
       FAUCET_REAL_CKB: "true"
-      FAUCET_REAL_CWBTC: "true"
+      FAUCET_REAL_CWBTC: "${FAUCET_REAL_CWBTC:-true}"
+      FAUCET_NO_SENDER: "${FAUCET_NO_SENDER:-false}"
       FAUCET_PUDGE_SECRETS: "/run/secrets/ckb-hot.json"
       FAUCET_PUDGE_CWBTC_SECRETS: "/run/secrets/cwbtc-hot.json"
       # Defaults target the public Pudge endpoints; point both at a loopback

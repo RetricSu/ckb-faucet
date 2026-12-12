@@ -1,15 +1,36 @@
 # CKB Testnet Faucet
 
-CKB Pudge 测试网水龙头的重构项目。目标是在 `faucet.nervos.org` 提供 CKB 与 cWBTC 领取，由一个 Rust 服务处理额度、批量发币和交易恢复。
+面向 `faucet.nervos.org` 的 CKB Pudge 测试网双资产水龙头：单个 Rust/Axum 服务提供同源领取页与申请 API，用 SQLite 短写事务做额度占用与队列，按资产组批后经官方 `ckb-sdk` 5.1.0 构造、签名、先持久化后广播真实 Pudge 交易（原生 CKB 与 cWBTC）。
 
-[完整重构方案与接手指南](docs/architecture.md)
+**当前状态：部署准备（deployment preparation）。** 默认 release 构建与容器镜像只包含真实 Pudge 运行路径（双资产、仅 CKB、真实只接单/停发三种模式）；本仓库已完成真实试发与离线容器/浏览器回归，但尚未执行生产部署、推送、切流或操作线上热钱包。架构与切流方案见 [docs/architecture.md](docs/architecture.md)。
 
-当前主线已交付本地双资产模拟领取服务、真实 Pudge 原生 CKB 发放（已验收）及两项链上验证工具；真实 Pudge cWBTC 发放已在 `--real-ckb --real-cwbtc` 双资产实模式下完成真实试发（[验证报告](docs/verification-faucet-cwbtc.md)）。
+## 正式 Compose 快速启动（部署方入口）
 
-- **本地模拟领取（`faucet/`）**：Rust/Axum + SQLite 队列，双资产申请 API、`request_id` 幂等、额度占用、模拟批量发送与重启恢复，并从 `/` 提供同源双资产领取页（静态 HTML/CSS/JS，无前端构建链），详见 [faucet/README.md](faucet/README.md)；一键无头浏览器回归见 [faucet/tests-browser/README.md](faucet/tests-browser/README.md)（`npm ci && npm run check:mock`）。
-- **容器构建与双资产预发布样例（`faucet/`）**：多阶段 `faucet/Dockerfile`（`cargo build --release --locked`、非 root、持久 SQLite 卷、`/healthz` 健康检查）、无密钥 `faucet/compose.yaml` + `faucet/.env.example`（支持 `FAUCET_*` 环境变量，密钥由运行时挂载 0600 文件注入），离线容器验收脚本 `bash faucet/scripts/verify-container-dual-asset.sh`（loopback stub + 合成密钥 + 隔离卷），详见 [faucet/README.md](faucet/README.md) 与 [验证记录](docs/verification-container-dual-asset.md)。
-- **真实 Pudge 原生 CKB（`--real-ckb`，已验收）**：显式 opt-in 的真实 CKB 组批、签名、先持久化后广播与恢复，已完成真实试发及页面「已上链」显示验证（[试发证据](evidence/task-b3e1e94651-real-ckb-batch.json)、[页面证据](evidence/task-b3e1e94651-page-display.md)）。
-- **真实 Pudge cWBTC（`--real-ckb --real-cwbtc`）**：独立 0600 密钥文件 + 与 CKB 不同的专用 Pudge 热钱包，复用 ckb-sdk 5.1.0 `SudtTransactionBuilder` 与既有持久化/广播/对账状态机；已完成一笔双收款各 100 cWBTC 的真实链上发放与封闭库页面验证（[验证报告](docs/verification-faucet-cwbtc.md)、[试发证据](evidence/task-56da5fadf6-real-cwbtc-batch.json)）。
-- **链上验证工具（`verify/` 与根 crate）**：原生 CKB 两批互不重叠输入背靠背广播并上链（[验证报告](docs/pudge-native-ckb-batch-verification.md)）；cWBTC 多收款转账验证（[验证报告](docs/verification-cwbtc.md)）。
-- **高峰吞吐与多实例并发边界实测（`task_a45e186580`）**：同库多接单 + 单发送器基线、同库双发送器受控探索（保留单发送器约束）、空库迁移竞态与真实 Pudge 双资产小样本确认延迟，详见 [实测报告](docs/pudge-concurrency-throughput-benchmark.md)。
-- **只读库存盘点与人工补仓运维**：值班人员直接执行入口见 [双资产人工补仓值班 Runbook](docs/dual-asset-replenishment-runbook.md)（三缺口区分、授权签名/广播、补后恢复与停手路径）；字段口径、选币公式与演练证据见 [库存盘点与人工补仓操作稿](docs/inventory-and-manual-replenishment.md)。
+前置条件：
+- Docker Engine / Docker Desktop（含 BuildKit 与 Compose v2）；本地构建镜像需联网拉取 Rust/Debian 基础镜像与 crates 依赖。
+- 两个**不同**的 Pudge 热钱包 0600 JSON 密钥文件（`{"private_key":"0x...","address":"ckt1..."}`，私钥绝不写入 `.env` 或镜像）；CKB 钱包备有原生 CKB，cWBTC 钱包备有 cWBTC 代币与 ≥200 CKB/笔的容量及手续费 CKB。
+- 可用的 Pudge RPC 与索引器端点（默认公网 `https://testnet.ckb.dev` 与 `/indexer`）。
+
+```sh
+cd faucet
+cp .env.example .env
+# 必须填写：.env 中的 FAUCET_CKB_SECRET_FILE 与 FAUCET_CWBTC_SECRET_FILE
+# （原生 Linux 还需 chown 10001:10001 这两个 0600 文件；详见 faucet/README.md）
+docker compose up --build -d
+curl -fsS http://127.0.0.1:3000/healthz    # 进程 liveness -> {"status":"ok"}
+curl -fsS http://127.0.0.1:3000/api/config # 模式、网络、可用资产与浏览器链接
+```
+
+端口默认仅绑定 `127.0.0.1:3000`，对外域名、TLS 与访问控制由部署侧 ingress 终止。完整的启动/停发、受限密钥、持久卷、迁移先行与单发送器约束、全部配置项和已知边界见 **[faucet/README.md](faucet/README.md)**。
+
+## 当前交付
+
+- **正式双资产 Pudge 服务（`faucet/`）**：默认即真实发放，缺 `--db`/密钥、钱包同址、非 Pudge 链/创世哈希或旧 mock 库均拒绝启动；原生 CKB 与独立 cWBTC 热钱包隔离，支持真实只接单/停发（`FAUCET_NO_SENDER=true`）与同库只读库存盘点 CLI（`inventory_snapshot`）。真实试发证据：[CKB 批次](evidence/task-b3e1e94651-real-ckb-batch.json)、[cWBTC 批次](evidence/task-56da5fadf6-real-cwbtc-batch.json)（[验证报告](docs/verification-faucet-cwbtc.md)）。
+- **容器与离线验收**：多阶段 `faucet/Dockerfile`（非 root `10001:10001`、持久 SQLite 卷、`/healthz` 健康检查、构建期校验无 mock 入口）、无密钥 `faucet/compose.yaml` + `faucet/.env.example`；合成密钥 + loopback stub 的容器验收脚本 `bash faucet/scripts/verify-container-dual-asset.sh`（[历史验证记录](docs/verification-container-dual-asset.md)）。
+- **只读库存盘点与人工补仓运维**：值班速查与授权操作边界见 [双资产人工补仓值班 Runbook](docs/dual-asset-replenishment-runbook.md)；字段口径与选币公式见 [库存盘点与人工补仓操作稿](docs/inventory-and-manual-replenishment.md)。
+- **链上验证工具（`verify/` 与根 crate）**：原生 CKB 两批互不重叠输入背靠背广播验证（[报告](docs/pudge-native-ckb-batch-verification.md)）；cWBTC 多收款转账验证（[报告](docs/verification-cwbtc.md)）。
+- **高峰吞吐与并发边界实测**：同库多接单 + 单发送器基线、双发送器受控探索（保留单发送器约束）、空库迁移竞态与真实 Pudge 双资产确认延迟，见 [实测报告](docs/pudge-concurrency-throughput-benchmark.md)。
+
+## 开发、模拟与测试入口（非正式运行）
+
+本地模拟发送器、模拟库存、`pudge_stub` 和压测 harness 全部收敛在非默认 Cargo feature `local-mock` 或独立测试脚本中，**不进入普通/容器 release 构建**。离线 Rust 测试（默认与 `--features local-mock`）、无头浏览器回归（`npm run check:real` / `npm run check:mock`）、补仓演练和压测复跑命令统一见 **[docs/development-and-testing.md](docs/development-and-testing.md)**。
