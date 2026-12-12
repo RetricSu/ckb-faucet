@@ -23,12 +23,12 @@
 
 ```sh
 cargo test --offline --locked --manifest-path faucet/Cargo.toml
-# 58 passed: 11 lib + 10 intake + 18 pudge (CKB 回归) + 9 pudge_cwbtc + 10 sender
+# 59 passed: 11 lib + 10 intake + 18 pudge (CKB 回归) + 10 pudge_cwbtc + 10 sender
 cd faucet/tests-browser && npm ci && npm run check:mock
 # page-check.js (56 断言：51 项基础含 Home/End 键盘回归 + 仅 CKB 实模式 5 项) + async-check.js (32 断言) 全部 PASS
 ```
 
-`faucet/tests/pudge_cwbtc.rs` 9 项离线测试（不访问外部网络，含本地脚本化 Pudge JSON-RPC）：
+`faucet/tests/pudge_cwbtc.rs` 10 项离线测试（不访问外部网络，含本地脚本化 Pudge JSON-RPC）：
 
 1. `token_change_single_input`：单 150 cWBTC 输入支付 100 cWBTC，50 cWBTC 代币找零 @146 CKB + 普通 CKB 找零，签名可恢复专用钱包公钥哈希；
 2. `multi_token_inputs_merge_and_exact_cover`：50+80+100 三枚小额代币输入合并支付两笔 100 cWBTC（找零 30 cWBTC），以及 100+100 精确覆盖（0 cWBTC 找零）；
@@ -38,7 +38,8 @@ cd faucet/tests-browser && npm ci && npm run check:mock
 6. `cwbtc_prefix_selection_and_duplicate_recipient_outputs`：可负担前缀选批（3 笔排队、200 cWBTC 库存只组 2 笔）与同收款人输出严格 1-to-1 校验；
 7. `dual_engine_independent_cwbtc_fee_cap`：CKB 与 cWBTC 独立手续费上限分别生效；
 8. `dual_real_intake_config_and_existing_ckb_query`：双资产实模式接单、`/api/config` 资产列表、既有已确认 CKB 申请查询与 mock 混库拒绝；
-9. `restart_after_send_timeout_replays_persisted_cwbtc_tx`（architecture §6–§7）：真实 `PudgeRealEngine` / `PudgeCwbtcEngine` + `PudgeNode` 接本地 loopback stub RPC，2 笔 100 cWBTC 组批（2 枚代币输入 + 1 枚普通 CKB 输入）签名落库后首次 `send_transaction` 返回 504 超时且节点查无；关闭重开同一 SQLite 并重建发送器后，退避期内不重发，退避后重播与存库逐位一致的完整交易及原哈希，成员与 3 条输入占用不变、无重复批次，节点确认后申请仍关联原哈希并 `confirmed`。
+9. `restart_after_send_timeout_replays_persisted_cwbtc_tx`（architecture §6–§7）：真实 `PudgeRealEngine` / `PudgeCwbtcEngine` + `PudgeNode` 接本地 loopback stub RPC，2 笔 100 cWBTC 组批（2 枚代币输入 + 1 枚普通 CKB 输入）签名落库后首次 `send_transaction` 返回 504 超时且节点查无；关闭重开同一 SQLite 并重建发送器后，退避期内不重发，退避后重播与存库逐位一致的完整交易及原哈希，成员与 3 条输入占用不变、无重复批次，节点确认后申请仍关联原哈希并 `confirmed`；
+10. `lagging_index_never_reuses_in_flight_batch_inputs`（architecture §5/§7）：索引滞后（仍返回在途批次已花费的代币与普通 CKB cell、不暴露找零输出，且节点 `get_live_cell` 仍报 `live`）时，后续批次仅凭 SQLite `input_occupancies` 跳过在途输入：两批 `broadcast` 与一批 `batched`（发送超时）输入两两不交；6 枚钱包 cell 全部占用后新申请保持 `queued`，索引追平且退避到期后按原字节重播并最终确认。
 
 > 离线测试曾捕获 SDK `InputIterator::clone` 在自定义 collector 未去重时重复产出同一代币 cell 的问题，已在 `VerifiedCellCollector` 中按 `apply_changes` 去重修复。
 
@@ -105,3 +106,10 @@ cd faucet/tests-browser && npm ci && npm run check:mock
 - **检查结果**：`cargo test --offline --locked --manifest-path faucet/Cargo.toml --test pudge_cwbtc`（9 项通过）、`cargo clippy --offline --locked --manifest-path faucet/Cargo.toml --test pudge_cwbtc`（0 警告）、`cargo test --offline --locked --manifest-path faucet/Cargo.toml`（58 项全部通过）。未复现生产代码缺陷，未修改 `src/`。
 - **独立只读复核收敛（Pi `kimi-coding/kimi-for-coding`，Sentinel）**：首轮无阻断/高/中危项，给出 3 项低危可选建议；已采纳 2 项（stub `get_transaction` 按请求哈希与最近重播交易哈希比对一致才返回 committed；成员 `zip` 前补长度相等断言），第 3 项（HTTP 504 纯文本经 SDK 解析错误映射 `Unclear`，与网关超时同变体）保持现状，终审 **Pass**。
 - **剩余风险**：仅覆盖本地 loopback stub 与单故障窗口，未验证真实节点传输超时、多批次并发在途恢复及真实 Pudge 广播（需另行授权）。
+
+## 8. 索引滞后与多批在途离线回归（architecture §5/§7）
+
+- **回归场景**：`lagging_index_never_reuses_in_flight_batch_inputs`（`faucet/tests/pudge_cwbtc.rs`）。真实 `PudgeRealEngine` / `PudgeCwbtcEngine` + `PudgeNode` 接 `127.0.0.1` loopback stub RPC，测试生成 0600 密钥 + 临时隔离 SQLite；专用 cWBTC 钱包预置 3 枚 100 cWBTC 代币 cell（#1–#3，各 200 CKB）与 3 枚 10,000 CKB 普通 cell（#4–#6）。新增 `StubIndexLag` 模拟索引滞后：`get_cells` 持续返回花费前快照（含已被在途批次占用的 outpoint）且不暴露找零输出，`get_live_cell` 对已进内存池的 outpoint 仍返回 `live`（实际路径中引擎在 `get_live_cell` 复核前已先按 SQLite `input_occupancies` 跳过这些 outpoint，stub 的 `get_live_cell` 滞后仅作防御性建模）。批次 1（#1+#4）与批次 2（#2+#5）先后 `broadcast` 在途、输入两两不交；批次 3（#3+#6）发送返回 504 超时保持 `batched`，输入亦与前两批不交；6 枚 cell 全部占用后第 4 笔申请在滞后索引仍全量返回 6 枚 live cell 的情况下保持 `queued`，不新建批次、不新增广播、占用恒为 6 条。索引追平（已花费 cell 从索引消失并报 `dead`）且退避到期后，批次 3 按存库原字节/原哈希重播，三批最终全部 `confirmed`。
+- **检查结果**：`cargo test --offline --locked --manifest-path faucet/Cargo.toml --test pudge_cwbtc`（10 项通过）、`cargo clippy --offline --locked --manifest-path faucet/Cargo.toml --test pudge_cwbtc`（0 警告）、`cargo test --offline --locked --manifest-path faucet/Cargo.toml`（59 项全部通过）。另做变异验证：临时去掉 `live_candidates` 的 `occupied` 过滤后本测试立即失败（批次 2 因主键冲突无法建批），恢复后全绿。未复现生产代码缺陷，未修改 `src/`。
+- **独立只读复核（Pi `kimi-coding/kimi-for-coding`，Sentinel）**：无阻断/高/中危问题，结论 **Pass**；2 项低危建议已采纳（追平后 `get_cells` 同步剔除已花费 cell；注释/文档注明占用过滤先于 `get_live_cell` 生效，且 stub 不模拟找零回补）。
+- **剩余风险**：仅覆盖本地 loopback stub 的单钱包串行 tick 索引滞后场景；真实节点索引器/内存池传播延迟、多实例并发 tick 下的真实广播及真实 Pudge 多批在途未在本次离线验证范围内（需另行授权）。

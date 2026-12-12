@@ -10,8 +10,14 @@
 //!   * restart recovery (architecture §6–§7): real cWBTC batch persisted,
 //!     first `send_transaction` times out and the node then reports not
 //!     found -> reopening the same SQLite file replays the exact persisted
-//!     bytes/hash after backoff and confirms under the original hash.
+//!     bytes/hash after backoff and confirms under the original hash;
+//!   * lagging indexer (architecture §5/§7): while in-flight batches are
+//!     `broadcast` or `batched`, a lagging index (and lagging `get_live_cell`)
+//!     still serves their already-spent token + plain CKB cells and omits
+//!     their change outputs — subsequent batches never reuse those inputs,
+//!     and claims stay `queued` once unoccupied inventory runs out.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -432,6 +438,46 @@ struct StubPudge {
     genesis: String,
     cells: Arc<Mutex<Vec<LiveCell>>>,
     send_gate: Option<Arc<StubSendGate>>,
+    index_lag: Option<Arc<StubIndexLag>>,
+}
+
+/// Scriptable lagging-index state for the multi-batch in-flight regression:
+/// while `active`, `get_cells` keeps returning the pre-spend wallet snapshot
+/// (including outpoints already spent by in-flight batches) and omits their
+/// change outputs, while `get_live_cell` also keeps reporting those spent
+/// outpoints as `live`. Accepted mempool hashes still report `Pending` so
+/// `broadcast` batches stay unconfirmed without resends. Once `active` is
+/// cleared, spent outpoints disappear from `get_cells` and report `dead` in
+/// `get_live_cell` (change-output replenishment is not modelled).
+///
+/// Note: because the sender persists `input_occupancies` BEFORE broadcasting,
+/// the engine filters these outpoints in SQLite before `verify_candidate`
+/// ever calls `get_live_cell` — the lagging `get_live_cell` branch is kept
+/// as a defensive model, not as the primary line of defence under test.
+#[derive(Default)]
+struct StubIndexLag {
+    active: AtomicBool,
+    mempool_hashes: Mutex<HashSet<String>>,
+    spent_outpoints: Mutex<HashSet<String>>,
+    served_spent_cells: AtomicI64,
+}
+
+impl StubIndexLag {
+    fn lagging() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            ..Self::default()
+        }
+    }
+
+    fn served_spent_cells(&self) -> i64 {
+        self.served_spent_cells.load(Ordering::SeqCst)
+    }
+}
+
+fn outpoint_key(op: &OutPoint) -> String {
+    let idx: u32 = op.index().unpack();
+    format!("{}:{idx}", hex::encode(op.tx_hash().as_slice()))
 }
 
 /// Scriptable loopback broadcast/status state for the restart-recovery
@@ -540,6 +586,18 @@ async fn stub_rpc_server(stub: StubPudge) -> (String, tokio::task::JoinHandle<()
                         .into_response();
                 }
             }
+            if let Some(lag) = &stub.index_lag {
+                let json_tx: ckb_jsonrpc_types::Transaction =
+                    serde_json::from_value(params[0].clone()).unwrap();
+                let packed: ckb_types::packed::Transaction = json_tx.into();
+                let view = packed.into_view();
+                let hash = format!("0x{}", hex::encode(view.hash().as_slice()));
+                lag.mempool_hashes.lock().unwrap().insert(hash);
+                let mut spent = lag.spent_outpoints.lock().unwrap();
+                for input in view.inputs() {
+                    spent.insert(outpoint_key(&input.previous_output()));
+                }
+            }
         }
         let result = match method {
             "get_blockchain_info" => json!({
@@ -553,7 +611,29 @@ async fn stub_rpc_server(stub: StubPudge) -> (String, tokio::task::JoinHandle<()
                 let script: Script = serde_json::from_value::<ckb_jsonrpc_types::Script>(params[0]["script"].clone())
                     .unwrap()
                     .into();
-                let objects: Vec<Value> = stub.cells.lock().unwrap().iter().filter(|c| c.output.lock() == script).map(|c| {
+                let wallet_cells = stub.cells.lock().unwrap();
+                if let Some(lag) = &stub.index_lag {
+                    if lag.active.load(Ordering::SeqCst) {
+                        let spent = lag.spent_outpoints.lock().unwrap();
+                        let served = wallet_cells.iter().filter(|c| {
+                            c.output.lock() == script && spent.contains(&outpoint_key(&c.out_point))
+                        }).count() as i64;
+                        lag.served_spent_cells.fetch_add(served, Ordering::SeqCst);
+                    }
+                }
+                let objects: Vec<Value> = wallet_cells.iter().filter(|c| {
+                    if c.output.lock() != script {
+                        return false;
+                    }
+                    if let Some(lag) = &stub.index_lag {
+                        if !lag.active.load(Ordering::SeqCst)
+                            && lag.spent_outpoints.lock().unwrap().contains(&outpoint_key(&c.out_point))
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                }).map(|c| {
                     let cap: u64 = c.output.capacity().unpack();
                     let t = c.output.type_().to_opt().map(|s| serde_json::to_value(ckb_jsonrpc_types::Script::from(s)).unwrap()).unwrap_or(Value::Null);
                     json!({
@@ -577,6 +657,11 @@ async fn stub_rpc_server(stub: StubPudge) -> (String, tokio::task::JoinHandle<()
                     hex::encode(c.out_point.tx_hash().as_slice()) == hash
                         && u32::from(c.out_point.index()) == idx
                 }).cloned();
+                let caught_up_and_spent = stub.index_lag.as_ref().is_some_and(|lag| {
+                    !lag.active.load(Ordering::SeqCst)
+                        && lag.spent_outpoints.lock().unwrap().contains(format!("{hash}:{idx}").as_str())
+                });
+                let found = if caught_up_and_spent { None } else { found };
                 match found {
                     Some(c) => json!({
                         "status": "live",
@@ -599,12 +684,16 @@ async fn stub_rpc_server(stub: StubPudge) -> (String, tokio::task::JoinHandle<()
             }
             "get_transaction" => {
                 let requested: ckb_types::H256 = serde_json::from_value(params[0].clone()).unwrap();
+                let req_hash = format!("0x{}", hex::encode(requested.as_bytes()));
+                let in_mempool = stub.index_lag.as_ref().is_some_and(|lag| {
+                    lag.mempool_hashes.lock().unwrap().contains(&req_hash)
+                });
                 let committed = stub.send_gate.as_ref().is_some_and(|gate| {
                     gate.committed.load(Ordering::SeqCst)
-                        && gate.sent_params.lock().unwrap().last().is_some_and(|p| {
-                            sent_tx_hash(p)
-                                == format!("0x{}", hex::encode(requested.as_bytes()))
-                        })
+                        && (in_mempool
+                            || gate.sent_params.lock().unwrap().last().is_some_and(|p| {
+                                sent_tx_hash(p) == req_hash
+                            }))
                 });
                 if committed {
                     serde_json::to_value(ckb_jsonrpc_types::TransactionWithStatusResponse {
@@ -616,6 +705,16 @@ async fn stub_rpc_server(stub: StubPudge) -> (String, tokio::task::JoinHandle<()
                             ckb_types::H256::from([0x22u8; 32]),
                             0u32.into(),
                         ),
+                        fee: None,
+                        min_replace_fee: None,
+                    })
+                    .unwrap()
+                } else if in_mempool {
+                    serde_json::to_value(ckb_jsonrpc_types::TransactionWithStatusResponse {
+                        transaction: None,
+                        cycles: None,
+                        time_added_to_pool: Some(0x100u64.into()),
+                        tx_status: ckb_jsonrpc_types::TxStatus::pending(),
                         fee: None,
                         min_replace_fee: None,
                     })
@@ -662,6 +761,7 @@ async fn dual_engine_wallet_isolation_and_occupied_skip() {
         genesis: faucet::pudge::PUDGE_GENESIS_HASH.into(),
         cells: Arc::new(Mutex::new(cells)),
         send_gate: None,
+        index_lag: None,
     })
     .await;
 
@@ -798,6 +898,7 @@ async fn dual_engine_independent_cwbtc_fee_cap() {
         genesis: faucet::pudge::PUDGE_GENESIS_HASH.into(),
         cells: Arc::new(Mutex::new(cells)),
         send_gate: None,
+        index_lag: None,
     }).await;
     let engine = tokio::task::spawn_blocking({
         let url = url.0.clone();
@@ -1031,6 +1132,7 @@ async fn restart_after_send_timeout_replays_persisted_cwbtc_tx() {
         genesis: faucet::pudge::PUDGE_GENESIS_HASH.into(),
         cells: Arc::new(Mutex::new(cells)),
         send_gate: Some(gate.clone()),
+        index_lag: None,
     })
     .await;
     let node = Arc::new(PudgeNode::from_rpc(url.clone()));
@@ -1203,6 +1305,235 @@ async fn restart_after_send_timeout_replays_persisted_cwbtc_tx() {
     drop(sender2);
     drop(app2);
     state2.pool.close().await;
+    std::fs::remove_file(&db).ok();
+    std::fs::remove_dir_all(&dir).ok();
+    server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// 9. Lagging indexer: in-flight batches never have their inputs reused
+// ---------------------------------------------------------------------------
+
+async fn batch_input_set(state: &FaucetState, batch_id: i64) -> HashSet<String> {
+    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT tx_hash, output_index FROM input_occupancies WHERE batch_id = ? ORDER BY tx_hash",
+    )
+    .bind(batch_id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(h, idx)| format!("{}:{idx}", hex::encode(&h)))
+        .collect()
+}
+
+async fn claim_status(app: &Router, claim_id: i64) -> String {
+    let req = Request::builder()
+        .uri(format!("/api/claims/{claim_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    body["status"].as_str().unwrap().to_string()
+}
+
+/// Regression (architecture §5/§7): while real Pudge cWBTC batches are still
+/// in flight (`broadcast` in mempool, or `batched` after an unconfirmed send
+/// timeout), a lagging indexer still serves their already-spent token AND
+/// plain CKB cells as live and omits their change outputs (and the node's
+/// `get_live_cell` still says `live` for the spent outpoints). Every new
+/// batch must rely on SQLite `input_occupancies` — never the lagging index —
+/// so it only spends fresh unoccupied wallet cells; once unoccupied cells run
+/// out, further claims stay `queued` instead of double-spending in-flight
+/// inputs. (SQLite occupancy filters the spent outpoints before the engine
+/// ever reaches its node `get_live_cell` re-check.)
+#[tokio::test]
+async fn lagging_index_never_reuses_in_flight_batch_inputs() {
+    let dir = std::env::temp_dir().join(format!(
+        "faucet-cwbtc-lag-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ckb_key_path = write_key_file(&dir, "ckb.json", &key(0x41));
+    let cwbtc_key_path = write_key_file(&dir, "cwbtc.json", &key(0x42));
+    let cwbtc_lock = lock_of(0x42);
+
+    // Six distinct wallet cells: three 100-cWBTC token cells (#1..#3) and
+    // three 10,000-CKB plain cells (#4..#6). Candidate sorting prefers the
+    // lower outpoint ids first, so without SQLite occupancy filtering every
+    // batch would deterministically re-pick #1 + #4 from the lagging index.
+    let cells = vec![
+        live_cell(1, &cwbtc_lock, Some(cwbtc_type_script()), 200, Some(TOKEN_100)),
+        live_cell(2, &cwbtc_lock, Some(cwbtc_type_script()), 200, Some(TOKEN_100)),
+        live_cell(3, &cwbtc_lock, Some(cwbtc_type_script()), 200, Some(TOKEN_100)),
+        live_cell(4, &cwbtc_lock, None, 10_000, None),
+        live_cell(5, &cwbtc_lock, None, 10_000, None),
+        live_cell(6, &cwbtc_lock, None, 10_000, None),
+    ];
+    let lag = Arc::new(StubIndexLag::lagging());
+    let gate = Arc::new(StubSendGate::default());
+    let (url, server) = stub_rpc_server(StubPudge {
+        chain: "ckb_testnet".into(),
+        genesis: faucet::pudge::PUDGE_GENESIS_HASH.into(),
+        cells: Arc::new(Mutex::new(cells)),
+        send_gate: Some(gate.clone()),
+        index_lag: Some(lag.clone()),
+    })
+    .await;
+    let node = Arc::new(PudgeNode::from_rpc(url.clone()));
+
+    let db = temp_db("cwbtc-lagging-index");
+    let clock = Arc::new(AtomicI64::new(T0));
+    let state = real_state(&db, clock.clone()).await;
+    let app = router(state.clone());
+    let engine = connect_dual_engine(&url, ckb_key_path, cwbtc_key_path).await;
+    let sender = Sender::new(
+        state.clone(),
+        node,
+        engine,
+        recovery_sender_cfg(),
+    );
+
+    // Batch 1: accepted into the mempool -> in-flight `broadcast`, spending
+    // token #1 + plain CKB #4. The lagging indexer does not yet show the
+    // spend or the batch's change outputs.
+    let (s1, b1) = post_claim_from(
+        &app,
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 31)),
+        json!({"asset": "cwbtc", "address": LockScript::short_address(&[0x71; 20]), "amount": 100, "request_id": "lag-cw-1"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{b1}");
+    let claim1 = b1["id"].as_i64().unwrap();
+    let r1 = sender.tick().await.unwrap();
+    assert_eq!((r1.batches_created, r1.batches_broadcast), (1, 1));
+    let inputs1 = batch_input_set(&state, 1).await;
+    assert_eq!(
+        inputs1,
+        HashSet::from([format!("{}:0", hex::encode(&[1u8; 32])), format!("{}:0", hex::encode(&[4u8; 32]))]),
+        "batch 1 spends token #1 + plain #4"
+    );
+
+    // Batch 2 while batch 1 is in flight and the index lags: the stub really
+    // serves batch 1's spent cells again, yet batch 2 must pick #2 + #5.
+    let served_before_b2 = lag.served_spent_cells();
+    let (s2, b2) = post_claim_from(
+        &app,
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 32)),
+        json!({"asset": "cwbtc", "address": LockScript::short_address(&[0x72; 20]), "amount": 100, "request_id": "lag-cw-2"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{b2}");
+    let claim2 = b2["id"].as_i64().unwrap();
+    let r2 = sender.tick().await.unwrap();
+    assert_eq!((r2.batches_created, r2.batches_broadcast), (1, 1));
+    assert!(
+        lag.served_spent_cells() > served_before_b2,
+        "lagging indexer must actually have served batch 1's already-spent cells"
+    );
+    let inputs2 = batch_input_set(&state, 2).await;
+    assert_eq!(
+        inputs2,
+        HashSet::from([format!("{}:0", hex::encode(&[2u8; 32])), format!("{}:0", hex::encode(&[5u8; 32]))]),
+        "batch 2 skips batch 1's in-flight inputs despite the lagging index"
+    );
+    assert!(inputs1.is_disjoint(&inputs2), "in-flight batches share no inputs");
+
+    // Batch 3: send times out (HTTP 504, node never saw it) -> in-flight
+    // `batched`. Its inputs #3 + #6 must also be protected while the index
+    // still serves every earlier cell as live.
+    gate.timeout_next_send.store(true, Ordering::SeqCst);
+    let served_before_b3 = lag.served_spent_cells();
+    let (s3, b3) = post_claim_from(
+        &app,
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 33)),
+        json!({"asset": "cwbtc", "address": LockScript::short_address(&[0x73; 20]), "amount": 100, "request_id": "lag-cw-3"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{b3}");
+    let claim3 = b3["id"].as_i64().unwrap();
+    let r3 = sender.tick().await.unwrap();
+    assert_eq!((r3.batches_created, r3.batches_broadcast), (1, 0));
+    assert_eq!(lag.served_spent_cells() - served_before_b3, 4, "batches 1+2 spent cells still advertised as live");
+    let inputs3 = batch_input_set(&state, 3).await;
+    assert_eq!(
+        inputs3,
+        HashSet::from([format!("{}:0", hex::encode(&[3u8; 32])), format!("{}:0", hex::encode(&[6u8; 32]))]),
+        "batch 3 uses the last unoccupied token + plain CKB cells"
+    );
+    assert!(inputs1.is_disjoint(&inputs3) && inputs2.is_disjoint(&inputs3));
+    let (tx_hash3, tx_hex3, status3): (String, Vec<u8>, String) =
+        sqlx::query_as("SELECT tx_hash, tx_hex, status FROM batches WHERE id = 3")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(status3, "batched", "timed-out batch stays in-flight as batched");
+
+    // All six wallet cells are now occupied by in-flight batches, yet the
+    // lagging index STILL advertises all six as live and exposes no change
+    // outputs: claim 4 must stay queued without creating a batch or reusing
+    // any in-flight input.
+    let served_before_b4 = lag.served_spent_cells();
+    let (s4, b4) = post_claim_from(
+        &app,
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 34)),
+        json!({"asset": "cwbtc", "address": LockScript::short_address(&[0x74; 20]), "amount": 100, "request_id": "lag-cw-4"}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK, "{b4}");
+    let claim4 = b4["id"].as_i64().unwrap();
+    let r4 = sender.tick().await.unwrap();
+    assert_eq!(r4.batches_created, 0, "no batch built from occupied in-flight inputs");
+    assert_eq!(r4.replays, 0, "batch 3 is still inside the replay backoff");
+    assert_eq!(lag.served_spent_cells() - served_before_b4, 4, "lagging index still serves all 6 wallet cells (4 already mempool-spent) as live");
+    assert_eq!(gate.sent_params().len(), 3, "no extra send for claim 4");
+    assert_eq!(claim_status(&app, claim4).await, "queued");
+    let total_occupancies: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM input_occupancies")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(total_occupancies, 6, "every wallet cell occupied at most once");
+
+    // Indexer catches up and batch 3's replay backoff elapses: batch 3
+    // replays the exact same persisted bytes/hash (never a rebuilt tx over
+    // re-served index cells) and becomes broadcast; claim 4 stays queued.
+    lag.active.store(false, Ordering::SeqCst);
+    clock.store(T0 + 30, Ordering::SeqCst);
+    let r5 = sender.tick().await.unwrap();
+    assert_eq!((r5.batches_created, r5.replays, r5.batches_broadcast), (0, 1, 1));
+    let sent = gate.sent_params();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent_tx_bytes(&sent[3]), tx_hex3, "batch 3 replay is byte-identical");
+    assert_eq!(sent_tx_hash(&sent[3]), tx_hash3);
+    assert_eq!(batch_input_set(&state, 3).await, inputs3);
+
+    // Node commits all three batches: claims 1–3 confirm under their
+    // original hashes, claim 4 remains queued, and occupancy is untouched.
+    gate.committed.store(true, Ordering::SeqCst);
+    let r6 = sender.tick().await.unwrap();
+    assert_eq!((r6.batches_confirmed, r6.batches_created), (3, 0));
+    assert_eq!(gate.sent_params().len(), 4);
+    for claim_id in [claim1, claim2, claim3] {
+        assert_eq!(claim_status(&app, claim_id).await, "confirmed");
+    }
+    assert_eq!(claim_status(&app, claim4).await, "queued");
+    let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM batches ORDER BY id")
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(statuses, vec!["confirmed", "confirmed", "confirmed"]);
+    assert_eq!(batch_input_set(&state, 1).await, inputs1);
+    assert_eq!(batch_input_set(&state, 2).await, inputs2);
+    assert_eq!(batch_input_set(&state, 3).await, inputs3);
+
+    drop(sender);
+    drop(app);
+    state.pool.close().await;
     std::fs::remove_file(&db).ok();
     std::fs::remove_dir_all(&dir).ok();
     server.abort();
