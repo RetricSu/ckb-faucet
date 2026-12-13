@@ -15,6 +15,7 @@
     "README.md, faucet/README.md, docs/development-and-testing.md, docs/pudge-release-ghcr.md updated to v0.1.1"
   ],
   "preserved_gates": [
+    "Least-privilege per-job GITHUB_TOKEN: workflow default contents:read only; test has contents:read only (no packages); gate has contents:read + packages:read for a fail-closed read-only absence probe (missing first package -> MANIFEST_UNKNOWN allowed; existing private package -> manifest read and rejected; any 401/403/auth/network error fails closed); only publish has contents:read + packages:write and re-checks tag absence before any registry write",
     "Private repository support: actions/checkout persist-credentials: true; remote branch + tag fetch precedes git config --unset-all extraheader",
     "Same-name remote version rejection via check-ghcr-tag-absent.sh (fail-closed on 401/403/timeout/network)",
     "Multi-arch linux/amd64 + linux/arm64 digest-only staging (push-by-digest=true, no release tag)",
@@ -37,6 +38,7 @@
     "reviewed_commit": "e74de8db4b1d3db11b831a87ba215eb0c8a74bd6",
     "verdict": "Pass (0 blocking/critical issues)",
     "review_limit": "Sentinel session had read/search tools only (no shell execution); conclusions were static line-by-line verification, cross-checked against leader-run test logs.",
+    "manager_followup_least_privilege": "Moved packages:write out of the workflow top level so test/gate no longer inherit package write access: test=contents:read, gate=contents:read+packages:read (fail-closed absence check), publish=contents:read+packages:write. Static assertions added to test-release-gate.sh section D; re-verified 53/53 gate checks, 60/60 default and 70/70 local-mock Rust tests before Sentinel incremental re-review.",
     "non_blocking_items_resolved": [
       "D1: docs/pudge-release-ghcr.md section 7 now labels v0.1.0 commands/counts as historical snapshots and records the v0.1.1 fix, 53/53 test results, and Sentinel convergence.",
       "O1: verify_ghcr_manifest.py evidence check renamed from latest_not_moved_to_v0_1_0 to latest_not_moved_to_release_digest.",

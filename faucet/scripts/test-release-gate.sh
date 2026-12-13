@@ -574,6 +574,12 @@ try:
     assert doc["concurrency"]["cancel-in-progress"] is False, doc["concurrency"]
     jobs = doc["jobs"]
     assert set(jobs) == {"test", "gate", "publish"}, jobs.keys()
+    assert doc.get("permissions") == {"contents": "read"}, doc.get("permissions")
+    assert jobs["test"]["permissions"] == {"contents": "read"}, jobs["test"]["permissions"]
+    assert jobs["gate"]["permissions"] == {"contents": "read", "packages": "read"}, jobs["gate"]["permissions"]
+    assert jobs["publish"]["permissions"] == {"contents": "read", "packages": "write"}, jobs["publish"]["permissions"]
+    assert "packages" not in jobs["test"]["permissions"]
+    assert "write" not in jobs["gate"]["permissions"].values()
     gate_names = [s["name"] for s in jobs["gate"]["steps"]]
     assert any("Enforce first-release gate" in n for n in gate_names), gate_names
     publish_steps = jobs["publish"]["steps"]
@@ -612,7 +618,7 @@ except ImportError:
     assert not re.search(r"type=raw,value=latest", text)
 print("Workflow static invariants OK")
 EOF
-ok "workflow enforces tag-only v0.1.1, remote tag-object fetch + --tag-ref, no workflow_dispatch, no latest, gate+verify before push"
+ok "workflow enforces tag-only v0.1.1, least-privilege per-job packages permissions, remote tag-object fetch + --tag-ref, no workflow_dispatch/latest, gate+verify before push"
 
 echo
 echo "ALL $PASS_COUNT synthetic release-gate checks PASSED"

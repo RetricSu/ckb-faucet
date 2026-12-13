@@ -37,14 +37,14 @@ git push origin v0.1.1
 
 工作流（Actions -> `faucet-release`）执行顺序：
 
-1. **`test` job**：`cargo test --locked --manifest-path faucet/Cargo.toml`（默认 real-only）与 `--features local-mock` 全量测试，任一失败即中止发布。
-2. **`gate` job**：拉取完整历史 → 使用 checkout 凭据拉取最新 `origin/main` 与真实远端标签对象到隔离 ref `refs/faucet-release-gate/tags/v0.1.1`（随后立即 `git config --unset-all` 移除凭据）→ 使用 `GITHUB_TOKEN` 登录 `ghcr.io` → 运行 `verify-release-gate.sh --tag-ref refs/faucet-release-gate/tags/v0.1.1 --require-annotated-tag --check-remote`，校验：
+1. **`test` job**（`permissions: contents: read`，无 `packages` 权限）：`cargo test --locked --manifest-path faucet/Cargo.toml`（默认 real-only）与 `--features local-mock` 全量测试，任一失败即中止发布。
+2. **`gate` job**（`permissions: contents: read, packages: read`，只读无写权限）：拉取完整历史 → 使用 checkout 凭据拉取最新 `origin/main` 与真实远端标签对象到隔离 ref `refs/faucet-release-gate/tags/v0.1.1`（随后立即 `git config --unset-all` 移除凭据）→ 使用 `GITHUB_TOKEN` 登录 `ghcr.io` → 运行 `verify-release-gate.sh --tag-ref refs/faucet-release-gate/tags/v0.1.1 --require-annotated-tag --check-remote`，校验：
    - 事件必须是 `push`，完整 ref 等于 `refs/tags/v0.1.1` 且标签名严格等于 `v0.1.1`（`workflow_dispatch` 已从触发器中移除，无法手动触发）；
    - `cargo metadata` 读取的 `faucet/Cargo.toml` 版本为 `0.1.1`，与 `v0.1.1` 完全一致；
    - 工作区干净；隔离 ref 中的真实远端标签对象类型必须是 `tag`（附注标签），且解引用到提交（拒绝轻量标签或指向 blob/tree 的标签），`HEAD == v0.1.1^{commit} == github.sha`，且该提交是 `origin/main` 的祖先；
-   - 远端 `ghcr.io/<owner>/ckb-faucet:v0.1.1` 确认不存在（已存在或无法确认均失败关闭）。
-3. **`publish` job（两阶段不可变制品发布，禁止“本地预检 A、重新构建推送 B”）**：
-   - 前置复检：先完成 GHCR 登录，再重新拉取 `origin/main` 与远端标签对象到隔离 ref，运行 `verify-release-gate.sh --event push --tag-ref refs/faucet-release-gate/tags/v0.1.1 --require-annotated-tag --check-remote` 复核提交、真实附注标签与远端同名标签缺席，防止私有仓库未认证 401/403、checkout 本地标签被改写或参数缺失导致流程必败；
+   - 以只读权限查询远端 `ghcr.io/<owner>/ckb-faucet:v0.1.1` 确认不存在：首发包尚不存在时 GHCR 返回 `not found` / `MANIFEST_UNKNOWN` 放行；包已存在（含私有包）时可读 manifest 并拒绝覆盖；任何 401/403/鉴权/网络错误一律失败关闭，绝不视为不存在。
+3. **`publish` job**（唯一持有 `permissions: contents: read, packages: write` 的 job；两阶段不可变制品发布，禁止“本地预检 A、重新构建推送 B”）：
+   - 前置复检：先完成 GHCR 登录，再重新拉取 `origin/main` 与远端标签对象到隔离 ref，运行 `verify-release-gate.sh --event push --tag-ref refs/faucet-release-gate/tags/v0.1.1 --require-annotated-tag --check-remote` 以写权限复核提交、真实附注标签与远端同名标签缺席（若 `gate` 只读查询受私有包策略限制失败关闭，此处亦须在写入前以 `packages: write` 明确确认缺席，401/403 绝不放行）；
    - 串行并发锁：`concurrency.group = faucet-release-<ref>` 且 `cancel-in-progress: false`，重跑或并发触发排队执行，并在暂存前、提升前复查远端同名标签，杜绝覆盖；
    - **阶段 1：按 digest 暂存多架构制品**：一次性构建 `linux/amd64,linux/arm64`，使用 `--output type=image,name=...,push=true,push-by-digest=true` **仅按不可变 digest 推送，不创建任何正式标签**（附 provenance + SBOM）；
    - **阶段 2：写入正式版本前验证将被发布的不可变制品**：
@@ -134,6 +134,7 @@ curl -fsS http://127.0.0.1:3000/api/config
 
 - **根因**：`v0.1.0` 附注标签对象 `5010263e` 指向提交 `9907f589`；run `49084964243` 中 `actions/checkout` 将解引用后的提交写入 runner 本地 `refs/tags/v0.1.0`，旧门禁 `git cat-file -t refs/tags/v0.1.0` 读到 `commit` 而非 `tag`，导致 `gate` 失败、`publish` 跳过。
 - **修复**：升版 `faucet` 至 `0.1.1`；`gate` 与 `publish` job 在 `git config --unset-all` 清除凭据之前，从 `origin` 拉取 `+refs/tags/${RELEASE_TAG}:refs/faucet-release-gate/tags/${RELEASE_TAG}`，并通过 `--tag-ref` 传入 `verify-release-gate.sh`；门禁限定 `--tag-ref` 只能为该标签的本地 ref 或 CI 隔离 ref，强制核验对象类型为 `tag`、可解引用为提交、`HEAD == tag^{commit} == github.sha` 且为 `origin/main` 祖先。私有仓库凭据、同名版本拒绝、双架构 staged digest、逐平台运行时验证、最终 promotion 绑定与禁止 `:latest` 全部保留。
+- **最小权限收口（经理复核整改）**：移除顶层 `packages: write`，改为按 job 授予——`test` 仅 `contents: read`；`gate` 为 `contents: read + packages: read`（首发包不存在时 GHCR 返回 `MANIFEST_UNKNOWN` 放行，已存在私有包可读 manifest 拒绝覆盖，401/403 仍失败关闭）；仅 `publish` 持有 `contents: read + packages: write`，并在任何 registry 写入前复查同名标签缺席。静态门禁已断言各 job 权限边界。
 - **本地实测**（macOS arm64 / Docker Desktop 29.2.0，仅本地改动，无远程写入）：
   - `cargo test --offline --locked --manifest-path faucet/Cargo.toml`：60/60 通过；`--features local-mock`：70/70 通过。
   - `bash faucet/scripts/test-release-gate.sh`：**53/53** 通过（新增 checkout 本地标签改写复现、隔离远端附注标签成功路径、轻量远端标签、blob 目标附注标签、标签提交与 HEAD/事件 SHA 不一致、HEAD 匹配标签但事件 SHA 不匹配、Cargo 版本不匹配、旧版 `v0.1.0` 拒绝及 fetch/清凭据顺序静态断言）。
