@@ -262,7 +262,7 @@ def main() -> None:
             "oci_config_labels_match_release",
             ("official_tag_absent_before_promotion" if args.phase == "stage" else "tag_resolves_to_staged_digest"),
             ("stage_digests_bound_to_publish" if args.phase == "publish" and args.stage_evidence else "stage_evidence_not_supplied"),
-            "latest_not_moved_to_v0_1_0",
+            "latest_not_moved_to_release_digest",
         ],
         "verified_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }

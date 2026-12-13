@@ -118,17 +118,25 @@ curl -fsS http://127.0.0.1:3000/api/config
   ```
   （也可在宿主机安装 sqlite3 后对挂载卷执行同一 `.backup` 命令；恢复前保持 `FAUCET_NO_SENDER=true` 并核对在途批次。）
 
-## 7. 首发门禁验证边界（task_100a3ac49d）
+## 7. 首发门禁验证边界与复核记录
+
+### 历史验证记录（v0.1.0 阶段，task_100a3ac49d / task_8551700ac1）
+
+> 以下命令与计数对应 v0.1.0 阶段的历史验证快照；当前发布版本与唯一放行标签已为 `v0.1.1`，请使用第 1～3 章的 `v0.1.1` 命令。
 
 - 已在 macOS arm64 / Docker Desktop 29.2.0 实测：
-  - `bash faucet/scripts/test-release-gate.sh`：41 项离线合成检查全部通过（覆盖成功路径、Cargo/提交/入口校验失败、同名版本拒绝、401/403/超时失败关闭、跨域 307 重定向剥离凭据、禁止 `:latest` 与本地推送/手动触发旁路、Linux 等效 GNU stat/docker0 网关/密钥属主冒烟分支，以及不可变 digest 暂存 → 逐平台 manifest/config/layer digest 绑定 → `imagetools create` 提升；在 arm64 制品篡改、publish digest 不一致或运行时预检失败时断言 `v0.1.0` 未被写入）。
-  - `bash faucet/scripts/publish-ghcr.sh --version v0.1.0`：真实构建正式候选镜像，OCI 标签、`--help` real-only 边界、裸启动与缺失密钥退出码非 0，以及 loopback `pudge_stub` 实模式启动 `/healthz` + `/api/config` 检查全部通过，且未改动既有本地 `:latest`。
+  - `bash faucet/scripts/test-release-gate.sh`：当时 41 项离线合成检查全部通过（覆盖成功路径、Cargo/提交/入口校验失败、同名版本拒绝、401/403/超时失败关闭、跨域 307 重定向剥离凭据、禁止 `:latest` 与本地推送/手动触发旁路、Linux 等效 GNU stat/docker0 网关/密钥属主冒烟分支，以及不可变 digest 暂存 → 逐平台 manifest/config/layer digest 绑定 → `imagetools create` 提升；在 arm64 制品篡改、publish digest 不一致或运行时预检失败时断言正式标签未被写入）。
+  - 历史候选构建 `publish-ghcr.sh --version v0.1.0` 通过（v0.1.1 门禁已拒绝旧版本号）。
   - 项目验收 `cargo test --offline --locked --manifest-path faucet/Cargo.toml` 通过。
-- 未在本工作树执行远程 GHCR 推送、打 Git 标签或推送 `main`：实际 GitHub 云端 `push-by-digest` 暂存、双架构（amd64 原生 + arm64 QEMU）完整启动冒烟、digest 提升与 `release-evidence.json` 制品证据将在后续专用执行单推送 `v0.1.0` tag 时产生。
+- 历史回归修复（task_8551700ac1）：修复 `test-release-gate.sh` 提升前未生成 stage 证据的中断、`publish` job 复检漏传 `--check-remote` 且位于 GHCR 登录之前的问题，并在当时达到 46 项离线合成检查通过。
 
-### 发布阻塞回归修复复核（task_8551700ac1）
+### v0.1.1 首发准备：附注标签校验修复与复核收敛（task_e6671b6fd3）
 
-- 修复 `07a9404` 引入的 `test-release-gate.sh` 中断：测试现按 CI 流程先运行 `--phase stage` 生成 `stage-promote.json` 再执行提升，并断言提升脚本不覆盖输入 stage 证据；mock `docker` 提前创建，运行时预检失败用例真实命中裸启动退出 0 分支（含 `MOCK_BARE_EXIT=1` 阴性对照与 registry PUT 日志断言）。
-- 修复 `faucet-release.yml` `publish` job 复检步骤漏传 `--check-remote` 且位于 GHCR 登录之前的问题（Buildx 与 GHCR 登录已前移），并在离线静态门禁中断言该参数与登录顺序。
-- `promote-ghcr-release.sh` 在写入任何正式标签前校验输入 stage 证据存在、平台集合完整且与临时重检结果一致；`aborted_request_future_leaves_no_open_write_txn` 改为 4 线程 + Barrier 并发 + 写锁竞争下跨释放点取消 HTTP 请求（0.5–6.8ms 对 5ms 持锁），复现并修复了 sqlx 0.8 `Pool::begin_with("BEGIN IMMEDIATE")` 在 `lock_handle()` 阶段取消导致脏连接回池（`begin_with at non-zero transaction depth` / `database is locked`）的缺陷：新增 `WriteTx` 在事务未正常提交/回滚时 `close_on_drop` 关闭连接而非归还连接池。
-- 当前 `bash faucet/scripts/test-release-gate.sh` 共 46 项离线合成检查全部通过；取消并发回归连跑 50 轮通过；默认与 `--features local-mock` Rust 测试全绿。
+- **根因**：`v0.1.0` 附注标签对象 `5010263e` 指向提交 `9907f589`；run `49084964243` 中 `actions/checkout` 将解引用后的提交写入 runner 本地 `refs/tags/v0.1.0`，旧门禁 `git cat-file -t refs/tags/v0.1.0` 读到 `commit` 而非 `tag`，导致 `gate` 失败、`publish` 跳过。
+- **修复**：升版 `faucet` 至 `0.1.1`；`gate` 与 `publish` job 在 `git config --unset-all` 清除凭据之前，从 `origin` 拉取 `+refs/tags/${RELEASE_TAG}:refs/faucet-release-gate/tags/${RELEASE_TAG}`，并通过 `--tag-ref` 传入 `verify-release-gate.sh`；门禁限定 `--tag-ref` 只能为该标签的本地 ref 或 CI 隔离 ref，强制核验对象类型为 `tag`、可解引用为提交、`HEAD == tag^{commit} == github.sha` 且为 `origin/main` 祖先。私有仓库凭据、同名版本拒绝、双架构 staged digest、逐平台运行时验证、最终 promotion 绑定与禁止 `:latest` 全部保留。
+- **本地实测**（macOS arm64 / Docker Desktop 29.2.0，仅本地改动，无远程写入）：
+  - `cargo test --offline --locked --manifest-path faucet/Cargo.toml`：60/60 通过；`--features local-mock`：70/70 通过。
+  - `bash faucet/scripts/test-release-gate.sh`：**53/53** 通过（新增 checkout 本地标签改写复现、隔离远端附注标签成功路径、轻量远端标签、blob 目标附注标签、标签提交与 HEAD/事件 SHA 不一致、HEAD 匹配标签但事件 SHA 不匹配、Cargo 版本不匹配、旧版 `v0.1.0` 拒绝及 fetch/清凭据顺序静态断言）。
+  - `bash faucet/scripts/publish-ghcr.sh --version v0.1.1`：干净工作区下真实构建本地候选镜像，OCI 标签、`--help` real-only、裸启动/缺密钥拒启（退出码均为 1）及 loopback `pudge_stub` 实模式启动冒烟全部通过，本地 `:latest` 未改动。
+- **Sentinel 独立只读复核收敛**：Sentinel（Pi `kimi-coding/kimi-for-coding`）审查 `e74de8d` 给出 **Pass（0 阻断项）**；其 3 项非阻断建议（§7 历史命令与计数易误导、证据检查名残留 `latest_not_moved_to_v0_1_0`、事件 SHA 不匹配用例构造状态与描述不完全吻合）已全部修复并复测通过。Sentinel 会话未暴露命令执行工具，测试由主会话实际运行并交叉核对。
+- **未验证项**：GitHub Actions 云端 `faucet-release.yml` 全流程（含私有 GHCR `push-by-digest`、QEMU arm64 冒烟、`imagetools create` 提升）需待经理验收后创建唯一发布执行单推送 `v0.1.1` 附注标签时产生。

@@ -498,21 +498,25 @@ git -C "$TMP/repo" push -qf origin v0.1.1
 git -C "$TMP/repo" fetch --no-tags -q origin "+refs/tags/v0.1.1:${REMOTE_TAG_REF}"
 git -C "$TMP/repo" checkout -q main
 expect_fail "remote tag dereferencing to a different commit than HEAD/event SHA rejected" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.1 --tag-ref "$REMOTE_TAG_REF" --main-ref origin/main --expected-sha "$MAIN_SHA" --require-annotated-tag --check-remote
+
 git -C "$TMP/repo" push -qf origin "$MAIN_SHA:refs/heads/main"
 git -C "$TMP/repo" fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
-expect_fail "event SHA mismatch rejected even when HEAD matches remote tag commit" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.1 --tag-ref "$REMOTE_TAG_REF" --main-ref origin/main --expected-sha "$NEXT_SHA" --require-annotated-tag --check-remote
-
-git -C "$TMP/repo" tag -d v0.1.1 >/dev/null
-git -C "$TMP/repo" tag -a v0.1.1 -m "release v0.1.1" "$MAIN_SHA"
+git -C "$TMP/repo" tag -f -a v0.1.1 -m "release v0.1.1" "$MAIN_SHA"
 git -C "$TMP/repo" push -qf origin v0.1.1
 git -C "$TMP/repo" fetch --no-tags -q origin "+refs/tags/v0.1.1:${REMOTE_TAG_REF}"
+expect_fail "event SHA mismatch rejected even when HEAD matches remote tag commit" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.1 --tag-ref "$REMOTE_TAG_REF" --main-ref origin/main --expected-sha "$NEXT_SHA" --require-annotated-tag --check-remote
 
 printf '[package]\nname = "faucet"\nversion = "0.1.2"\nedition = "2021"\n' > "$TMP/repo/faucet/Cargo.toml"
 git -C "$TMP/repo" add faucet/Cargo.toml
 git -C "$TMP/repo" -c user.name=Test -c user.email=test@example.com commit -qm "bump"
-git -C "$TMP/repo" push -q origin main
-expect_fail "Cargo version mismatch (0.1.2 vs v0.1.1) rejected" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.1 --tag-ref "$REMOTE_TAG_REF" --main-ref origin/main --require-annotated-tag --check-remote
+BUMP_SHA="$(git -C "$TMP/repo" rev-parse HEAD)"
+git -C "$TMP/repo" tag -f -a v0.1.1 -m "bump" "$BUMP_SHA"
+git -C "$TMP/repo" push -qf origin v0.1.1
+git -C "$TMP/repo" fetch --no-tags -q origin "+refs/tags/v0.1.1:${REMOTE_TAG_REF}"
+expect_fail "Cargo version mismatch (0.1.2 vs v0.1.1) rejected with HEAD matching tag commit" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.1 --tag-ref "$REMOTE_TAG_REF" --main-ref origin/main --expected-sha "$BUMP_SHA" --require-annotated-tag --check-remote
 git -C "$TMP/repo" reset -q --hard HEAD~1
+git -C "$TMP/repo" tag -f -a v0.1.1 -m "release v0.1.1" "$MAIN_SHA"
+git -C "$TMP/repo" push -qf origin v0.1.1
 git -C "$TMP/repo" push -qf origin main
 
 step "C. Candidate image verification + local push/latest bypass rejection"
