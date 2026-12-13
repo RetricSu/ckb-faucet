@@ -57,6 +57,8 @@ IMAGE="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
 if [ -z "$SHORT_SHA" ]; then SHORT_SHA="$(printf '%s' "$REVISION" | cut -c1-7)"; fi
 
 echo "===== Re-verify staged immutable artifact before promotion ====="
+RECHECK_EVIDENCE="$(mktemp "${TMPDIR:-/tmp}/faucet-stage-recheck.XXXXXX.json")"
+trap 'rm -f "$RECHECK_EVIDENCE"' EXIT
 python3 "$SCRIPT_DIR/verify_ghcr_manifest.py" \
   --phase stage \
   --image "$IMAGE" \
@@ -65,7 +67,7 @@ python3 "$SCRIPT_DIR/verify_ghcr_manifest.py" \
   --version "$TAG" \
   --revision "$REVISION" \
   --source "$SOURCE" \
-  --evidence-out "$STAGE_EVIDENCE"
+  --evidence-out "$RECHECK_EVIDENCE"
 
 echo "===== Confirm official tag ${IMAGE}:${TAG} is still absent ====="
 bash "$SCRIPT_DIR/check-ghcr-tag-absent.sh" "${IMAGE}:${TAG}"

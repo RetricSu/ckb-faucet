@@ -33,7 +33,7 @@
     "manager_intervention_immutable_artifact": {
       "concern": "Pre-push verification tested a separately built single-arch local candidate while CI rebuilt and pushed amd64/arm64; identical build args/labels do not prove the verified image is the published artifact.",
       "resolution": "Replaced rebuild-then-push with digest-only staging of the multi-arch artifact, pre-promotion verification of the exact staged index/manifest/config/layer digests and pulled-artifact runtime checks, and tag promotion via imagetools create bound by stage-vs-publish per-platform digest comparison. Added regression tests asserting no official tag write on tampered artifact, runtime pre-check failure, existing tag, or publish-stage digest mismatch.",
-      "round_3_sentinel": "pending"
+      "round_3_sentinel": "Approve on 025ca7af2fc4846f6abb079fe2db69f52b95a8eb: confirmed no rebuild/bypass/tag-misbinding, push-by-digest + imagetools create compatible with GHA docker-container builder, and zero official tag writes on artifact mismatch or pre-check failure. Info items (avoid overwriting input stage-evidence.json on re-check, drop redundant chmod in test, document --expected-repo-digest) cleaned up in final commit."
     }
   },
   "verification_results": {

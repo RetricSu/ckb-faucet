@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Pre-publication verification of the official Pudge release image.
 #
-# Runs against the locally built candidate image before any multi-arch push:
+# Runs against the pulled, digest-staged multi-arch artifact before the
+# official v0.1.0 tag is written (or against a local candidate build):
+#   0. Optional immutable binding (--expected-repo-digest <image>@sha256:...):
+#      local image .RepoDigests must contain the exact staged manifest digest.
 #   1. OCI metadata: org.opencontainers.image.{version,revision,source,created,title}
 #      must match the exact release coordinates (full 40-char git revision,
 #      https source URL, non-unknown ISO-8601 UTC creation timestamp).
@@ -44,7 +47,8 @@ trap 'exit 143' TERM
 usage() {
   cat <<'EOF'
 Usage: bash faucet/scripts/verify-release-image.sh \
-  --image REF --version v0.1.0 --revision FULL_GIT_SHA --source HTTPS_URL [--created ISO8601] [--stub-bin PATH]
+  --image REF --version v0.1.0 --revision FULL_GIT_SHA --source HTTPS_URL \
+  [--created ISO8601] [--stub-bin PATH] [--expected-repo-digest REF@sha256:DIGEST]
 EOF
 }
 

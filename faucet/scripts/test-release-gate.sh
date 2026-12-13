@@ -200,7 +200,6 @@ expect_fail "stage phase refuses when official v0.1.0 tag already exists" env FA
   --phase stage --image "$LOCAL_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
   --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --evidence-out "$TMP/stage-early.json"
 
-chmod +x "$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh"
 FAUCET_REGISTRY_INSECURE_LOCAL=1 bash "$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh" \
   --image "$PROMOTE_IMAGE" --tag v0.1.0 --digest "$DIGEST" --revision "$REV" \
   --source https://github.com/RetricSu/ckb-faucet --short-sha aaaaaaa \
