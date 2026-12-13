@@ -39,10 +39,17 @@
     "result": "PASS 8/8 (default real-only + local-mock locked tests, image boundary, dual-asset CKB/cWBTC claims to confirmed, idempotency + 409, restart persistence without duplicate broadcast, CKB-only + intake-only single-key mode, wallet-isolation refusal, image/sample credential hygiene)"
   },
   "pending_push_security_audit": {
-    "range": "origin/main..HEAD (77 commits, 92 added paths)",
-    "sensitive_paths": "none (.env, .secrets/, *.pem, *.key, *.db not committed; only .env.example)",
-    "secret_patterns": "no GitHub tokens, PEM private keys, AWS keys or bearer tokens; only deterministic synthetic test fixture (0x42*32) in faucet/tests/pudge.rs for 0600/address-mismatch refusal tests",
-    "largest_blob_bytes": 195917,
+    "remote_tracking_ref": "origin/main",
+    "start_sha": "580e504cd1684723181c7c6540139511779e638e",
+    "audited_end_sha": "0c96cf2bcd11ac575b00bd088b41351f81f66e36",
+    "range": "580e504cd1684723181c7c6540139511779e638e..0c96cf2bcd11ac575b00bd088b41351f81f66e36",
+    "commit_count": 84,
+    "baseline_note": "Earlier 77-commit scan covered only origin/main..d4e8f08 (local main baseline before this task). Full pending range to c14d2e5 is 83 commits; to 0c96cf2 is 84 commits.",
+    "coverage": "Walked `git ls-tree -r` of all 84 commits (not only diff additions, so modified/deleted/merge-introduced blobs are included): 319 unique blobs, 308 text blobs scanned (binaries/locks/>1MB skipped; largest blob 195917 bytes, evidence/task-40b7e631c3-real-cwbtc-desktop.png). Patterns: GitHub tokens (ghp_/gho_/ghu_/ghs_/ghr_/github_pat_), JSON private_key 64-hex, PEM private key blocks, AWS AKIA keys, API/bearer tokens, generic 48+ hex secret assignments; sensitive paths (.env*, .secrets/, *.pem, *.key, *.p12, *.db*).",
+    "sensitive_paths": [],
+    "non_fixture_secret_hits": [],
+    "allowed_fixture_match": "faucet/tests/pudge.rs deterministic synthetic key (0x42 repeated 32 bytes) used for 0600-permission and address-mismatch refusal tests; no sensitive values reproduced here.",
+    "evidence_commit_verification_method": "This evidence update only changes this JSON file. Before committing, `git diff --cached` was scanned with the same patterns; immediately after committing, the identical full-tree scanner is re-run over origin/main..<final-HEAD> (expected 85 commits, 320 unique blobs) and the final HEAD SHA + result are reported in the delivery summary to avoid self-referential hash embedding.",
     "remote_repo_visibility": "private"
   },
   "ghcr_push_not_executed": {
