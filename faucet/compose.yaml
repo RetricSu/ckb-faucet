@@ -32,7 +32,7 @@ name: ${FAUCET_COMPOSE_PROJECT:-pudge-faucet}
 
 services:
   faucet:
-    image: ${FAUCET_IMAGE:-ghcr.io/retricsu/ckb-faucet:v0.1.0}
+    image: ${FAUCET_IMAGE:-ghcr.io/retricsu/ckb-faucet:v0.1.1}
     user: "${FAUCET_RUN_USER:-10001:10001}"
     ports:
       # Loopback-only by default; terminate TLS / auth at your ingress.

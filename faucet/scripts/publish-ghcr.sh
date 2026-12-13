@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Build and verify the official Pudge v0.1.0 release image locally.
+# Build and verify the official Pudge v0.1.1 release image locally.
 #
 # Local builds NEVER push to GHCR and NEVER create or move `:latest`.
 # Remote publication is exclusively performed by .github/workflows/faucet-release.yml
-# when the annotated `v0.1.0` tag (matching faucet/Cargo.toml, on origin/main)
+# when the annotated `v0.1.1` tag (matching faucet/Cargo.toml, on origin/main)
 # is pushed. Local `--push`, `--force-retag`, and `--no-latest` are rejected.
 #
 # Usage:
-#   bash faucet/scripts/publish-ghcr.sh --version v0.1.0
-#   bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --allow-dirty   # local dev only
+#   bash faucet/scripts/publish-ghcr.sh --version v0.1.1
+#   bash faucet/scripts/publish-ghcr.sh --version v0.1.1 --allow-dirty   # local dev only
 #
 # Requires: Docker Buildx, git, python3, and cargo (for the loopback startup
 # smoke test; pass --skip-startup-smoke only on minimal hosts without Rust).
@@ -21,17 +21,17 @@ SKIP_SMOKE=0
 
 usage() {
   cat <<'EOF'
-Usage: bash faucet/scripts/publish-ghcr.sh --version v0.1.0 [options]
+Usage: bash faucet/scripts/publish-ghcr.sh --version v0.1.1 [options]
 
 Options:
-  --version TAG            Canonical first-release tag (must be v0.1.0)
+  --version TAG            Canonical first-release tag (must be v0.1.1)
   --image REF              Registry image (default: ghcr.io/retricsu/ckb-faucet)
   --allow-dirty            Allow local uncommitted build (still enforces Cargo version + image checks)
   --skip-startup-smoke     Skip loopback real-mode startup check (bare-start check still runs)
   -h, --help               Show this help
 
 Note: --push, --force-retag and :latest are intentionally unsupported.
-Publish only via: git tag -a v0.1.0 -m "Pudge dual-asset faucet v0.1.0" && git push origin v0.1.0
+Publish only via: git tag -a v0.1.1 -m "Pudge dual-asset faucet v0.1.1" && git push origin v0.1.1
 EOF
 }
 
@@ -47,7 +47,7 @@ while [ $# -gt 0 ]; do
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
     --skip-startup-smoke) SKIP_SMOKE=1; shift ;;
     --push|--force-retag|--no-latest)
-      echo "FAIL: '$1' is disabled by the v0.1.0 first-release gate. Local scripts cannot push or overwrite GHCR tags or move :latest; publish only via the annotated v0.1.0 tag workflow." >&2
+      echo "FAIL: '$1' is disabled by the v0.1.1 first-release gate. Local scripts cannot push or overwrite GHCR tags or move :latest; publish only via the annotated v0.1.1 tag workflow." >&2
       exit 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -91,7 +91,7 @@ else
 fi
 
 step "3/4 Build local single-arch release image (no :latest, no push)"
-# Explicitly only :v0.1.0 and :sha-<short>; never tag or push :latest.
+# Explicitly only :v0.1.1 and :sha-<short>; never tag or push :latest.
 BUILD_TAGS=(-t "${IMAGE}:${VERSION}" -t "${IMAGE}:sha-${SHORT_SHA}")
 docker buildx build \
   --load \

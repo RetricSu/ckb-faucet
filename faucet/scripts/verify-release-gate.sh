@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
-# Shared first-release gate for the official Pudge GHCR image (v0.1.0).
+# Shared first-release gate for the official Pudge GHCR image (v0.1.1).
 # Used by .github/workflows/faucet-release.yml before any registry write and
 # available locally for dry-run validation:
-#   bash faucet/scripts/verify-release-gate.sh --event local-check --tag v0.1.0
+#   bash faucet/scripts/verify-release-gate.sh --event local-check --tag v0.1.1
 #
 # Enforced invariants:
 #   * Release entry: only a `push` event of the canonical annotated tag
-#     `v0.1.0` (no workflow_dispatch, no faucet-v0.1.0, no prerelease/other tag).
-#   * Cargo version: faucet/Cargo.toml `version` must equal the tag (0.1.0).
-#   * Source commit: clean working tree; annotated tag exists; HEAD == tag
-#     commit == --expected-sha; tag commit is an ancestor of origin/main.
-#   * Remote uniqueness (--check-remote): ghcr.io/<repo>:v0.1.0 must be
+#     `v0.1.1` (no workflow_dispatch, no faucet-v0.1.1, no prerelease/other tag).
+#   * Cargo version: faucet/Cargo.toml `version` must equal the tag (0.1.1).
+#   * Source commit: clean working tree; annotated tag exists at --tag-ref
+#     (CI fetches the real remote tag object into an isolated ref because
+#     actions/checkout can rewrite the runner-local refs/tags/<tag> to the
+#     peeled commit); HEAD == tag commit == --expected-sha; tag commit is an
+#     ancestor of origin/main.
+#   * Remote uniqueness (--check-remote): ghcr.io/<repo>:v0.1.1 must be
 #     confirmed absent; any registry/auth/network error fails closed.
 set -euo pipefail
 
 IMAGE="${FAUCET_GHCR_IMAGE:-ghcr.io/retricsu/ckb-faucet}"
-REQUIRED_TAG="v0.1.0"
+REQUIRED_TAG="v0.1.1"
 EVENT_NAME=""
 TAG=""
+TAG_REF=""
 MAIN_REF="origin/main"
 EXPECTED_SHA=""
 REQUIRE_ANNOTATED=0
@@ -33,15 +37,16 @@ trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'
-Usage: bash faucet/scripts/verify-release-gate.sh --event EVENT --tag v0.1.0 [options]
+Usage: bash faucet/scripts/verify-release-gate.sh --event EVENT --tag v0.1.1 [options]
 
 Options:
   --event EVENT            Trigger event: 'push' (CI release) or 'local-check' (dry run)
-  --tag TAG                Release tag (must be canonical v0.1.0)
+  --tag TAG                Release tag (must be canonical v0.1.1)
+  --tag-ref REF            Git ref to inspect for the tag (default: refs/tags/TAG; CI passes the isolated ref fetched from origin)
   --main-ref REF           Main branch ref for ancestry check (default: origin/main)
   --expected-sha SHA       Require HEAD to equal this commit (e.g. github.sha)
   --require-annotated-tag  Require an annotated Git tag (mandatory for --event push)
-  --check-remote           Require remote <image>:v0.1.0 to be confirmed absent (mandatory for push)
+  --check-remote           Require remote <image>:v0.1.1 to be confirmed absent (mandatory for push)
   --allow-dirty            Allow uncommitted changes in local-check mode only
   -h, --help               Show this help
 EOF
@@ -49,11 +54,12 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --event|--tag|--main-ref|--expected-sha)
+    --event|--tag|--tag-ref|--main-ref|--expected-sha)
       [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }
       case "$1" in
         --event) EVENT_NAME="$2" ;;
         --tag) TAG="$2" ;;
+        --tag-ref) TAG_REF="$2" ;;
         --main-ref) MAIN_REF="$2" ;;
         --expected-sha) EXPECTED_SHA="$2" ;;
       esac
@@ -88,6 +94,11 @@ else
 fi
 [ "$TAG" = "$REQUIRED_TAG" ] \
   || fail "tag '$TAG' is not allowed; only canonical '$REQUIRED_TAG' can publish the first release (faucet-* / prerelease / other tags rejected)"
+if [ -z "$TAG_REF" ]; then TAG_REF="refs/tags/${TAG}"; fi
+case "$TAG_REF" in
+  "refs/tags/${TAG}"|"refs/faucet-release-gate/tags/${TAG}") ;;
+  *) fail "--tag-ref must be refs/tags/${TAG} or refs/faucet-release-gate/tags/${TAG} (got '$TAG_REF')" ;;
+esac
 
 step "2/4 Validate Cargo version"
 command -v cargo >/dev/null 2>&1 || fail "cargo is required to read faucet/Cargo.toml version"
@@ -111,22 +122,25 @@ if [ -n "$(git status --porcelain)" ]; then
   fi
 fi
 REVISION="$(git rev-parse HEAD)"
-if [ "$EVENT_NAME" = "push" ] || git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
-  TAG_TYPE="$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)"
+if [ "$EVENT_NAME" = "push" ] || git rev-parse --verify --quiet "${TAG_REF}^{commit}" >/dev/null 2>&1; then
+  TAG_OBJECT="$(git rev-parse --verify "$TAG_REF" 2>/dev/null)" \
+    || fail "tag $TAG ref '$TAG_REF' not found; fetch the remote tag first"
+  TAG_TYPE="$(git cat-file -t "$TAG_REF" 2>/dev/null || true)"
   if [ "$REQUIRE_ANNOTATED" -eq 1 ]; then
-    [ "$TAG_TYPE" = "tag" ] || fail "tag $TAG must be an annotated tag (found '${TAG_TYPE:-missing}')"
+    [ "$TAG_TYPE" = "tag" ] || fail "tag $TAG (ref $TAG_REF) must be an annotated tag (found '${TAG_TYPE:-missing}')"
   fi
-  TAG_COMMIT="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+  TAG_COMMIT="$(git rev-parse --verify "${TAG_REF}^{commit}" 2>/dev/null)" \
+    || fail "tag $TAG (ref $TAG_REF) does not dereference to a commit"
   [ "$REVISION" = "$TAG_COMMIT" ] || fail "HEAD ($REVISION) does not match tag $TAG commit ($TAG_COMMIT)"
   git rev-parse --verify --quiet "${MAIN_REF}^{commit}" >/dev/null 2>&1 \
     || fail "main branch ref '$MAIN_REF' not found locally; fetch it first"
   git merge-base --is-ancestor "$TAG_COMMIT" "$MAIN_REF" \
     || fail "tag commit $TAG_COMMIT is not an ancestor of $MAIN_REF"
-  echo "Source commit $REVISION is annotated tag $TAG on $MAIN_REF"
+  echo "Source commit $REVISION matches tag $TAG object $TAG_OBJECT ($TAG_REF) on $MAIN_REF"
 elif [ "$EVENT_NAME" = "local-check" ]; then
-  echo "Tag $TAG not created locally yet; allowing local candidate build only (HEAD=$REVISION)"
+  echo "Tag $TAG not created at '$TAG_REF' yet; allowing local candidate build only (HEAD=$REVISION)"
 else
-  fail "tag $TAG not found locally; fetch tags first"
+  fail "tag $TAG not found at '$TAG_REF'; fetch the remote tag first"
 fi
 if [ -n "$EXPECTED_SHA" ]; then
   [ "$REVISION" = "$EXPECTED_SHA" ] || fail "HEAD ($REVISION) != expected sha ($EXPECTED_SHA)"
