@@ -1,7 +1,7 @@
 # Dual-asset CKB + cWBTC overlay for faucet/compose.yaml.
 # Loaded automatically when COMPOSE_FILE=compose.yaml:compose.dual-asset.yaml
 # (the default in .env.example), or explicitly:
-#   docker compose -f compose.yaml -f compose.dual-asset.yaml up --build -d
+#   docker compose -f compose.yaml -f compose.build.yaml -f compose.dual-asset.yaml up --build -d
 # Requires FAUCET_CWBTC_SECRET_FILE in addition to FAUCET_CKB_SECRET_FILE.
 
 services:

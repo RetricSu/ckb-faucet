@@ -18,7 +18,7 @@
 | `faucet/Dockerfile` | 多阶段 release 构建（`cargo build --release --locked`），运行时非 root `10001:10001`；写入 OCI `source` / `version` / `revision` / `created` 标签 |
 | `.github/workflows/faucet-release.yml` | 打 tag 或手动触发：先跑默认与 `local-mock` 锁定测试，再用 `GITHUB_TOKEN`（`packages: write`）构建并推送多架构镜像（含 provenance + SBOM + GHA 构建缓存） |
 | `faucet/scripts/publish-ghcr.sh` | 本地一键构建并校验正式镜像；加 `--push` 时用带 `write:packages` 的凭据登录 `ghcr.io` 并推送多架构 manifest |
-| `faucet/compose.yaml` + `faucet/.env.example` | 默认 `FAUCET_IMAGE=ghcr.io/retricsu/ckb-faucet:v0.1.0`；保留 `build:` 段以支持源码 `--build` |
+| `faucet/compose.yaml` + `faucet/compose.build.yaml` + `faucet/.env.example` | 默认 `FAUCET_IMAGE=ghcr.io/retricsu/ckb-faucet:v0.1.0`；`compose.yaml` 仅拉取正式镜像，源码构建需显式叠加 `compose.build.yaml` |
 
 ## 2. 发布方式 A：GitHub Actions 自动发布（推荐）
 
@@ -35,8 +35,8 @@ git push origin v0.1.0
 1. **`test` job**：`cargo test --locked --manifest-path faucet/Cargo.toml`（默认 real-only）与 `--features local-mock` 全量测试，任一失败即中止发布。
 2. **`publish` job**：校验并规范化版本号（支持 `v0.1.0` 或 `faucet-v0.1.0`，其他格式直接报错）→ QEMU + Buildx → 使用 `${{ secrets.GITHUB_TOKEN }}` 登录 `ghcr.io` → 构建 `linux/amd64,linux/arm64` 并推送 `v0.1.0`、`latest`、`sha-<short>` → 在 Job Summary 输出不可变 digest。
 
-也可以在 GitHub 页面手动触发：**Actions -> faucet-release -> Run workflow**。
-- 填入 `version`（如 `v0.1.0`）：校验格式后按正式版本发布并更新 `latest`。
+- 也可以在 GitHub 页面手动触发：**Actions -> faucet-release -> Run workflow**。
+- 填入 `version`（如 `v0.1.0`）：校验格式后按正式版本发布并更新 `latest`（预发布版本如 `v0.1.0-rc.1` 不更新 `latest`）。
 - 留空 `version`：只发布 `sha-<short>` 快照，不移动 `latest`。
 
 ## 3. 发布方式 B：本地脚本构建与推送（首发备用路径）
@@ -65,7 +65,7 @@ GHCR_USER=RetricSu GHCR_TOKEN=<pat-with-write:packages> \
   bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --push
 ```
 
-安全约束：脚本要求工作区干净（未提交改动需先提交，或显式加 `--allow-dirty`）；令牌只通过 stdin 传给 `docker login --password-stdin`，不写入磁盘或命令行参数。
+安全约束：脚本要求工作区干净（`--push` 一律拒绝未提交改动；仅本地校验构建可加 `--allow-dirty`）；令牌只通过 stdin 传给 `docker login --password-stdin`，且写入临时 `DOCKER_CONFIG` 目录，脚本退出即删除，不污染宿主机 `~/.docker/config.json`。预发布版本（如 `v0.1.0-rc.1`）只推送版本标签与 `sha-<short>`，不会移动 `latest`。
 
 ## 4. GHCR 包可见性与拉取权限（重要）
 
@@ -96,7 +96,7 @@ curl -fsS http://127.0.0.1:3000/api/config
 
 - 仅 CKB 单资产：`.env` 中设 `COMPOSE_FILE=compose.yaml`（或 CLI 加 `-f compose.yaml`），只需 `FAUCET_CKB_SECRET_FILE`。
 - 真实只接单/停发：`.env` 中设 `FAUCET_NO_SENDER=true` 后 `docker compose up -d --no-build`。
-- **注意 `--build` 与拉取的关系**：`compose.yaml` 同时声明了 `build:` 和 `image:`。`docker compose pull && up -d --no-build` 使用 GHCR 预构建镜像；`docker compose up --build -d` 会用当前源码本地构建并把结果标记为 `FAUCET_IMAGE`。生产机请使用 `--no-build`，避免本地源码构建覆盖已拉取的发布标签。密钥挂载、Linux `chown 10001:10001`、持久卷与单发送器约束见 [faucet/README.md](../faucet/README.md)。
+- **正式镜像与源码构建隔离**：`compose.yaml` 只声明 `image:`，不包含 `build:`。`docker compose pull && docker compose up -d --no-build` 只使用 GHCR 预构建镜像，拉取失败会直接报错退出，**不会静默回退为本地源码构建**。开发/联调需从源码构建时，显式叠加构建层：`docker compose -f compose.yaml -f compose.build.yaml up --build -d`（双资产再加 `-f compose.dual-asset.yaml`）。密钥挂载、Linux `chown 10001:10001`、持久卷与单发送器约束见 [faucet/README.md](../faucet/README.md)。
 
 ## 6. 升级与回滚
 

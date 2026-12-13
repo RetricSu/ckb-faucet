@@ -23,8 +23,10 @@
 ```sh
 cd faucet
 cp .env.example .env
-docker compose pull                     # 拉取默认正式镜像 ghcr.io/retricsu/ckb-faucet:v0.1.0（源码构建则运行 docker compose build）
+docker compose pull                     # 拉取默认正式镜像 ghcr.io/retricsu/ckb-faucet:v0.1.0
 ```
+
+若需从本地源码构建，显式叠加 `compose.build.yaml`：`docker compose -f compose.yaml -f compose.build.yaml build`（双资产再加 `-f compose.dual-asset.yaml`）。
 
 首发打包、多架构推送 GHCR、包可见性设置与部署回滚详见 **[Pudge 正式镜像发布与 GHCR 接入指南](../docs/pudge-release-ghcr.md)**。
 
@@ -49,7 +51,7 @@ docker compose pull                     # 拉取默认正式镜像 ghcr.io/retri
 ```
 
 ```sh
-docker compose up -d --no-build          # 使用拉取的 GHCR 镜像；或 docker compose up --build -d 从源码构建
+docker compose up -d --no-build          # 使用拉取的 GHCR 镜像；源码构建用 docker compose -f compose.yaml -f compose.build.yaml up --build -d
 docker compose logs -f faucet            # 确认输出 REAL Pudge CKB + cWBTC sender enabled 与两个公开地址
 curl -fsS http://127.0.0.1:3000/healthz
 curl -fsS http://127.0.0.1:3000/api/config

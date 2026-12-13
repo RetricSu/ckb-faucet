@@ -19,7 +19,7 @@ cp .env.example .env
 #   原生 Linux 还需 chown 10001:10001 这两个 0600 文件；详见 faucet/README.md）
 # 默认拉取 GHCR 正式镜像 ghcr.io/retricsu/ckb-faucet:v0.1.0（发布流程见 docs/pudge-release-ghcr.md）
 docker compose pull
-docker compose up -d --no-build            # 需从本地源码构建时改用 docker compose up --build -d
+docker compose up -d --no-build            # 需从本地源码构建时改用 docker compose -f compose.yaml -f compose.build.yaml up --build -d
 curl -fsS http://127.0.0.1:3000/healthz    # 进程 liveness -> {"status":"ok"}
 curl -fsS http://127.0.0.1:3000/api/config # 模式、网络、可用资产与浏览器链接
 ```
@@ -29,7 +29,7 @@ curl -fsS http://127.0.0.1:3000/api/config # 模式、网络、可用资产与�
 ```sh
 cd faucet
 docker compose -f compose.yaml pull
-docker compose -f compose.yaml up -d --no-build   # 可加 FAUCET_NO_SENDER=true 进入只接单/停发模式；源码构建加 --build
+docker compose -f compose.yaml up -d --no-build   # 可加 FAUCET_NO_SENDER=true 进入只接单/停发模式；源码构建叠加 -f compose.build.yaml --build
 ```
 
 端口默认仅绑定 `127.0.0.1:3000`，对外域名、TLS 与访问控制由部署侧 ingress 终止。完整的启动/停发、受限密钥、持久卷、迁移先行与单发送器约束、全部配置项和已知边界见 **[faucet/README.md](faucet/README.md)**。

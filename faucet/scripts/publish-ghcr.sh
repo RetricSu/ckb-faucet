@@ -10,12 +10,12 @@
 #   gh auth refresh -h github.com -s write:packages   # one-time PAT scope grant
 #   bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --push
 #
-# Non-interactive CI / token injection (token is piped to docker login stdin,
-# never written to disk or passed on argv):
+# Non-interactive CI / token injection (token is piped to docker login stdin
+# inside a temporary DOCKER_CONFIG that is deleted on exit):
 #   GHCR_USER=RetricSu GHCR_TOKEN=<pat-with-write:packages> \
 #     bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --push
 #
-# Requires: Docker Buildx, git, curl, python3; `gh` CLI (unless GHCR_TOKEN is set).
+# Requires: Docker Buildx, git, python3; `gh` CLI (unless GHCR_USER + GHCR_TOKEN are set).
 set -euo pipefail
 
 IMAGE="${FAUCET_GHCR_IMAGE:-ghcr.io/retricsu/ckb-faucet}"
@@ -25,6 +25,16 @@ PUSH=0
 LATEST=1
 ALLOW_DIRTY=0
 
+cleanup() {
+  if [ -n "${TMP_DOCKER_CONFIG:-}" ]; then
+    rm -rf "$TMP_DOCKER_CONFIG"
+  fi
+  if [ -n "${TMP_META:-}" ]; then
+    rm -f "$TMP_META"
+  fi
+}
+trap cleanup EXIT INT TERM
+
 usage() {
   cat <<'EOF'
 Usage: bash faucet/scripts/publish-ghcr.sh --version vX.Y.Z [options]
@@ -33,9 +43,9 @@ Options:
   --version TAG       Release version (vX.Y.Z or faucet-vX.Y.Z; required)
   --image REF         Registry image (default: ghcr.io/retricsu/ckb-faucet)
   --platforms LIST    Target platforms for --push (default: linux/amd64,linux/arm64)
-  --push              Push multi-arch manifest to GHCR (default: local build + verify only)
-  --no-latest         Do not move the :latest tag when pushing a release
-  --allow-dirty       Allow building from an uncommitted working tree
+  --push              Push multi-arch manifest to GHCR (requires clean committed tree)
+  --no-latest         Do not move the :latest tag when pushing a stable release
+  --allow-dirty       Allow local (non-push) build from an uncommitted tree
   -h, --help          Show this help
 EOF
 }
@@ -58,8 +68,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # Normalize `faucet-v0.1.0` -> `v0.1.0` (matches .github/workflows/faucet-release.yml).
 VERSION="${VERSION#faucet-}"
-[[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]] \
-  || fail "invalid or missing --version '$VERSION' (expected vX.Y.Z or faucet-vX.Y.Z)"
+[[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] \
+  || fail "invalid or missing --version '$VERSION' (expected SemVer vX.Y.Z[-prerelease] or faucet-vX.Y.Z[-prerelease])"
 IMAGE="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -70,35 +80,43 @@ CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SOURCE_URL="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || echo https://github.com/RetricSu/ckb-faucet)"
 SOURCE_URL="${SOURCE_URL%.git}"
 
-if [ "$ALLOW_DIRTY" -eq 0 ] && [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
-  fail "working tree has uncommitted changes; commit/stash first or pass --allow-dirty"
+if [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
+  if [ "$PUSH" -eq 1 ] || [ "$ALLOW_DIRTY" -eq 0 ]; then
+    fail "working tree has uncommitted changes; commit/stash first (use --allow-dirty only for local verification builds)"
+  fi
 fi
 
 if [ "$PUSH" -eq 1 ]; then
   step "1/4 Verify GHCR credentials (write:packages) before building"
+  TMP_DOCKER_CONFIG="$(mktemp -d "${TMPDIR:-/tmp}/faucet-docker-cfg.XXXXXX")"
+  chmod 700 "$TMP_DOCKER_CONFIG"
   if [ -n "${GHCR_TOKEN:-}" ]; then
-    GHCR_USER="${GHCR_USER:-$(gh api /user --jq .login 2>/dev/null || true)}"
+    if [ -z "${GHCR_USER:-}" ]; then
+      GHCR_USER="$(gh api /user --jq .login 2>/dev/null || true)"
+    fi
   elif command -v gh >/dev/null 2>&1; then
-    SCOPES="$(gh api /user -i 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="x-oauth-scopes:" {print substr($0, index($0, $2))}')"
-    case ", ${SCOPES// /}, " in
-      *,\ write:packages,\ *) GHCR_USER="$(gh api /user --jq .login)" ;;
-      *) fail "gh token scopes ('${SCOPES:-none}') lack write:packages. Run: gh auth refresh -h github.com -s write:packages" ;;
-    esac
+    SCOPES="$(gh api /user -i 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="x-oauth-scopes:" {sub(/^[^:]*:[[:space:]]*/, ""); print}' || true)"
+    if [ -n "$SCOPES" ]; then
+      printf '%s' "$SCOPES" | tr ',' '\n' | tr -d ' ' | grep -qx 'write:packages' \
+        || fail "gh token scopes lack write:packages. Run: gh auth refresh -h github.com -s write:packages"
+    fi
+    GHCR_USER="$(gh api /user --jq .login)"
     GHCR_TOKEN="$(gh auth token)"
   else
     fail "set GHCR_USER + GHCR_TOKEN (PAT with write:packages) or install/login gh CLI"
   fi
   [ -n "$GHCR_USER" ] || fail "could not resolve GHCR username; set GHCR_USER explicitly"
-  # Mask token in any diagnostic output and feed login via stdin.
-  printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
+  # Pipe token to stdin; store the resulting auth only in the temporary DOCKER_CONFIG.
+  printf '%s\n' "$GHCR_TOKEN" | DOCKER_CONFIG="$TMP_DOCKER_CONFIG" docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
   unset GHCR_TOKEN
-  echo "Logged in to ghcr.io as $GHCR_USER"
+  echo "Logged in to ghcr.io as $GHCR_USER (ephemeral DOCKER_CONFIG)"
 else
   step "1/4 Local build mode (no GHCR login or remote push)"
 fi
 
 BUILD_TAGS=(-t "${IMAGE}:${VERSION}" -t "${IMAGE}:sha-${SHORT_SHA}")
-if [ "$LATEST" -eq 1 ]; then
+# Pre-releases (vX.Y.Z-*) and snapshots never move :latest, matching faucet-release.yml.
+if [ "$LATEST" -eq 1 ] && [[ "$VERSION" != *-* ]]; then
   BUILD_TAGS+=(-t "${IMAGE}:latest")
 fi
 
@@ -112,14 +130,17 @@ META_ARGS=(
 if [ "$PUSH" -eq 1 ]; then
   step "2/4 Build & push multi-arch release image ($PLATFORMS)"
   TMP_META="$(mktemp "${TMPDIR:-/tmp}/faucet-ghcr-meta.XXXXXX.json")"
-  trap 'rm -f "$TMP_META"' EXIT INT TERM
-  docker buildx build \
+  CACHE_ARGS=()
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    CACHE_ARGS=(--cache-from "type=gha,scope=faucet-release")
+  fi
+  DOCKER_CONFIG="$TMP_DOCKER_CONFIG" docker buildx build \
     --platform "$PLATFORMS" \
     "${BUILD_TAGS[@]}" \
     "${META_ARGS[@]}" \
     --provenance=true \
     --sbom=true \
-    --cache-from type=gha,scope=faucet-release \
+    ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} \
     --metadata-file "$TMP_META" \
     --push \
     "$ROOT"
