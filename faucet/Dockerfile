@@ -3,8 +3,8 @@
 #   docker build -t ghcr.io/retricsu/ckb-faucet:v0.1.0 .
 # Multi-arch (e.g. amd64 for a Linux host, arm64 for Apple Silicon):
 #   docker buildx build --platform linux/amd64 -t ghcr.io/retricsu/ckb-faucet:v0.1.0 --load .
-# Official release + GHCR push (or use .github/workflows/faucet-release.yml):
-#   bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --push
+# Official release (publishes only via the annotated v0.1.0 tag workflow):
+#   bash faucet/scripts/publish-ghcr.sh --version v0.1.0   # local build + verify only
 #
 # The image contains ONLY the release binary and runtime CA/OpenSSL libraries.
 # No source tree, local SQLite DBs, .secrets/ key files or browser test
@@ -16,7 +16,7 @@ ARG RUNTIME_IMAGE=debian:bookworm-slim
 # RUST_IMAGE / RUNTIME_IMAGE with digest-pinned refs for bit-reproducible bases.
 # OCI provenance metadata (passed by publish-ghcr.sh and faucet-release.yml;
 # declared before FROM so it never invalidates the cargo build cache).
-ARG FAUCET_VERSION=0.1.0
+ARG FAUCET_VERSION=v0.1.0
 ARG FAUCET_REVISION=unknown
 ARG FAUCET_CREATED=unknown
 ARG FAUCET_SOURCE=https://github.com/RetricSu/ckb-faucet

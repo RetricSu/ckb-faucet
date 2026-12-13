@@ -60,7 +60,7 @@ bash faucet/scripts/verify-container-dual-asset.sh
 bash faucet/scripts/publish-ghcr.sh --version v0.1.0
 ```
 
-推送多架构镜像到 GitHub Container Registry 请使用打 tag 触发的 `.github/workflows/faucet-release.yml`，或显式加 `--push`（需 `write:packages` 令牌），详见 [Pudge 正式镜像发布与 GHCR 接入指南](pudge-release-ghcr.md)。
+推送多架构镜像到 GitHub Container Registry 只能使用推送附注 tag `v0.1.0` 触发的 `.github/workflows/faucet-release.yml`（不更新 `latest`，拒绝覆盖同名标签）；本地脚本禁止 `--push`。首发门禁离线自测运行 `bash faucet/scripts/test-release-gate.sh`，详见 [Pudge 正式镜像发布与 GHCR 接入指南](pudge-release-ghcr.md)。
 
 ## 5. 库存盘点与同钱包人工补仓演练
 

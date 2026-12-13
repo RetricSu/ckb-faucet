@@ -10,7 +10,7 @@
 - Docker Engine / Docker Desktop（含 BuildKit 与 Compose v2）；本地构建镜像需联网拉取 Rust/Debian 基础镜像与 crates 依赖。
 - 两个**不同**的 Pudge 热钱包 0600 JSON 密钥文件（`{"private_key":"0x...","address":"ckt1..."}`，私钥绝不写入 `.env` 或镜像）；CKB 钱包备有原生 CKB，cWBTC 钱包备有 cWBTC 代币与 ≥200 CKB/笔的容量及手续费 CKB。
 - 可用的 Pudge RPC 与索引器端点（默认公网 `https://testnet.ckb.dev` 与 `/indexer`）。
-- 拉取 GHCR 正式镜像需该版本已发布（首发需先按 [docs/pudge-release-ghcr.md](docs/pudge-release-ghcr.md) 推送 tag 触发工作流或执行 `publish-ghcr.sh --push`）；镜像尚未推送前请使用下方的源码构建方式启动。
+- 拉取 GHCR 正式镜像需该版本已发布（首发需先按 [docs/pudge-release-ghcr.md](docs/pudge-release-ghcr.md) 推送附注 tag `v0.1.0` 触发工作流，仅由 GitHub Actions 发布）；镜像尚未推送前请使用下方的源码构建方式启动。
 
 ```sh
 cd faucet
@@ -39,7 +39,7 @@ docker compose -f compose.yaml up -d --no-build   # 可加 FAUCET_NO_SENDER=true
 
 - **正式双资产 Pudge 服务（`faucet/`）**：默认即真实发放，缺 `--db`/密钥、钱包同址、非 Pudge 链/创世哈希或旧 mock 库均拒绝启动；原生 CKB 与独立 cWBTC 热钱包隔离，支持真实只接单/停发（`FAUCET_NO_SENDER=true`）与同库只读库存盘点 CLI（`inventory_snapshot`）。真实试发证据：[CKB 批次](evidence/task-b3e1e94651-real-ckb-batch.json)、[cWBTC 批次](evidence/task-56da5fadf6-real-cwbtc-batch.json)（[验证报告](docs/verification-faucet-cwbtc.md)）。
 - **容器与离线验收**：多阶段 `faucet/Dockerfile`（非 root `10001:10001`、持久 SQLite 卷、`/healthz` 健康检查、构建期校验无 mock 入口）、无密钥 `faucet/compose.yaml` + `faucet/.env.example`；合成密钥 + loopback stub 的容器验收脚本 `bash faucet/scripts/verify-container-dual-asset.sh`（[历史验证记录](docs/verification-container-dual-asset.md)）。
-- **正式镜像与 GHCR 接入**：默认 `FAUCET_IMAGE=ghcr.io/retricsu/ckb-faucet:v0.1.0`；GitHub Actions 工作流 [.github/workflows/faucet-release.yml](.github/workflows/faucet-release.yml) 在推送 `v*` / `faucet-v*` tag 或手动触发时，经锁定测试门禁构建并推送多架构镜像（`linux/amd64,linux/arm64`、OCI 溯源标签、provenance + SBOM）；本地构建/推送脚本 `bash faucet/scripts/publish-ghcr.sh --version v0.1.0 [--push]`。发布、包可见性、部署拉取与回滚步骤见 **[GHCR 接入指南](docs/pudge-release-ghcr.md)**。
+- **正式镜像与 GHCR 接入**：默认 `FAUCET_IMAGE=ghcr.io/retricsu/ckb-faucet:v0.1.0`；GitHub Actions 工作流 [.github/workflows/faucet-release.yml](.github/workflows/faucet-release.yml) 仅由推送附注 tag `v0.1.0` 触发（无手动触发、不更新 `latest`、拒绝覆盖同名版本），先按不可变 digest 暂存多架构制品并完成逐平台 manifest/config/layer digest 与运行时校验，再将同一 digest 提升为 `v0.1.0` 并绑定复核（`linux/amd64,linux/arm64`、provenance + SBOM、制品证据）；本地脚本 `bash faucet/scripts/publish-ghcr.sh --version v0.1.0` 仅构建并校验候选镜像（禁止本地推送），离线门禁自测见 `bash faucet/scripts/test-release-gate.sh`。发布、包可见性、部署拉取与回滚步骤见 **[GHCR 接入指南](docs/pudge-release-ghcr.md)**。
 - **只读库存盘点与人工补仓运维**：值班速查与授权操作边界见 [双资产人工补仓值班 Runbook](docs/dual-asset-replenishment-runbook.md)；字段口径与选币公式见 [库存盘点与人工补仓操作稿](docs/inventory-and-manual-replenishment.md)。
 - **链上验证工具（`verify/` 与根 crate）**：原生 CKB 两批互不重叠输入背靠背广播验证（[报告](docs/pudge-native-ckb-batch-verification.md)）；cWBTC 多收款转账验证（[报告](docs/verification-cwbtc.md)）。
 - **高峰吞吐与并发边界实测**：同库多接单 + 单发送器基线、双发送器受控探索（保留单发送器约束）、空库迁移竞态与真实 Pudge 双资产确认延迟，见 [实测报告](docs/pudge-concurrency-throughput-benchmark.md)。
