@@ -36,7 +36,9 @@ cleanup() {
   if [ -n "${TMP_DIR:-}" ]; then rm -rf "$TMP_DIR"; fi
   exit "$code"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'

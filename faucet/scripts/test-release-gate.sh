@@ -168,6 +168,33 @@ expect_fail "published manifest rejected when :latest moved to v0.1.0" env FAUCE
   --image "$MOVED_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
   --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --evidence-out "$TMP/evidence-moved.json"
 
+# Cross-origin 307 redirect must strip the registry Authorization header.
+python3 - "$REPO_ROOT/faucet/scripts" <<'EOF'
+import importlib.util, sys, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+spec = importlib.util.spec_from_file_location("vghcr", sys.argv[1] + "/verify_ghcr_manifest.py")
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+seen = []
+class Target(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        seen.append(self.headers.get("Authorization"))
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b'{"token":"ok"}')
+t = HTTPServer(("127.0.0.1", 0), Target)
+threading.Thread(target=t.serve_forever, daemon=True).start()
+class Redirect(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(307); self.send_header("Location", f"http://127.0.0.1:{t.server_address[1]}/sas"); self.end_headers()
+r = HTTPServer(("127.0.0.1", 0), Redirect)
+threading.Thread(target=r.serve_forever, daemon=True).start()
+req = mod.urllib.request.Request(f"http://127.0.0.1:{r.server_address[1]}/token", headers={"Authorization": "Bearer secret"})
+assert mod.OPENER.open(req).status == 200
+r.shutdown(); t.shutdown()
+assert seen == [None], f"Authorization leaked across origin: {seen}"
+EOF
+ok "cross-origin 307 redirect strips registry Authorization header"
+
 # Mock docker for auth/timeout failures and synthetic candidate image tests.
 mkdir -p "$TMP/mock-bin"
 cat > "$TMP/mock-bin/docker" <<'EOF'
