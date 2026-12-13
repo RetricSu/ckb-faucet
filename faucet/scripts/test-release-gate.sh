@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# Offline synthetic verification of the v0.1.0 GHCR first-release gate.
+#
+# Covers (no GHCR push, no real credentials, no external network):
+#   A. Fail-closed remote tag check + published manifest verification against
+#      a loopback mock OCI registry using real `docker buildx imagetools`.
+#   B. Gate success path + rejections: existing remote tag, unreliable
+#      absence (403/401/timeout), Cargo mismatch, dirty tree, lightweight tag,
+#      commit not on main, workflow_dispatch / faucet-* / prerelease / dirty push.
+#   C. Candidate image verification + local --push / --force-retag /
+#      --no-latest bypass rejection.
+#   D. Workflow static invariants: tag-only v0.1.0 trigger, no
+#      workflow_dispatch, no :latest tag, gate/verify before push, and
+#      cancel-in-progress: false.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/faucet-gate-test.XXXXXX")"
+PIDS=()
+cleanup() {
+  local code=$?
+  trap - EXIT INT TERM
+  for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  rm -rf "$TMP"
+  exit "$code"
+}
+trap cleanup EXIT INT TERM
+
+PASS_COUNT=0
+step() { echo; echo "===== $* ====="; }
+ok() { PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS [$PASS_COUNT]: $1"; }
+expect_fail() {
+  local desc="$1"
+  shift
+  if "$@" >"$TMP/last.log" 2>&1; then
+    cat "$TMP/last.log" >&2
+    echo "FAIL: expected failure but succeeded: $desc" >&2
+    exit 1
+  fi
+  ok "$desc"
+}
+
+# --- A. Loopback mock OCI registry (served to real docker buildx imagetools) ---
+REGISTRY_JSON="$TMP/registry.json"
+python3 - "$REGISTRY_JSON" <<'EOF'
+import hashlib, json, sys
+out = sys.argv[1]
+def blob(obj):
+    raw = json.dumps(obj, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(raw).hexdigest(), raw
+def manifest(arch, rev):
+    labels = {
+        "org.opencontainers.image.title": "Pudge Dual-Asset Faucet",
+        "org.opencontainers.image.version": "v0.1.0",
+        "org.opencontainers.image.revision": rev,
+        "org.opencontainers.image.source": "https://github.com/RetricSu/ckb-faucet",
+        "org.opencontainers.image.created": "2026-12-13T05:00:00Z",
+    }
+    cfg_d, cfg_b = blob({"architecture": arch, "os": "linux", "config": {"Labels": labels}})
+    man_d, man_b = blob({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_d, "size": len(cfg_b)}, "layers": []})
+    entry = {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": man_d, "size": len(man_b), "platform": {"os": "linux", "architecture": arch}}
+    return man_d, man_b, cfg_d, cfg_b, entry
+
+def index(entries):
+    d, b = blob({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": entries})
+    return d, b, {"mediaType": "application/vnd.oci.image.index.v1+json", "digest": d, "size": len(b)}
+
+rev = "a" * 40
+m1, b1, c1, cb1, e1 = manifest("amd64", rev)
+m2, b2, c2, cb2, e2 = manifest("arm64", rev)
+idx_d, idx_b, _ = index([e1, e2])
+idx_amd64_d, idx_amd64_b, _ = index([e1])
+bad_m, bad_b, bad_c, bad_cb, bad_e = manifest("arm64", "b" * 40)
+bad_idx_d, bad_idx_b, _ = index([e1, bad_e])
+
+manifests = {
+    "v0.1.0": idx_b, idx_d: idx_b,
+    m1: b1, m2: b2,
+    "only-amd64": idx_amd64_b, idx_amd64_d: idx_amd64_b,
+    "bad-rev": bad_idx_b, bad_idx_d: bad_idx_b,
+}
+blobs = {c1: cb1, c2: cb2, bad_c: bad_cb}
+repos = {"ckb-faucet": manifests, "ckb-faucet-moved": dict(manifests, **{"latest": idx_b, "v0.1.0": idx_b})}
+media = {}
+for repo in repos.values():
+    for ref, raw in repo.items():
+        media[hashlib.sha256(raw).hexdigest()] = (
+            "application/vnd.oci.image.index.v1+json" if b'"manifests"' in raw else "application/vnd.oci.image.manifest.v1+json"
+        )
+json.dump({
+    "digest": idx_d,
+    "bad_rev_digest": bad_idx_d,
+    "only_amd64_digest": idx_amd64_d,
+    "repos": {k: {ref: raw.decode() for ref, raw in v.items()} for k, v in repos.items()},
+    "blobs": {k: v.decode() for k, v in blobs.items()},
+    "media": media,
+}, open(out, "w"))
+EOF
+
+cat > "$TMP/mock_registry.py" <<'EOF'
+import hashlib, json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+store = json.load(open(sys.argv[1]))
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self): self.serve(True)
+    def do_HEAD(self): self.serve(False)
+    def serve(self, body):
+        path = self.path.split("?", 1)[0]
+        parts = path.split("/")
+        if path == "/v2/":
+            self.send_response(200); self.send_header("Docker-Distribution-API-Version", "registry/2.0"); self.end_headers(); return
+        if len(parts) == 5 and parts[1] == "v2" and parts[2] in store["repos"]:
+            repo = parts[2]
+            if parts[3] == "manifests" and parts[4] in store["repos"][repo]:
+                raw = store["repos"][repo][parts[4]].encode()
+                digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+                self.send_response(200)
+                self.send_header("Content-Type", store["media"][digest[7:]])
+                self.send_header("Docker-Content-Digest", digest)
+                self.send_header("Content-Length", str(len(raw))); self.end_headers()
+                if body: self.wfile.write(raw)
+                return
+            if parts[3] == "blobs" and parts[4] in store["blobs"]:
+                raw = store["blobs"][parts[4]].encode()
+                self.send_response(200); self.send_header("Content-Type", "application/octet-stream"); self.send_header("Content-Length", str(len(raw))); self.end_headers()
+                if body: self.wfile.write(raw)
+                return
+        self.send_response(404); self.send_header("Content-Type", "application/json"); self.end_headers()
+        if body: self.wfile.write(b'{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}')
+srv = HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[2], "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+EOF
+python3 "$TMP/mock_registry.py" "$REGISTRY_JSON" "$TMP/registry.port" &
+PIDS+=("$!")
+for _ in $(seq 1 40); do [ -s "$TMP/registry.port" ] && break; sleep 0.1; done
+REG_PORT="$(cat "$TMP/registry.port")"
+LOCAL_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet"
+MOVED_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet-moved"
+DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' "$REGISTRY_JSON")"
+BAD_REV_DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["bad_rev_digest"])' "$REGISTRY_JSON")"
+ONLY_AMD64_DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["only_amd64_digest"])' "$REGISTRY_JSON")"
+REV="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+step "A. Fail-closed remote tag check + published manifest verification (loopback OCI registry)"
+bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "${LOCAL_IMAGE}:v9.9.9" >/dev/null
+ok "absent remote tag confirmed via real imagetools inspect"
+expect_fail "existing remote version tag rejected" bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "${LOCAL_IMAGE}:v0.1.0"
+
+FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
+  --image "$LOCAL_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
+  --revision "$REV" --source https://github.com/RetricSu/ckb-faucet \
+  --evidence-out "$TMP/evidence.json" >/dev/null
+python3 -c 'import json,sys; e=json.load(open(sys.argv[1])); assert [p["platform"] for p in e["platforms"]]==["linux/amd64","linux/arm64"]; assert e["latest_digest_after_push"] is None' "$TMP/evidence.json"
+ok "published manifest passes for amd64+arm64 with matching OCI config labels and untouched :latest"
+
+expect_fail "published manifest with wrong source revision rejected" env FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
+  --image "$LOCAL_IMAGE" --tag bad-rev --digest "$BAD_REV_DIGEST" --version v0.1.0 \
+  --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --evidence-out "$TMP/evidence-bad.json"
+expect_fail "published manifest missing linux/arm64 rejected" env FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
+  --image "$LOCAL_IMAGE" --tag only-amd64 --digest "$ONLY_AMD64_DIGEST" --version v0.1.0 \
+  --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --evidence-out "$TMP/evidence-amd64.json"
+expect_fail "published manifest rejected when :latest moved to v0.1.0" env FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
+  --image "$MOVED_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
+  --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --evidence-out "$TMP/evidence-moved.json"
+
+# Mock docker for auth/timeout failures and synthetic candidate image tests.
+mkdir -p "$TMP/mock-bin"
+cat > "$TMP/mock-bin/docker" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  buildx)
+    case "${MOCK_TAG_MODE:-notfound}" in
+      exists) echo "Name: $5"; exit 0 ;;
+      notfound) echo "ERROR: $5: not found" >&2; exit 1 ;;
+      *) echo "ERROR: failed to authorize: ${MOCK_TAG_MODE}" >&2; exit 1 ;;
+    esac ;;
+  image)
+    if [ -n "${MOCK_LABELS_JSON:-}" ]; then echo "$MOCK_LABELS_JSON"; else echo '{}'; fi ;;
+  run)
+    shift
+    while [ "${1:-}" = "--rm" ] || [ "${1:-}" = "-e" ]; do
+      if [ "$1" = "-e" ]; then shift 2; else shift; fi
+    done
+    if [ "${2:-}" = "--help" ] || [ "${1:-}" = "--help" ]; then printf '%s\n' "${MOCK_HELP_TEXT:-real Pudge faucet}"; exit 0; fi
+    exit "${MOCK_BARE_EXIT:-1}" ;;
+esac
+exit 0
+EOF
+chmod +x "$TMP/mock-bin/docker"
+for mode in "403 Forbidden" "401 Unauthorized" "dial tcp: i/o timeout"; do
+  expect_fail "unreliable absence check ($mode) fails closed" env PATH="$TMP/mock-bin:$PATH" MOCK_TAG_MODE="$mode" bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "ghcr.io/retricsu/ckb-faucet:v0.1.0"
+done
+
+step "B. Source/Cargo/entry gate tests (isolated git repo)"
+git init -q --bare "$TMP/remote.git"
+git clone -q "$TMP/remote.git" "$TMP/repo" 2>/dev/null
+mkdir -p "$TMP/repo/faucet/scripts" "$TMP/repo/faucet/src"
+printf '// test\n' > "$TMP/repo/faucet/src/lib.rs"
+cp "$REPO_ROOT/faucet/scripts/verify-release-gate.sh" "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "$REPO_ROOT/faucet/scripts/publish-ghcr.sh" "$TMP/repo/faucet/scripts/"
+printf '[package]\nname = "faucet"\nversion = "0.1.0"\nedition = "2021"\n' > "$TMP/repo/faucet/Cargo.toml"
+git -C "$TMP/repo" -c user.name=Test -c user.email=test@example.com add .
+git -C "$TMP/repo" -c user.name=Test -c user.email=test@example.com commit -qm "init"
+git -C "$TMP/repo" branch -M main
+git -C "$TMP/repo" push -qu origin main
+git -C "$TMP/repo" tag -a v0.1.0 -m "release v0.1.0"
+
+# Empty registry: every manifest returns 404 MANIFEST_UNKNOWN.
+cat > "$TMP/empty_registry.py" <<'EOF'
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self): self.send_response(404); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b'{"errors":[{"code":"MANIFEST_UNKNOWN"}]}')
+    def do_HEAD(self): self.send_response(404); self.end_headers()
+srv = HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+EOF
+python3 "$TMP/empty_registry.py" "$TMP/empty.port" &
+PIDS+=("$!")
+for _ in $(seq 1 40); do [ -s "$TMP/empty.port" ] && break; sleep 0.1; done
+EMPTY_IMAGE="127.0.0.1:$(cat "$TMP/empty.port")/ckb-faucet"
+
+FAUCET_GHCR_IMAGE="$EMPTY_IMAGE" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" \
+  --event push --tag v0.1.0 --main-ref origin/main --expected-sha "$(git -C "$TMP/repo" rev-parse HEAD)" \
+  --require-annotated-tag --check-remote >/dev/null
+ok "success path: annotated v0.1.0 on origin/main + Cargo 0.1.0 + absent remote tag passes"
+
+expect_fail "existing same-name remote version rejected by gate" env PATH="$TMP/mock-bin:$PATH" MOCK_TAG_MODE=exists bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.0 --main-ref origin/main --require-annotated-tag --check-remote
+expect_fail "gate rejects workflow_dispatch event" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event workflow_dispatch --tag v0.1.0 --main-ref origin/main --require-annotated-tag --check-remote
+expect_fail "gate rejects faucet-v0.1.0 tag" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag faucet-v0.1.0 --main-ref origin/main --require-annotated-tag --check-remote
+expect_fail "gate rejects prerelease v0.1.0-rc.1" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.0-rc.1 --main-ref origin/main --require-annotated-tag --check-remote
+expect_fail "gate rejects push with --allow-dirty" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.0 --main-ref origin/main --allow-dirty --require-annotated-tag --check-remote
+
+echo "dirty" >> "$TMP/repo/faucet/Cargo.toml"
+expect_fail "dirty working tree rejected" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.0 --main-ref origin/main --require-annotated-tag --check-remote
+git -C "$TMP/repo" checkout -q -- faucet/Cargo.toml
+
+git -C "$TMP/repo" checkout -qb side
+echo "side" > "$TMP/repo/side.txt"
+git -C "$TMP/repo" add side.txt
+git -C "$TMP/repo" -c user.name=Test -c user.email=test@example.com commit -qm "side commit"
+git -C "$TMP/repo" tag -f -a v0.1.0 -m "side" >/dev/null
+expect_fail "tag commit not on origin/main rejected" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.0 --main-ref origin/main --require-annotated-tag --check-remote
+git -C "$TMP/repo" checkout -q main
+git -C "$TMP/repo" tag -d v0.1.0 >/dev/null
+git -C "$TMP/repo" tag v0.1.0
+expect_fail "lightweight tag rejected when annotated tag required" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.0 --main-ref origin/main --require-annotated-tag --check-remote
+git -C "$TMP/repo" tag -d v0.1.0 >/dev/null
+git -C "$TMP/repo" tag -a v0.1.0 -m "release v0.1.0"
+
+printf '[package]\nname = "faucet"\nversion = "0.1.1"\nedition = "2021"\n' > "$TMP/repo/faucet/Cargo.toml"
+git -C "$TMP/repo" add faucet/Cargo.toml
+git -C "$TMP/repo" -c user.name=Test -c user.email=test@example.com commit -qm "bump"
+git -C "$TMP/repo" push -q origin main
+expect_fail "Cargo version mismatch (0.1.1 vs v0.1.0) rejected" env PATH="$TMP/mock-bin:$PATH" bash "$TMP/repo/faucet/scripts/verify-release-gate.sh" --event push --tag v0.1.0 --main-ref origin/main --require-annotated-tag --check-remote
+git -C "$TMP/repo" reset -q --hard HEAD~1
+git -C "$TMP/repo" push -qf origin main
+
+step "C. Candidate image verification + local push/latest bypass rejection"
+GOOD_LABELS='{"org.opencontainers.image.title":"Pudge","org.opencontainers.image.version":"v0.1.0","org.opencontainers.image.revision":"'"$REV"'","org.opencontainers.image.source":"https://github.com/RetricSu/ckb-faucet","org.opencontainers.image.created":"2026-12-13T05:00:00Z"}'
+env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$GOOD_LABELS" bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" \
+  --image img --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z >/dev/null
+ok "candidate image passes OCI + real-only + fail-closed startup checks"
+
+BAD_LABELS="$(echo "$GOOD_LABELS" | sed "s/$REV/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/")"
+expect_fail "candidate image with mismatched revision label rejected" env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$BAD_LABELS" bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" --image img --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z
+UNKNOWN_LABELS="$(echo "$GOOD_LABELS" | sed 's/2026-12-13T05:00:00Z/unknown/')"
+expect_fail "candidate image with unknown created label rejected" env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$UNKNOWN_LABELS" bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" --image img --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --created unknown
+expect_fail "candidate image exposing mock help rejected" env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$GOOD_LABELS" MOCK_HELP_TEXT="real Pudge --mock-seed" bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" --image img --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z
+expect_fail "candidate image with zero-exit bare startup rejected" env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$GOOD_LABELS" MOCK_BARE_EXIT=0 bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" --image img --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z
+expect_fail "publish-ghcr.sh --push rejected" bash "$REPO_ROOT/faucet/scripts/publish-ghcr.sh" --version v0.1.0 --push
+expect_fail "publish-ghcr.sh --force-retag rejected" bash "$REPO_ROOT/faucet/scripts/publish-ghcr.sh" --version v0.1.0 --force-retag
+expect_fail "publish-ghcr.sh --no-latest rejected" bash "$REPO_ROOT/faucet/scripts/publish-ghcr.sh" --version v0.1.0 --no-latest
+
+step "D. Static workflow invariants"
+python3 - "$REPO_ROOT/.github/workflows/faucet-release.yml" <<'EOF'
+import re, sys
+text = open(sys.argv[1]).read()
+try:
+    import yaml
+    doc = yaml.safe_load(text)
+    triggers = doc.get("on", doc.get(True))
+    assert triggers["push"]["tags"] == ["v0.1.0"], triggers
+    assert "workflow_dispatch" not in triggers, triggers
+    assert doc["concurrency"]["cancel-in-progress"] is False, doc["concurrency"]
+    jobs = doc["jobs"]
+    assert set(jobs) == {"test", "gate", "publish"}, jobs.keys()
+    gate_names = [s["name"] for s in jobs["gate"]["steps"]]
+    assert any("Enforce first-release gate" in n for n in gate_names), gate_names
+    publish_steps = jobs["publish"]["steps"]
+    names = [s["name"] for s in publish_steps]
+    push_idx = next(i for i, s in enumerate(publish_steps) if s.get("uses", "").startswith("docker/build-push-action"))
+    for required in ("Re-validate release entry", "Confirm remote version tag", "Verify candidate image", "Re-confirm remote version tag"):
+        assert any(required in n for n in names[:push_idx]), f"missing pre-push step: {required}"
+    tags_block = publish_steps[push_idx]["with"]["tags"]
+    assert "latest" not in tags_block.lower(), tags_block
+    assert "v0.1.0" in tags_block
+except ImportError:
+    assert not re.search(r"^\s+workflow_dispatch:", text, re.M)
+    assert '"v0.1.0"' in text and "cancel-in-progress: false" in text
+    assert not re.search(r"type=raw,value=latest", text)
+print("Workflow static invariants OK")
+EOF
+ok "workflow enforces tag-only v0.1.0, no workflow_dispatch, no latest, gate+verify before push"
+
+echo
+echo "ALL $PASS_COUNT synthetic release-gate checks PASSED"

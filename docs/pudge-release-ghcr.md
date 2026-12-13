@@ -7,22 +7,26 @@
 - **GHCR 镜像**：`ghcr.io/retricsu/ckb-faucet`
 - **首发版本**：`v0.1.0`（与 `faucet/Cargo.toml` 的 `version = "0.1.0"` 对齐）
 - **支持架构**：`linux/amd64`、`linux/arm64`（Docker Buildx 多架构 manifest）
-- **标签约定**（仅接受 Docker 安全的 SemVer `vX.Y.Z[-prerelease]`，长度 ≤128，不接受含 `+` 的构建元数据）：
-  - `v0.1.0`：正式版本标签（约定不覆盖；本地脚本 `--push` 推送前会检查远端同名标签并拒绝覆盖，除非显式加 `--force-retag`）
-  - `latest`：最近一次稳定版发布（预发布与留空版本的 sha 快照均不移动它）
-  - `sha-<7位短哈希>`：对应源码提交的构建
-  - `@sha256:<digest>`：内容寻址的不可变摘要，**生产切流必须钉死摘要**（工作流重复以同名 `version` 手动触发会覆盖同名 tag）
+- **标签约定**（首发门禁仅放行规范 `v0.1.0`，不再接受 `faucet-v0.1.0`、预发布或其他版本号）：
+  - `v0.1.0`：正式首发版本标签，**只允许创建一次，拒绝覆盖**；若远端已存在同名标签，或无法可靠确认同名标签不存在（401/403/网络/TLS 错误等），发布一律中止
+  - `sha-<7位短哈希>`：对应源码提交的构建（与 `v0.1.0` 同次推送）
+  - `@sha256:<digest>`：内容寻址的不可变摘要，**生产切流必须钉死摘要**
+  - ~~`latest`~~：**首发流程不创建、不更新 `:latest`**（本地构建与 CI 推送均移除该标签）
 
 | 路径 | 作用 |
 | --- | --- |
 | `faucet/Dockerfile` | 多阶段 release 构建（`cargo build --release --locked`），运行时非 root `10001:10001`；写入 OCI `source` / `version` / `revision` / `created` 标签 |
-| `.github/workflows/faucet-release.yml` | 打 tag 或手动触发：先跑默认与 `local-mock` 锁定测试，再用 `GITHUB_TOKEN`（`packages: write`）构建并推送多架构镜像（含 provenance + SBOM + GHA 构建缓存） |
-| `faucet/scripts/publish-ghcr.sh` | 本地一键构建并校验正式镜像；加 `--push` 时用带 `write:packages` 的凭据登录 `ghcr.io` 并推送多架构 manifest |
-| `faucet/compose.yaml` + `faucet/compose.build.yaml` + `faucet/.env.example` | 默认 `FAUCET_IMAGE=ghcr.io/retricsu/ckb-faucet:v0.1.0`；`compose.yaml` 仅拉取正式镜像，源码构建需显式叠加 `compose.build.yaml` |
+| `.github/workflows/faucet-release.yml` | **唯一发布入口**：仅由推送规范附注标签 `v0.1.0` 触发（无 `workflow_dispatch`）；依次执行锁定测试 → 首发门禁 → 推送前候选镜像校验 → 多架构推送 → 远端 manifest/digest/OCI 元数据复核与制品证据上传 |
+| `faucet/scripts/verify-release-gate.sh` | 共享首发门禁：校验发布入口（仅 `push` + 规范 `v0.1.0`）、`faucet/Cargo.toml` 版本、干净工作区、附注 tag、`HEAD == tag == github.sha` 且位于 `origin/main`、远端同名标签确认不存在 |
+| `faucet/scripts/check-ghcr-tag-absent.sh` | 远端标签不存在性检查（fail-closed）：仅在注册表明确返回 `not found` / `manifest unknown` 时放行；同名标签已存在或鉴权/网络失败均拒绝推送 |
+| `faucet/scripts/verify-release-image.sh` | 推送前对正式候选镜像执行 OCI 元数据、real-only（无 mock 入口）、裸启动/缺失密钥拒绝启动，以及 loopback `pudge_stub` 实模式启动健康检查 |
+| `faucet/scripts/verify_ghcr_manifest.py` | 推送后核验远端 manifest digest、`linux/amd64` + `linux/arm64` 双架构、各架构 OCI config 标签与 `:latest` 未指向首发 digest，生成 `release-evidence.json` |
+| `faucet/scripts/publish-ghcr.sh` | **仅本地**构建并校验正式候选镜像（不登录、不推送远程、不打 `:latest`）；`--push` / `--force-retag` / `--no-latest` 均直接拒绝 |
+| `faucet/scripts/test-release-gate.sh` | 离线合成自测：用 loopback mock OCI registry + 真实 `imagetools inspect` 覆盖成功路径、验证失败、同名版本、鉴权失败及禁止 `latest`/旁路 |
 
-## 2. 发布方式 A：GitHub Actions 自动发布（推荐）
+## 2. 唯一发布路径：GitHub Actions 标签触发
 
-合并发布 PR 后，在 `main` 分支的发布提交上打 tag 并推送：
+合并发布 PR 后，在 `main` 分支的发布提交上打**附注标签（annotated tag）**并推送：
 
 ```sh
 git switch main && git pull --ff-only
@@ -33,39 +37,38 @@ git push origin v0.1.0
 工作流（Actions -> `faucet-release`）执行顺序：
 
 1. **`test` job**：`cargo test --locked --manifest-path faucet/Cargo.toml`（默认 real-only）与 `--features local-mock` 全量测试，任一失败即中止发布。
-2. **`publish` job**：校验并规范化版本号（支持 `v0.1.0` 或 `faucet-v0.1.0`）→ QEMU + Buildx → 使用 `${{ secrets.GITHUB_TOKEN }}` 登录 `ghcr.io` → 构建 `linux/amd64,linux/arm64` 并推送 `v0.1.0`、`latest`、`sha-<short>` → 在 Job Summary 输出不可变 digest。
+2. **`gate` job**：拉取完整历史与 `origin/main` → 使用 `GITHUB_TOKEN` 登录 `ghcr.io` → 运行 `verify-release-gate.sh --require-annotated-tag --check-remote`，校验：
+   - 事件必须是 `push` 且标签严格等于 `v0.1.0`（`workflow_dispatch` 已从触发器中移除，无法手动触发）；
+   - `cargo metadata` 读取的 `faucet/Cargo.toml` 版本为 `0.1.0`，与 `v0.1.0` 完全一致；
+   - 工作区干净，`v0.1.0` 为附注标签，`HEAD == v0.1.0^{commit} == github.sha`，且该提交是 `origin/main` 的祖先；
+   - 远端 `ghcr.io/<owner>/ckb-faucet:v0.1.0` 确认不存在（已存在或无法确认均失败关闭）。
+3. **`publish` job**：
+   - 串行并发锁：`concurrency.group = faucet-release-<ref>` 且 `cancel-in-progress: false`，重跑或并发触发排队执行，并在构建前、推送前两次复查远端同名标签，杜绝覆盖；
+   - 先用与正式发布完全相同的 `Dockerfile`、构建上下文与 `FAUCET_VERSION` / `FAUCET_REVISION` / `FAUCET_SOURCE` / `FAUCET_CREATED` 参数构建单架构候选镜像（`--load`，不推送）；
+   - 运行 `verify-release-image.sh` 校验候选镜像的 OCI 标签、real-only 边界、缺密钥拒绝启动，以及 loopback `pudge_stub` 下的真实 Pudge 模式启动与 `/healthz`、`/api/config`；任一失败即中止，**不会执行远端推送**；
+   - 再次确认远端 `v0.1.0` 不存在后，才构建并推送 `linux/amd64,linux/arm64` 多架构 manifest（仅含 `v0.1.0` 与 `sha-<short>`，附 provenance + SBOM，**不推送 `latest`**）；
+   - 推送后运行 `verify_ghcr_manifest.py` 核对远端 index digest、双架构平台、各平台 OCI config 标签与 `:latest` 未被移动，输出 `release-evidence.json` 并上传为 Actions Artifact（保留 90 天），同时在 Job Summary 输出不可变 digest。
 
-- 也可以在 GitHub 页面手动触发：**Actions -> faucet-release -> Run workflow**。
-  - 填入 `version`（如 `v0.1.0`）：校验格式后按正式版本发布并更新 `latest`（预发布版本如 `v0.1.0-rc.1` 不更新 `latest`）。
-  - 留空 `version`：只发布 `sha-<short>` 快照，不移动 `latest`。
+## 3. 本地脚本：仅构建与预检（禁止本地推送）
 
-## 3. 发布方式 B：本地脚本构建与推送（首发备用路径）
-
-**仅本地构建 + 边界校验（不登录、不推送远程）**：
+首发门禁禁止通过本地脚本绕过 CI 直接推送或覆盖镜像；`publish-ghcr.sh` 只执行本地构建和与 CI 一致的镜像预检：
 
 ```sh
 bash faucet/scripts/publish-ghcr.sh --version v0.1.0
 ```
 
-脚本会构建 `ghcr.io/retricsu/ckb-faucet:v0.1.0`（稳定版同时打 `:latest` 与 `:sha-<short>` 本地标签），并断言：OCI `version`/`revision`/`source`（https URL）标签正确、`--help` 无 mock 入口、裸启动缺配置以非 0 退出码拒绝。
+脚本行为：
 
-**推送多架构镜像到 GHCR**：
+- 调用 `verify-release-gate.sh --event local-check` 校验 Cargo 版本与源码状态（若本地已存在 `v0.1.0` tag，则同时校验 `HEAD == tag` 及 `origin/main` 祖先关系）；仅本地联调可加 `--allow-dirty`，该参数对发布事件一律无效。
+- 只构建本地单架构镜像并打 `ghcr.io/retricsu/ckb-faucet:v0.1.0` 与 `:sha-<short>` 两个本地标签，**不再创建或更新 `:latest`**。
+- 运行 `verify-release-image.sh`（含 loopback `pudge_stub` 实模式启动冒烟；无 Rust 工具链的最小环境可显式加 `--skip-startup-smoke` 仅做 OCI + 缺密钥拒绝启动检查）。
+- 传入 `--push`、`--force-retag` 或 `--no-latest` 会以退出码 2 直接拒绝。
 
-当前本机 `gh` 登录令牌默认只有 `repo, workflow` 等 scope，**缺少 `write:packages`**，需先授权一次（脚本会在构建前主动检查并拦截）：
-
-```sh
-gh auth refresh -h github.com -s write:packages
-bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --push
-```
-
-或使用独立的 PAT（权限最小化，仅授予目标包的 `write:packages`）：
+离线自测首发门禁（无需 GHCR 凭据、不访问外网）：
 
 ```sh
-GHCR_USER=RetricSu GHCR_TOKEN=<pat-with-write:packages> \
-  bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --push
+bash faucet/scripts/test-release-gate.sh
 ```
-
-安全约束：脚本要求工作区干净（`--push` 一律拒绝未提交改动；仅本地校验构建可加 `--allow-dirty`）；令牌只通过 stdin 传给 `docker login --password-stdin`，且写入临时 `DOCKER_CONFIG` 目录，脚本退出即删除，不污染宿主机 `~/.docker/config.json`。预发布版本（如 `v0.1.0-rc.1`）只推送版本标签与 `sha-<short>`，不会移动 `latest`。
 
 ## 4. GHCR 包可见性与拉取权限（重要）
 
@@ -111,7 +114,10 @@ curl -fsS http://127.0.0.1:3000/api/config
   ```
   （也可在宿主机安装 sqlite3 后对挂载卷执行同一 `.backup` 命令；恢复前保持 `FAUCET_NO_SENDER=true` 并核对在途批次。）
 
-## 7. 本次接入验证边界
+## 7. 首发门禁验证边界（task_100a3ac49d）
 
-- 已在 macOS arm64 / Docker Desktop 29.2.0 实测：`publish-ghcr.sh --version v0.1.0` 本地构建、OCI 标签断言、real-only 边界校验，以及完整 8 步离线容器验收 `bash faucet/scripts/verify-container-dual-asset.sh`（默认与 `local-mock` 锁定测试、双资产领取至 `confirmed`、幂等/409、重启不重发、仅 CKB+停发、钱包隔离、无凭据扫描）。
-- 未在本工作树直接执行远程 GHCR 推送：当前 `gh` 令牌缺少 `write:packages` scope，且对外发布镜像属于部署方授权动作。工作流文件已通过 YAML 解析与只读评审，实际 GitHub 云端多架构构建在推送 `v0.1.0` tag 或手动触发时执行。
+- 已在 macOS arm64 / Docker Desktop 29.2.0 实测：
+  - `bash faucet/scripts/test-release-gate.sh`：28 项离线合成检查全部通过（覆盖成功路径、Cargo/提交/入口校验失败、同名版本拒绝、401/403/超时失败关闭、禁止 `:latest` 与本地推送/手动触发旁路、推送后双架构与 OCI 标签复核）。
+  - `bash faucet/scripts/publish-ghcr.sh --version v0.1.0`：真实构建正式候选镜像，OCI 标签、`--help` real-only 边界、裸启动与缺失密钥退出码非 0，以及 loopback `pudge_stub` 实模式启动 `/healthz` + `/api/config` 检查全部通过，且未改动既有本地 `:latest`。
+  - 项目验收 `cargo test --offline --locked --manifest-path faucet/Cargo.toml` 通过。
+- 未在本工作树执行远程 GHCR 推送、打 Git 标签或推送 `main`：实际 GitHub 云端多架构构建与 `release-evidence.json` 制品证据将在后续专用执行单推送 `v0.1.0` tag 时产生。

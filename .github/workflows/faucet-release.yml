@@ -1,28 +1,30 @@
 name: faucet-release
 
-# Publishes the production real-only Pudge faucet image to GitHub Container
+# Publishes the official real-only Pudge v0.1.0 image to GitHub Container
 # Registry (ghcr.io/<owner>/ckb-faucet) for linux/amd64 + linux/arm64.
-# Trigger by pushing a release tag (`v0.1.0` or `faucet-v0.1.0`) or manually
-# via Actions -> faucet-release -> Run workflow. Runbook: docs/pudge-release-ghcr.md
+#
+# First-release gate:
+#   * ONLY pushing the canonical annotated tag `v0.1.0` (matching
+#     faucet/Cargo.toml and merged into main) triggers a release.
+#   * No workflow_dispatch, no faucet-* tags, no :latest tag updates.
+#   * Existing remote tags (or any registry check failure) block the push.
+#   * The single-arch candidate is verified (OCI labels, real-only boundary,
+#     fail-closed + real-mode startup) before the multi-arch manifest is pushed.
+# Runbook: docs/pudge-release-ghcr.md
 
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Release tag (e.g. v0.1.0 or faucet-v0.1.0; leave empty for sha-only snapshot)"
-        required: false
-        type: string
   push:
     tags:
-      - "v*.*.*"
-      - "faucet-v*.*.*"
+      - "v0.1.0"
 
 permissions:
   contents: read
   packages: write
 
 concurrency:
-  group: faucet-release-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  # Serialize all runs for the release ref so a re-run or racing tag push
+  # cannot interleave builds; re-runs fail closed on the existing remote tag.
+  group: faucet-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -43,46 +45,98 @@ jobs:
       - name: Run faucet tests with explicit local-mock test feature
         run: cargo test --locked --manifest-path faucet/Cargo.toml --features local-mock
 
-  publish:
+  gate:
     needs: test
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.gate.outputs.version }}
+      revision: ${{ steps.gate.outputs.revision }}
+      image: ${{ steps.gate.outputs.image }}
     steps:
-      - name: Checkout repository
+      - name: Checkout full history and tags
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Validate and normalize release version
-        id: version
+      - name: Fetch latest default branch for ancestry check
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enforce first-release gate (entry, Cargo version, commit, remote absence)
+        id: gate
+        shell: bash
+        env:
+          RELEASE_EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          # Never interpolate ${{ inputs.* }} directly into run: scripts.
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            raw="$INPUT_VERSION"
-          else
-            raw="$REF_NAME"
-          fi
-          if [ -z "$raw" ]; then
-            echo "tag=" >> "$GITHUB_OUTPUT"
-            echo "stable=false" >> "$GITHUB_OUTPUT"
-            echo "No version supplied; publishing sha-only snapshot."
-            exit 0
-          fi
-          ver="${raw#faucet-}"
-          if [[ ! "$ver" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]] || [ "${#ver}" -gt 128 ]; then
-            echo "::error::Invalid release version '$raw' (expected Docker-safe SemVer vX.Y.Z[-prerelease] <=128 chars)"
-            exit 1
-          fi
-          echo "tag=$ver" >> "$GITHUB_OUTPUT"
-          if [[ "$ver" != *-* ]]; then
-            echo "stable=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "stable=false" >> "$GITHUB_OUTPUT"
-          fi
+          [ "$REF_TYPE" = "tag" ] || { echo "::error::release ref must be a tag"; exit 1; }
+          bash faucet/scripts/verify-release-gate.sh \
+            --event "$RELEASE_EVENT" \
+            --tag "$RELEASE_TAG" \
+            --main-ref "origin/${DEFAULT_BRANCH}" \
+            --expected-sha "$EXPECTED_SHA" \
+            --require-annotated-tag \
+            --check-remote
+
+  publish:
+    needs: gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Re-validate release entry and source commit
+        shell: bash
+        env:
+          RELEASE_EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+          bash faucet/scripts/verify-release-gate.sh \
+            --event "$RELEASE_EVENT" \
+            --tag "$RELEASE_TAG" \
+            --main-ref "origin/${DEFAULT_BRANCH}" \
+            --expected-sha "$EXPECTED_SHA" \
+            --require-annotated-tag
+
+      - name: Compute immutable build metadata
+        id: buildmeta
+        shell: bash
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          echo "image=ghcr.io/$(printf '%s' "$REPO_SLUG" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          echo "source=${SERVER_URL}/${REPO_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Set up QEMU (multi-arch emulation)
         uses: docker/setup-qemu-action@v3
@@ -97,23 +151,57 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract image tags and OCI labels
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=raw,value=${{ steps.version.outputs.tag }},enable=${{ steps.version.outputs.tag != '' }}
-            type=raw,value=latest,enable=${{ steps.version.outputs.stable == 'true' }}
-            type=sha,prefix=sha-
-          labels: |
-            org.opencontainers.image.title=Pudge Dual-Asset Faucet
-            org.opencontainers.image.description=Real Pudge CKB + cWBTC testnet faucet service (release build, no local-mock)
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          flavor: latest=false
+      - name: Confirm remote version tag is still absent before building candidate
+        shell: bash
+        env:
+          IMAGE: ${{ needs.gate.outputs.image }}
+        run: bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}:v0.1.0"
 
-      - name: Build and push multi-arch release image
+      - name: Build single-arch candidate with release coordinates
+        shell: bash
+        env:
+          IMAGE: ${{ needs.gate.outputs.image }}
+          REVISION: ${{ github.sha }}
+          SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
+          CREATED: ${{ steps.buildmeta.outputs.created }}
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --load \
+            -t "${IMAGE}:v0.1.0" \
+            --build-arg "FAUCET_VERSION=v0.1.0" \
+            --build-arg "FAUCET_REVISION=${REVISION}" \
+            --build-arg "FAUCET_CREATED=${CREATED}" \
+            --build-arg "FAUCET_SOURCE=${SOURCE_URL}" \
+            --cache-from type=gha,scope=faucet-release \
+            faucet
+
+      - name: Build loopback Pudge stub for pre-push startup verification
+        run: cargo build --locked --features local-mock --manifest-path faucet/Cargo.toml --example pudge_stub
+
+      - name: Verify candidate image (OCI labels, real-only, fail-closed + real startup)
+        shell: bash
+        env:
+          IMAGE: ${{ needs.gate.outputs.image }}
+          REVISION: ${{ github.sha }}
+          SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
+          CREATED: ${{ steps.buildmeta.outputs.created }}
+        run: |
+          bash faucet/scripts/verify-release-image.sh \
+            --image "${IMAGE}:v0.1.0" \
+            --version v0.1.0 \
+            --revision "$REVISION" \
+            --source "$SOURCE_URL" \
+            --created "$CREATED" \
+            --stub-bin faucet/target/debug/examples/pudge_stub
+
+      - name: Re-confirm remote version tag is absent immediately before push
+        shell: bash
+        env:
+          IMAGE: ${{ needs.gate.outputs.image }}
+        run: bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}:v0.1.0"
+
+      - name: Build and push multi-arch release image (no :latest)
         id: build
         uses: docker/build-push-action@v6
         with:
@@ -121,37 +209,61 @@ jobs:
           file: faucet/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          # Explicit version + sha tags only; never latest.
+          tags: |
+            ${{ needs.gate.outputs.image }}:v0.1.0
+            ${{ needs.gate.outputs.image }}:sha-${{ steps.buildmeta.outputs.short_sha }}
           build-args: |
-            FAUCET_VERSION=${{ steps.version.outputs.tag }}
+            FAUCET_VERSION=v0.1.0
             FAUCET_REVISION=${{ github.sha }}
-            FAUCET_CREATED=${{ steps.meta.outputs.created }}
-            FAUCET_SOURCE=${{ github.server_url }}/${{ github.repository }}
+            FAUCET_CREATED=${{ steps.buildmeta.outputs.created }}
+            FAUCET_SOURCE=${{ steps.buildmeta.outputs.source }}
           cache-from: type=gha,scope=faucet-release
           cache-to: type=gha,mode=max,scope=faucet-release
           provenance: true
           sbom: true
 
+      - name: Verify published manifest, platforms, OCI labels, and capture evidence
+        shell: bash
+        env:
+          IMAGE: ${{ needs.gate.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REVISION: ${{ github.sha }}
+          SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 faucet/scripts/verify_ghcr_manifest.py \
+            --image "$IMAGE" \
+            --tag v0.1.0 \
+            --digest "$DIGEST" \
+            --version v0.1.0 \
+            --revision "$REVISION" \
+            --source "$SOURCE_URL" \
+            --evidence-out release-evidence.json
+
+      - name: Upload release artifact evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: pudge-v0.1.0-release-evidence
+          path: release-evidence.json
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Summarize published image
         shell: bash
         env:
-          IMAGE: ghcr.io/${{ github.repository }}
-          TAG: ${{ steps.version.outputs.tag }}
+          IMAGE: ${{ needs.gate.outputs.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          REVISION: ${{ github.sha }}
+          SHORT_SHA: ${{ steps.buildmeta.outputs.short_sha }}
         run: |
-          repo="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
           {
-            echo "### Pudge release image published to GHCR"
+            echo "### Pudge v0.1.0 release image published to GHCR"
             echo ""
-            echo "- Repository: \`${repo}\`"
-            echo "- Immutable digest: \`${repo}@${DIGEST}\`"
-            if [ -n "$TAG" ]; then
-              echo "- Production pull: \`docker pull ${repo}:${TAG}\`"
-            fi
-            echo "- Tags:"
-            echo '```'
-            echo "$TAGS"
-            echo '```'
+            echo "- Source commit: \`${REVISION}\`"
+            echo "- Immutable digest: \`${IMAGE}@${DIGEST}\`"
+            echo "- Production pull: \`docker pull ${IMAGE}@${DIGEST}\`"
+            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\` (with provenance + SBOM)"
+            echo "- Tags pushed: \`v0.1.0\`, \`sha-${SHORT_SHA}\` (\`:latest\` untouched)"
           } >> "$GITHUB_STEP_SUMMARY"
