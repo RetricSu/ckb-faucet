@@ -1,0 +1,59 @@
+{
+  "task": "task_e6671b6fd3 GHCR 首发 v0.1.1：修复附注标签校验（重派）",
+  "date": "2026-12-13",
+  "base_commit": "9907f58962a96a7b7913e226e36d0df457120907",
+  "scope": "Local-only delivery of v0.1.1 first-release preparation. No git push to main/tags, no remote GHCR write, no old run re-run, no tag/visibility/latest mutation on remote, no deployment/cutover, no wallet/asset operation, no Context verification or mutation.",
+  "root_cause": {
+    "observed_event": "v0.1.0 annotated tag object 5010263ed33753cff93bef4228e1c4109ba3181e points to commit 9907f58962a96a7b7913e226e36d0df457120907; in run 49084964243 actions/checkout wrote the dereferenced commit into the runner-local refs/tags/v0.1.0.",
+    "failure": "verify-release-gate.sh inspected the runner-local refs/tags/v0.1.0, saw git cat-file type 'commit' instead of 'tag', failed the --require-annotated-tag check in the gate job, and skipped publish.",
+    "fix": "Both gate and publish jobs fetch the real remote tag object from origin into an isolated ref (+refs/tags/${RELEASE_TAG}:refs/faucet-release-gate/tags/${RELEASE_TAG}) BEFORE unsetting http.<server>/.extraheader credentials, and pass --tag-ref to verify-release-gate.sh. The gate whitelists --tag-ref to refs/tags/<tag> or refs/faucet-release-gate/tags/<tag>, requires object type 'tag', requires a commit dereference, and binds HEAD == tag^{commit} == github.sha plus git merge-base --is-ancestor origin/main."
+  },
+  "version_bump": [
+    "faucet/Cargo.toml and faucet/Cargo.lock: 0.1.0 -> 0.1.1 (cargo update --offline -p faucet --precise 0.1.1)",
+    "faucet/Dockerfile ARG FAUCET_VERSION=v0.1.1, faucet/compose.yaml and faucet/.env.example default image :v0.1.1",
+    "verify-release-gate.sh, verify-release-image.sh, verify_ghcr_manifest.py, promote-ghcr-release.sh, publish-ghcr.sh and .github/workflows/faucet-release.yml pinned to canonical v0.1.1",
+    "README.md, faucet/README.md, docs/development-and-testing.md, docs/pudge-release-ghcr.md updated to v0.1.1"
+  ],
+  "preserved_gates": [
+    "Least-privilege per-job GITHUB_TOKEN: workflow default contents:read only; test has contents:read only (no packages); gate has contents:read + packages:read for a fail-closed read-only absence probe (missing first package -> MANIFEST_UNKNOWN allowed; existing private package -> manifest read and rejected; any 401/403/auth/network error fails closed); only publish has contents:read + packages:write and re-checks tag absence before any registry write",
+    "Private repository support: actions/checkout persist-credentials: true; remote branch + tag fetch precedes git config --unset-all extraheader",
+    "Same-name remote version rejection via check-ghcr-tag-absent.sh (fail-closed on 401/403/timeout/network)",
+    "Multi-arch linux/amd64 + linux/arm64 digest-only staging (push-by-digest=true, no release tag)",
+    "Per-platform staged manifest/config/layer digest binding and runtime verification of the exact pulled staged digests",
+    "Final promote-ghcr-release.sh input stage evidence binding before imagetools create, and publish-phase re-verification; :latest never created or moved"
+  ],
+  "verification_results": {
+    "default_rust_tests": "cargo test --offline --locked --manifest-path faucet/Cargo.toml -> PASS 60/60",
+    "local_mock_rust_tests": "cargo test --offline --locked --manifest-path faucet/Cargo.toml --features local-mock -> PASS 70/70",
+    "synthetic_gate_suite": "bash faucet/scripts/test-release-gate.sh -> PASS 53/53 (re-run after Sentinel cleanup fixes: PASS 53/53; adds checkout-clobbered local tag reproduction, isolated remote tag success, lightweight remote tag, blob-target annotated tag, mismatched tag commit vs HEAD/event SHA, event SHA mismatch with HEAD == tag commit, Cargo 0.1.2 mismatch with HEAD == tag commit, retired v0.1.0 rejection, and fetch-before-unset-all static assertions)",
+    "real_local_candidate_build": {
+      "command": "bash faucet/scripts/publish-ghcr.sh --version v0.1.1",
+      "commit": "e74de8db4b1d3db11b831a87ba215eb0c8a74bd6",
+      "host": "macOS arm64 / Docker Desktop 29.2.0",
+      "result": "PASS on clean worktree (no --allow-dirty): built ghcr.io/retricsu/ckb-faucet:v0.1.1 (sha256:c5c3a587500a3bbba06a6eb0ccd0dbdee9b94f3e3fd156b9b11e9ca64f71bb56), OCI labels version=v0.1.1 revision=e74de8db... verified, real-only --help verified, bare_exit=1 missing_secret_exit=1, loopback real-mode startup /healthz={\"status\":\"ok\"} /api/config mode=pudge-real network=ckb_testnet; local :latest remained sha256:a375a717913d (untouched); no remote push"
+    }
+  },
+  "review_convergence": {
+    "reviewer": "Sentinel (agent_c462fdaa29), runtime pi, provider kimi-coding, model kimi-for-coding",
+    "reviewed_commit": "e74de8db4b1d3db11b831a87ba215eb0c8a74bd6",
+    "verdict": "Pass (0 blocking/critical issues)",
+    "review_limit": "Sentinel session had read/search tools only (no shell execution); conclusions were static line-by-line verification, cross-checked against leader-run test logs.",
+    "manager_followup_least_privilege": "Moved packages:write out of the workflow top level so test/gate no longer inherit package write access: test=contents:read, gate=contents:read+packages:read (fail-closed absence check), publish=contents:read+packages:write. Static assertions added to test-release-gate.sh section D; re-verified 53/53 gate checks, 60/60 default and 70/70 local-mock Rust tests before Sentinel incremental re-review.",
+    "non_blocking_items_resolved": [
+      "D1: docs/pudge-release-ghcr.md section 7 now labels v0.1.0 commands/counts as historical snapshots and records the v0.1.1 fix, 53/53 test results, and Sentinel convergence.",
+      "O1: verify_ghcr_manifest.py evidence check renamed from latest_not_moved_to_v0_1_0 to latest_not_moved_to_release_digest.",
+      "O2: test-release-gate.sh event-SHA-mismatch and Cargo-mismatch cases now construct HEAD == tag commit states matching their descriptions."
+    ]
+  },
+  "unverified_items": [
+    "GitHub Actions ubuntu-latest cloud execution of faucet-release.yml for v0.1.1 (requires pushing tag v0.1.1 after manager acceptance and creating the single release execution task): private GHCR push-by-digest staging, QEMU arm64 full startup smoke, and imagetools create promotion.",
+    "Real authenticated GHCR tag-absence and post-promotion manifest checks against the live private package.",
+    "Full verify-container-dual-asset.sh 8-step suite was not re-run (faucet application code unchanged; only version metadata and release gate/workflow changed)."
+  ],
+  "remaining_risks": [
+    "GHCR Packages has no native registry-side tag immutability; a maintainer with a write:packages PAT could overwrite tags manually outside Actions.",
+    "If stage/runtime verification fails after digest-only staging, orphaned untagged manifests/blobs remain on GHCR until package admin cleanup.",
+    "First push to GHCR on this private repo creates a Private package by default; deploy host needs read:packages login or an explicit visibility change in the follow-up execution task.",
+    "If v0.1.1 tag is force-pushed after the gate fetch, the publish job re-fetch binds to the new remote tag object only if its dereferenced commit still equals github.sha; otherwise the gate fails closed."
+  ]
+}

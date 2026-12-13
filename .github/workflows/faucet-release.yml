@@ -1,26 +1,32 @@
 name: faucet-release
 
-# Publishes the official real-only Pudge v0.1.0 image to GitHub Container
+# Publishes the official real-only Pudge v0.1.1 image to GitHub Container
 # Registry (ghcr.io/<owner>/ckb-faucet) for linux/amd64 + linux/arm64.
 #
 # First-release gate:
-#   * ONLY pushing the canonical annotated tag `v0.1.0` (matching
+#   * ONLY pushing the canonical annotated tag `v0.1.1` (matching
 #     faucet/Cargo.toml and merged into main) triggers a release.
+#   * The gate fetches the real remote tag object into an isolated ref
+#     (actions/checkout can rewrite runner-local refs/tags/<tag> to the
+#     peeled commit) and binds its dereferenced commit to github.sha and main.
 #   * No workflow_dispatch, no faucet-* tags, no :latest tag updates.
 #   * Existing remote tags (or any registry check failure) block the push.
 #   * The multi-arch image is pushed by immutable digest ONLY (no release
 #     tag); both platforms' manifest/config/layer digests and runtime checks
-#     are verified against that staged digest before v0.1.0 is promoted.
+#     are verified against that staged digest before v0.1.1 is promoted.
 # Runbook: docs/pudge-release-ghcr.md
 
 on:
   push:
     tags:
-      - "v0.1.0"
+      - "v0.1.1"
 
+# Least-privilege GITHUB_TOKEN: no workflow-wide packages:write.
+# test = contents:read only; gate = contents:read + packages:read (read-only
+# fail-closed absence probe); publish = contents:read + packages:write (only
+# job allowed to stage/promote, and re-checks tag absence before any write).
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   # Serialize all runs for the release ref so a re-run or racing tag push
@@ -31,6 +37,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -49,6 +57,9 @@ jobs:
   gate:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     outputs:
       version: ${{ steps.gate.outputs.version }}
       revision: ${{ steps.gate.outputs.revision }}
@@ -62,13 +73,15 @@ jobs:
           # on the private repository; removed immediately after fetch.
           persist-credentials: true
 
-      - name: Fetch latest default branch for ancestry check
+      - name: Fetch latest default branch and remote release tag object
         shell: bash
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_TAG: ${{ github.ref_name }}
           SERVER_URL: ${{ github.server_url }}
         run: |
           git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+          git fetch --no-tags origin "+refs/tags/${RELEASE_TAG}:refs/faucet-release-gate/tags/${RELEASE_TAG}"
           git config --unset-all "http.${SERVER_URL}/.extraheader" || true
 
       - name: Install stable Rust toolchain
@@ -90,15 +103,19 @@ jobs:
         env:
           RELEASE_EVENT: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
+          RELEASE_REF: ${{ github.ref }}
           RELEASE_TAG: ${{ github.ref_name }}
+          REMOTE_TAG_REF: refs/faucet-release-gate/tags/${{ github.ref_name }}
           EXPECTED_SHA: ${{ github.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           FAUCET_GHCR_IMAGE: ghcr.io/${{ github.repository }}
         run: |
           [ "$REF_TYPE" = "tag" ] || { echo "::error::release ref must be a tag"; exit 1; }
+          [ "$RELEASE_REF" = "refs/tags/${RELEASE_TAG}" ] || { echo "::error::release ref must equal refs/tags/${RELEASE_TAG}"; exit 1; }
           bash faucet/scripts/verify-release-gate.sh \
             --event "$RELEASE_EVENT" \
             --tag "$RELEASE_TAG" \
+            --tag-ref "$REMOTE_TAG_REF" \
             --main-ref "origin/${DEFAULT_BRANCH}" \
             --expected-sha "$EXPECTED_SHA" \
             --require-annotated-tag \
@@ -107,6 +124,9 @@ jobs:
   publish:
     needs: gate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout full history and tags
         uses: actions/checkout@v4
@@ -127,21 +147,26 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Re-validate release entry, source commit and remote tag absence
+      - name: Re-validate release entry, remote tag object, source commit and remote tag absence
         shell: bash
         env:
           RELEASE_EVENT: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref }}
           RELEASE_TAG: ${{ github.ref_name }}
+          REMOTE_TAG_REF: refs/faucet-release-gate/tags/${{ github.ref_name }}
           EXPECTED_SHA: ${{ github.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SERVER_URL: ${{ github.server_url }}
           FAUCET_GHCR_IMAGE: ghcr.io/${{ github.repository }}
         run: |
+          [ "$RELEASE_REF" = "refs/tags/${RELEASE_TAG}" ] || { echo "::error::release ref must equal refs/tags/${RELEASE_TAG}"; exit 1; }
           git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+          git fetch --no-tags origin "+refs/tags/${RELEASE_TAG}:${REMOTE_TAG_REF}"
           git config --unset-all "http.${SERVER_URL}/.extraheader" || true
           bash faucet/scripts/verify-release-gate.sh \
             --event "$RELEASE_EVENT" \
             --tag "$RELEASE_TAG" \
+            --tag-ref "$REMOTE_TAG_REF" \
             --main-ref "origin/${DEFAULT_BRANCH}" \
             --expected-sha "$EXPECTED_SHA" \
             --require-annotated-tag \
@@ -165,7 +190,7 @@ jobs:
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
-        run: bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}:v0.1.0"
+        run: bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}:v0.1.1"
 
       - name: Build loopback Pudge stub for staged artifact verification
         run: cargo build --locked --features local-mock --manifest-path faucet/Cargo.toml --example pudge_stub
@@ -182,10 +207,10 @@ jobs:
           META_FILE="$(mktemp "${TMPDIR:-/tmp}/faucet-stage-meta.XXXXXX.json")"
           trap 'rm -f "$META_FILE"' EXIT
           # push-by-digest=true (docker-container builder) writes no tag:
-          # the official v0.1.0 tag is only created after staged verification.
+          # the official v0.1.1 tag is only created after staged verification.
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
-            --build-arg "FAUCET_VERSION=v0.1.0" \
+            --build-arg "FAUCET_VERSION=v0.1.1" \
             --build-arg "FAUCET_REVISION=${REVISION}" \
             --build-arg "FAUCET_CREATED=${CREATED}" \
             --build-arg "FAUCET_SOURCE=${SOURCE_URL}" \
@@ -211,9 +236,9 @@ jobs:
           python3 faucet/scripts/verify_ghcr_manifest.py \
             --phase stage \
             --image "$IMAGE" \
-            --tag v0.1.0 \
+            --tag v0.1.1 \
             --digest "$DIGEST" \
-            --version v0.1.0 \
+            --version v0.1.1 \
             --revision "$REVISION" \
             --source "$SOURCE_URL" \
             --evidence-out stage-evidence.json
@@ -237,14 +262,14 @@ jobs:
             bash faucet/scripts/verify-release-image.sh \
               --image "$PLAT_REF" \
               --expected-repo-digest "$PLAT_REF" \
-              --version v0.1.0 \
+              --version v0.1.1 \
               --revision "$REVISION" \
               --source "$SOURCE_URL" \
               --created "$CREATED" \
               --stub-bin faucet/target/debug/examples/pudge_stub
           done
 
-      - name: Promote verified immutable digest to v0.1.0 and bind publish digests
+      - name: Promote verified immutable digest to v0.1.1 and bind publish digests
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
@@ -257,7 +282,7 @@ jobs:
         run: |
           bash faucet/scripts/promote-ghcr-release.sh \
             --image "$IMAGE" \
-            --tag v0.1.0 \
+            --tag v0.1.1 \
             --digest "$DIGEST" \
             --revision "$REVISION" \
             --source "$SOURCE_URL" \
@@ -268,7 +293,7 @@ jobs:
       - name: Upload release artifact evidence
         uses: actions/upload-artifact@v4
         with:
-          name: pudge-v0.1.0-release-evidence
+          name: pudge-v0.1.1-release-evidence
           path: |
             stage-evidence.json
             release-evidence.json
@@ -284,11 +309,11 @@ jobs:
           SHORT_SHA: ${{ steps.buildmeta.outputs.short_sha }}
         run: |
           {
-            echo "### Pudge v0.1.0 release image published to GHCR"
+            echo "### Pudge v0.1.1 release image published to GHCR"
             echo ""
             echo "- Source commit: \`${REVISION}\`"
             echo "- Immutable digest: \`${IMAGE}@${DIGEST}\`"
             echo "- Production pull: \`docker pull ${IMAGE}@${DIGEST}\`"
             echo "- Platforms: \`linux/amd64\`, \`linux/arm64\` (with provenance + SBOM)"
-            echo "- Tags pushed: \`v0.1.0\`, \`sha-${SHORT_SHA}\` (\`:latest\` untouched)"
+            echo "- Tags pushed: \`v0.1.1\`, \`sha-${SHORT_SHA}\` (\`:latest\` untouched)"
           } >> "$GITHUB_STEP_SUMMARY"
