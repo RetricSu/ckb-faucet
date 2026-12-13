@@ -44,12 +44,13 @@ git push origin v0.1.0
    - 工作区干净，`v0.1.0` 为附注标签，`HEAD == v0.1.0^{commit} == github.sha`，且该提交是 `origin/main` 的祖先；
    - 远端 `ghcr.io/<owner>/ckb-faucet:v0.1.0` 确认不存在（已存在或无法确认均失败关闭）。
 3. **`publish` job（两阶段不可变制品发布，禁止“本地预检 A、重新构建推送 B”）**：
+   - 前置复检：先完成 GHCR 登录，再运行 `verify-release-gate.sh --event push --require-annotated-tag --check-remote` 复核提交、附注标签与远端同名标签缺席，防止私有仓库未认证 401/403 或参数缺失导致流程必败；
    - 串行并发锁：`concurrency.group = faucet-release-<ref>` 且 `cancel-in-progress: false`，重跑或并发触发排队执行，并在暂存前、提升前复查远端同名标签，杜绝覆盖；
    - **阶段 1：按 digest 暂存多架构制品**：一次性构建 `linux/amd64,linux/arm64`，使用 `--output type=image,name=...,push=true,push-by-digest=true` **仅按不可变 digest 推送，不创建任何正式标签**（附 provenance + SBOM）；
    - **阶段 2：写入正式版本前验证将被发布的不可变制品**：
      - 运行 `verify_ghcr_manifest.py --phase stage`：校验注册表 index digest 等于构建 digest，提取 `linux/amd64` 与 `linux/arm64` 的 manifest/config/layer digest，读取各平台 OCI config 标签并确认 `v0.1.0` 尚不存在，写入 `stage-evidence.json`；
      - 分别用 `docker pull --platform linux/<plat> "<image>@<plat_manifest_digest>"` 拉回**同一份暂存 manifest**（`linux/amd64` 与 `linux/arm64` 均覆盖，arm64 在 amd64 runner 上经 QEMU 执行），逐平台运行 `verify-release-image.sh --expected-repo-digest ...`（断言 `RepoDigests` 精确绑定该 manifest digest）完成 OCI 标签、real-only、裸启动/缺密钥拒绝与 loopback `pudge_stub` 实模式启动冒烟；
-   - **阶段 3：提升已验证 digest**：`promote-ghcr-release.sh` 复检 stage 证据并再次确认 `v0.1.0` 缺席后，执行 `docker buildx imagetools create -t <image>:v0.1.0 -t <image>:sha-<short> <image>@<digest>`，**不重新构建**，将同一 manifest 字节提升为正式标签（**不创建/更新 `latest`**）；
+   - **阶段 3：提升已验证 digest**：`promote-ghcr-release.sh` 先在 `imagetools create` 之前校验输入 `stage-evidence.json` 存在且与临时重检结果的 digest/revision/逐平台 manifest/config/layer digest 完全一致，并再次确认 `v0.1.0` 缺席后，执行 `docker buildx imagetools create -t <image>:v0.1.0 -t <image>:sha-<short> <image>@<digest>`，**不重新构建**，将同一 manifest 字节提升为正式标签（**不创建/更新 `latest`**）；
    - **阶段 4：绑定复核与制品证据**：运行 `verify_ghcr_manifest.py --phase publish --stage-evidence stage-evidence.json`，断言 `v0.1.0` 解析到已验证 digest，且双架构 manifest/config/layer digest 与 stage 阶段逐项一致；若预检失败或制品 digest 不一致，流程在写入 `v0.1.0` 前即中止。最终上传 `stage-evidence.json` 与 `release-evidence.json` 为 Actions Artifact（保留 90 天）。
 
 ## 3. 本地脚本：仅构建与预检（禁止本地推送）
@@ -124,3 +125,10 @@ curl -fsS http://127.0.0.1:3000/api/config
   - `bash faucet/scripts/publish-ghcr.sh --version v0.1.0`：真实构建正式候选镜像，OCI 标签、`--help` real-only 边界、裸启动与缺失密钥退出码非 0，以及 loopback `pudge_stub` 实模式启动 `/healthz` + `/api/config` 检查全部通过，且未改动既有本地 `:latest`。
   - 项目验收 `cargo test --offline --locked --manifest-path faucet/Cargo.toml` 通过。
 - 未在本工作树执行远程 GHCR 推送、打 Git 标签或推送 `main`：实际 GitHub 云端 `push-by-digest` 暂存、双架构（amd64 原生 + arm64 QEMU）完整启动冒烟、digest 提升与 `release-evidence.json` 制品证据将在后续专用执行单推送 `v0.1.0` tag 时产生。
+
+### 发布阻塞回归修复复核（task_8551700ac1）
+
+- 修复 `07a9404` 引入的 `test-release-gate.sh` 中断：测试现按 CI 流程先运行 `--phase stage` 生成 `stage-promote.json` 再执行提升，并断言提升脚本不覆盖输入 stage 证据；mock `docker` 提前创建，运行时预检失败用例真实命中裸启动退出 0 分支（含 `MOCK_BARE_EXIT=1` 阴性对照与 registry PUT 日志断言）。
+- 修复 `faucet-release.yml` `publish` job 复检步骤漏传 `--check-remote` 且位于 GHCR 登录之前的问题（Buildx 与 GHCR 登录已前移），并在离线静态门禁中断言该参数与登录顺序。
+- `promote-ghcr-release.sh` 在写入任何正式标签前校验输入 stage 证据存在、平台集合完整且与临时重检结果一致；`aborted_request_future_leaves_no_open_write_txn` 改为 4 线程 + Barrier 并发 + 写锁竞争下跨释放点取消 HTTP 请求（0.5–6.8ms 对 5ms 持锁），复现并修复了 sqlx 0.8 `Pool::begin_with("BEGIN IMMEDIATE")` 在 `lock_handle()` 阶段取消导致脏连接回池（`begin_with at non-zero transaction depth` / `database is locked`）的缺陷：新增 `WriteTx` 在事务未正常提交/回滚时 `close_on_drop` 关闭连接而非归还连接池。
+- 当前 `bash faucet/scripts/test-release-gate.sh` 共 46 项离线合成检查全部通过；取消并发回归连跑 50 轮通过；默认与 `--features local-mock` Rust 测试全绿。

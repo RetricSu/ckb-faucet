@@ -3,6 +3,8 @@
 # the official v0.1.0 release tag (and sha-<short> tag).
 #
 # Refuses to write any official tag unless:
+#   * --stage-evidence exists and matches the fresh stage re-verification
+#     (index digest, revision, and per-platform manifest/config/layer digests);
 #   * the staged manifest at <image>@<digest> still passes stage verification
 #     (linux/amd64 + linux/arm64, OCI labels, per-platform manifest/config/
 #     layer digests) and the official tag is still absent;
@@ -68,6 +70,26 @@ python3 "$SCRIPT_DIR/verify_ghcr_manifest.py" \
   --revision "$REVISION" \
   --source "$SOURCE" \
   --evidence-out "$RECHECK_EVIDENCE"
+
+[ -f "$STAGE_EVIDENCE" ] || fail "--stage-evidence file not found: $STAGE_EVIDENCE"
+python3 - "$STAGE_EVIDENCE" "$RECHECK_EVIDENCE" <<'EOF'
+import json, sys
+orig, recheck = (json.load(open(f, encoding="utf-8")) for f in sys.argv[1:3])
+if orig.get("digest") != recheck.get("digest") or orig.get("revision") != recheck.get("revision"):
+    raise SystemExit("FAIL: input stage evidence digest/revision differs from pre-promotion re-verification")
+recheck_plats = {p["platform"]: p for p in recheck.get("platforms", [])}
+orig_plats = {p["platform"]: p for p in orig.get("platforms", [])}
+if set(orig_plats) != set(recheck_plats):
+    raise SystemExit(f"FAIL: stage evidence platforms {sorted(orig_plats)} != re-verified {sorted(recheck_plats)}")
+for plat_name, plat in orig_plats.items():
+    cur = recheck_plats[plat_name]
+    for field in ("manifest_digest", "config_digest", "layer_digests"):
+        if plat.get(field) != cur.get(field):
+            raise SystemExit(
+                f"FAIL: {plat_name} {field} changed before promotion "
+                f"({plat.get(field)} != {cur.get(field)})"
+            )
+EOF
 
 echo "===== Confirm official tag ${IMAGE}:${TAG} is still absent ====="
 bash "$SCRIPT_DIR/check-ghcr-tag-absent.sh" "${IMAGE}:${TAG}"

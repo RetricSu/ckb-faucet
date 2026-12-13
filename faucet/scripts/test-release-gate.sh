@@ -88,6 +88,7 @@ repos = {
     "ckb-faucet": manifests,
     "ckb-faucet-moved": dict(manifests, **{"latest": idx_b, "v0.1.0": idx_b}),
     "ckb-faucet-promote": dict(staged_only),
+    "ckb-faucet-promote-fresh": dict(staged_only),
     "ckb-faucet-tampered": {bad_idx_d: bad_idx_b, m1: b1, bad_m: bad_b},
     "ckb-faucet-runtime-fail": dict(staged_only),
     "ckb-faucet-existing": dict(manifests, **{"v0.1.0": idx_amd64_b}),
@@ -165,6 +166,7 @@ REG_PORT="$(cat "$TMP/registry.port")"
 LOCAL_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet"
 MOVED_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet-moved"
 PROMOTE_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet-promote"
+PROMOTE_FRESH_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet-promote-fresh"
 TAMPERED_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet-tampered"
 EXISTING_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet-existing"
 DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' "$REGISTRY_JSON")"
@@ -172,6 +174,65 @@ BAD_REV_DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])
 ONLY_AMD64_DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["only_amd64_digest"])' "$REGISTRY_JSON")"
 REV="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 GOOD_LABELS='{"org.opencontainers.image.title":"Pudge","org.opencontainers.image.version":"v0.1.0","org.opencontainers.image.revision":"'"$REV"'","org.opencontainers.image.source":"https://github.com/RetricSu/ckb-faucet","org.opencontainers.image.created":"2026-12-13T05:00:00Z"}'
+
+# Mock docker for auth/timeout failures, runtime pre-check failures and
+# synthetic candidate image tests. Created before section A so the runtime
+# pre-check gate test below exercises the real fail-closed startup path.
+mkdir -p "$TMP/mock-bin"
+cat > "$TMP/mock-bin/docker" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  buildx)
+    case "${MOCK_TAG_MODE:-notfound}" in
+      exists) echo "Name: $5"; exit 0 ;;
+      notfound) echo "ERROR: $5: not found" >&2; exit 1 ;;
+      *) echo "ERROR: failed to authorize: ${MOCK_TAG_MODE}" >&2; exit 1 ;;
+    esac ;;
+  image)
+    if [[ " $* " == *RepoDigests* ]]; then echo "${MOCK_REPO_DIGESTS:-[]}";
+    elif [ -n "${MOCK_LABELS_JSON:-}" ]; then echo "$MOCK_LABELS_JSON"; else echo '{}'; fi ;;
+  network)
+    echo "172.17.0.1" ;;
+  run)
+    if [ "${2:-}" = "-d" ]; then echo "docker $*" >> "${MOCK_DOCKER_LOG:-/dev/null}"; echo "deadbeefcafe"; exit 0; fi
+    shift
+    while [ "${1:-}" = "--rm" ] || [ "${1:-}" = "-e" ]; do
+      if [ "$1" = "-e" ]; then shift 2; else shift; fi
+    done
+    if [ "${2:-}" = "--help" ] || [ "${1:-}" = "--help" ]; then printf '%s\n' "${MOCK_HELP_TEXT:-real Pudge faucet}"; exit 0; fi
+    echo "bare-run" >> "${MOCK_DOCKER_LOG:-/dev/null}"
+    exit "${MOCK_BARE_EXIT:-1}" ;;
+  ps) echo "deadbeefcafe" ;;
+  port) echo "127.0.0.1:18080" ;;
+  stop) exit 0 ;;
+esac
+exit 0
+EOF
+cat > "$TMP/mock-bin/uname" <<'EOF'
+#!/usr/bin/env bash
+if [ "${MOCK_UNAME:-}" = "Linux" ]; then echo "Linux"; else /usr/bin/uname "$@"; fi
+EOF
+cat > "$TMP/mock-bin/stat" <<'EOF'
+#!/usr/bin/env bash
+if [ "${MOCK_UNAME:-}" = "Linux" ]; then
+  if [ "${1:-}" = "-c" ]; then echo "600"; exit 0; fi
+  # Mimic GNU stat: -f means --file-system and prints unknown %Lp with exit 0.
+  echo "%Lp"; exit 0
+fi
+/usr/bin/stat "$@"
+EOF
+cat > "$TMP/mock-bin/curl" <<'EOF'
+#!/usr/bin/env bash
+[ "${MOCK_CURL:-0}" = "1" ] || exec /usr/bin/curl "$@"
+url="${!#}"
+case "$url" in
+  http://172.17.0.1:*/__stats) echo '{"send_calls":0}' ;;
+  */healthz) echo '{"status":"ok"}' ;;
+  */api/config) echo '{"mode":"pudge-real","network":"ckb_testnet","assets":["ckb"]}' ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$TMP/mock-bin/docker" "$TMP/mock-bin/uname" "$TMP/mock-bin/stat" "$TMP/mock-bin/curl"
 
 step "A. Fail-closed remote tag check + staged/publish manifest verification (loopback OCI registry)"
 bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "${LOCAL_IMAGE}:v9.9.9" >/dev/null
@@ -200,10 +261,20 @@ expect_fail "stage phase refuses when official v0.1.0 tag already exists" env FA
   --phase stage --image "$LOCAL_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
   --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --evidence-out "$TMP/stage-early.json"
 
+# Mirror CI: stage verification produces the immutable stage evidence BEFORE
+# runtime checks and promotion; promote-ghcr-release.sh must bind to that
+# input evidence without overwriting it.
+FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
+  --phase stage --image "$PROMOTE_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
+  --revision "$REV" --source https://github.com/RetricSu/ckb-faucet \
+  --evidence-out "$TMP/stage-promote.json" >/dev/null
+STAGE_PROMOTE_BEFORE="$(shasum -a 256 "$TMP/stage-promote.json" | awk '{print $1}')"
 FAUCET_REGISTRY_INSECURE_LOCAL=1 bash "$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh" \
   --image "$PROMOTE_IMAGE" --tag v0.1.0 --digest "$DIGEST" --revision "$REV" \
   --source https://github.com/RetricSu/ckb-faucet --short-sha aaaaaaa \
   --stage-evidence "$TMP/stage-promote.json" --evidence-out "$TMP/publish-promote.json" >/dev/null 2>&1
+[ "$(shasum -a 256 "$TMP/stage-promote.json" | awk '{print $1}')" = "$STAGE_PROMOTE_BEFORE" ] \
+  || { echo "FAIL: promote-ghcr-release.sh overwrote input stage evidence" >&2; exit 1; }
 python3 - "$TMP/stage-promote.json" "$TMP/publish-promote.json" <<'EOF'
 import json, sys
 s, p = map(lambda f: json.load(open(f)), sys.argv[1:3])
@@ -243,18 +314,63 @@ expect_fail "publish phase rejects per-platform config digest mismatch vs stage 
   --revision "$REV" --source https://github.com/RetricSu/ckb-faucet \
   --stage-evidence "$TMP/stage-mismatch.json" --evidence-out "$TMP/publish-mismatch.json"
 
-# Runtime pre-check failure (bare start exits 0) must abort before promotion.
-expect_fail "runtime pre-check failure aborts before official tag promotion" bash -c "
+# Promotion must reject missing/stale input stage evidence BEFORE imagetools create.
+: > "$TMP/registry-puts.log"
+expect_fail "promotion rejects missing input stage evidence before official tag write" env FAUCET_REGISTRY_INSECURE_LOCAL=1 bash "$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh" \
+  --image "$PROMOTE_FRESH_IMAGE" --tag v0.1.0 --digest "$DIGEST" --revision "$REV" \
+  --source https://github.com/RetricSu/ckb-faucet --short-sha aaaaaaa \
+  --stage-evidence "$TMP/nonexistent-stage.json" --evidence-out "$TMP/publish-missing.json"
+python3 - "$TMP/stage-promote.json" "$TMP/stage-stale.json" "$TMP/stage-truncated.json" <<'EOF'
+import json, sys
+s = json.load(open(sys.argv[1]))
+stale = dict(s)
+stale["platforms"] = [dict(p) for p in s["platforms"]]
+stale["platforms"][0]["layer_digests"] = ["sha256:" + "0" * 64]
+json.dump(stale, open(sys.argv[2], "w"))
+truncated = dict(s)
+truncated["platforms"] = s["platforms"][:1]
+json.dump(truncated, open(sys.argv[3], "w"))
+EOF
+expect_fail "promotion rejects stale input stage evidence before official tag write" env FAUCET_REGISTRY_INSECURE_LOCAL=1 bash "$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh" \
+  --image "$PROMOTE_FRESH_IMAGE" --tag v0.1.0 --digest "$DIGEST" --revision "$REV" \
+  --source https://github.com/RetricSu/ckb-faucet --short-sha aaaaaaa \
+  --stage-evidence "$TMP/stage-stale.json" --evidence-out "$TMP/publish-stale.json"
+expect_fail "promotion rejects truncated input stage evidence before official tag write" env FAUCET_REGISTRY_INSECURE_LOCAL=1 bash "$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh" \
+  --image "$PROMOTE_FRESH_IMAGE" --tag v0.1.0 --digest "$DIGEST" --revision "$REV" \
+  --source https://github.com/RetricSu/ckb-faucet --short-sha aaaaaaa \
+  --stage-evidence "$TMP/stage-truncated.json" --evidence-out "$TMP/publish-truncated.json"
+bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "${PROMOTE_FRESH_IMAGE}:v0.1.0" >/dev/null
+! grep -q "/v2/ckb-faucet-promote-fresh/manifests/v0.1.0" "$TMP/registry-puts.log" \
+  || { echo "FAIL: official tag written despite missing/stale/truncated stage evidence" >&2; exit 1; }
+ok "missing/stale/truncated stage evidence rejected before promotion (PUT log clean)"
+
+# Runtime pre-check failure (mock bare start exits 0) must abort before promotion.
+# Pre-generate stage-rt.json so a hypothetical promotion attempt would NOT
+# fail on missing stage evidence; also run a MOCK_BARE_EXIT=1 negative control.
+FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
+  --phase stage --image "127.0.0.1:${REG_PORT}/ckb-faucet-runtime-fail" --tag v0.1.0 --digest "$DIGEST" \
+  --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet \
+  --evidence-out "$TMP/stage-rt.json" >/dev/null
+env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$GOOD_LABELS" MOCK_BARE_EXIT=1 \
+  bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" --image img --version v0.1.0 --revision "$REV" \
+  --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z >/dev/null
+ok "negative control: non-zero bare startup passes candidate pre-check"
+: > "$TMP/registry-puts.log"
+expect_fail "runtime pre-check failure aborts before official tag promotion" env PATH="$TMP/mock-bin:$PATH" MOCK_DOCKER_LOG="$TMP/rt-docker.log" bash -c "
   set -e
-  PATH='$TMP/mock-bin:$PATH' MOCK_LABELS_JSON='$GOOD_LABELS' MOCK_BARE_EXIT=0 \
+  MOCK_LABELS_JSON='$GOOD_LABELS' MOCK_BARE_EXIT=0 \
     bash '$REPO_ROOT/faucet/scripts/verify-release-image.sh' --image img --version v0.1.0 --revision '$REV' \
       --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z
   FAUCET_REGISTRY_INSECURE_LOCAL=1 bash '$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh' \
     --image '127.0.0.1:${REG_PORT}/ckb-faucet-runtime-fail' --tag v0.1.0 --digest '$DIGEST' --revision '$REV' \
     --source https://github.com/RetricSu/ckb-faucet --stage-evidence '$TMP/stage-rt.json' --evidence-out '$TMP/pub-rt.json'
 "
+grep -q "bare-run" "$TMP/rt-docker.log" \
+  || { echo "FAIL: runtime pre-check did not reach bare-start check" >&2; exit 1; }
 bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "127.0.0.1:${REG_PORT}/ckb-faucet-runtime-fail:v0.1.0" >/dev/null
-ok "failed runtime pre-check left official v0.1.0 unwritten"
+! grep -q "/v2/ckb-faucet-runtime-fail/manifests/v0.1.0" "$TMP/registry-puts.log" \
+  || { echo "FAIL: official tag was written after runtime pre-check failure" >&2; exit 1; }
+ok "failed runtime pre-check left official v0.1.0 unwritten (registry PUT log clean)"
 
 # Cross-origin 307 redirect must strip the registry Authorization header.
 python3 - "$REPO_ROOT/faucet/scripts" <<'EOF'
@@ -283,63 +399,6 @@ assert seen == [None], f"Authorization leaked across origin: {seen}"
 EOF
 ok "cross-origin 307 redirect strips registry Authorization header"
 
-# Mock docker for auth/timeout failures and synthetic candidate image tests.
-mkdir -p "$TMP/mock-bin"
-cat > "$TMP/mock-bin/docker" <<'EOF'
-#!/usr/bin/env bash
-case "${1:-}" in
-  buildx)
-    case "${MOCK_TAG_MODE:-notfound}" in
-      exists) echo "Name: $5"; exit 0 ;;
-      notfound) echo "ERROR: $5: not found" >&2; exit 1 ;;
-      *) echo "ERROR: failed to authorize: ${MOCK_TAG_MODE}" >&2; exit 1 ;;
-    esac ;;
-  image)
-    if [[ " $* " == *RepoDigests* ]]; then echo "${MOCK_REPO_DIGESTS:-[]}";
-    elif [ -n "${MOCK_LABELS_JSON:-}" ]; then echo "$MOCK_LABELS_JSON"; else echo '{}'; fi ;;
-  network)
-    echo "172.17.0.1" ;;
-  run)
-    if [ "${2:-}" = "-d" ]; then echo "docker $*" >> "${MOCK_DOCKER_LOG:-/dev/null}"; echo "deadbeefcafe"; exit 0; fi
-    shift
-    while [ "${1:-}" = "--rm" ] || [ "${1:-}" = "-e" ]; do
-      if [ "$1" = "-e" ]; then shift 2; else shift; fi
-    done
-    if [ "${2:-}" = "--help" ] || [ "${1:-}" = "--help" ]; then printf '%s\n' "${MOCK_HELP_TEXT:-real Pudge faucet}"; exit 0; fi
-    exit "${MOCK_BARE_EXIT:-1}" ;;
-  ps) echo "deadbeefcafe" ;;
-  port) echo "127.0.0.1:18080" ;;
-  stop) exit 0 ;;
-esac
-exit 0
-EOF
-chmod +x "$TMP/mock-bin/docker"
-
-cat > "$TMP/mock-bin/uname" <<'EOF'
-#!/usr/bin/env bash
-if [ "${MOCK_UNAME:-}" = "Linux" ]; then echo "Linux"; else /usr/bin/uname "$@"; fi
-EOF
-cat > "$TMP/mock-bin/stat" <<'EOF'
-#!/usr/bin/env bash
-if [ "${MOCK_UNAME:-}" = "Linux" ]; then
-  if [ "${1:-}" = "-c" ]; then echo "600"; exit 0; fi
-  # Mimic GNU stat: -f means --file-system and prints unknown %Lp with exit 0.
-  echo "%Lp"; exit 0
-fi
-/usr/bin/stat "$@"
-EOF
-cat > "$TMP/mock-bin/curl" <<'EOF'
-#!/usr/bin/env bash
-[ "${MOCK_CURL:-0}" = "1" ] || exec /usr/bin/curl "$@"
-url="${!#}"
-case "$url" in
-  http://172.17.0.1:*/__stats) echo '{"send_calls":0}' ;;
-  */healthz) echo '{"status":"ok"}' ;;
-  */api/config) echo '{"mode":"pudge-real","network":"ckb_testnet","assets":["ckb"]}' ;;
-  *) exit 1 ;;
-esac
-EOF
-chmod +x "$TMP/mock-bin/uname" "$TMP/mock-bin/stat" "$TMP/mock-bin/curl"
 for mode in "403 Forbidden" "401 Unauthorized" "dial tcp: i/o timeout"; do
   expect_fail "unreliable absence check ($mode) fails closed" env PATH="$TMP/mock-bin:$PATH" MOCK_TAG_MODE="$mode" bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "ghcr.io/retricsu/ckb-faucet:v0.1.0"
 done
@@ -480,6 +539,10 @@ try:
     assert "${IMAGE}:v0.1.0" not in build_run and "-t " not in build_run, build_run
     for required in ("Re-validate release entry", "Confirm official version tag is absent"):
         assert any(required in n for n in names[:stage_idx]), f"missing pre-stage step: {required}"
+    reval_idx = find_idx("Re-validate release entry")
+    login_idx = next(i for i, s in enumerate(publish_steps) if s.get("uses", "").startswith("docker/login-action"))
+    assert "--check-remote" in publish_steps[reval_idx]["run"], publish_steps[reval_idx]["run"]
+    assert login_idx < reval_idx < stage_idx, "GHCR login must precede remote tag re-validation and staging"
     assert not any(s.get("uses", "").startswith("docker/build-push-action") for s in publish_steps)
 except ImportError:
     assert not re.search(r"^\s+workflow_dispatch:", text, re.M)

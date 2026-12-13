@@ -32,7 +32,7 @@ use std::time::Instant;
 use std::time::Duration;
 
 use crate::engine::{BuiltTx, EngineError, TxEngine};
-use crate::{Asset, FaucetState};
+use crate::{Asset, FaucetState, WriteTx};
 
 #[derive(Debug)]
 pub enum SenderError {
@@ -489,7 +489,7 @@ impl Sender {
     /// result lost but the node accepted) and 'broadcast'.
     async fn confirm_batch(&self, batch_id: i64) -> Result<(), SenderError> {
         let now = (self.state.now)();
-        let mut tx = self.state.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = WriteTx::begin(&self.state.pool).await?;
         let result = async {
             sqlx::query(
                 "UPDATE batches SET status = 'confirmed', confirmed_at = ?, \
@@ -523,7 +523,7 @@ impl Sender {
         sent: bool,
     ) -> Result<(), SenderError> {
         let now = (self.state.now)();
-        let mut tx = self.state.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = WriteTx::begin(&self.state.pool).await?;
         let result = async {
             if sent {
                 sqlx::query(
@@ -568,7 +568,7 @@ impl Sender {
     /// regrouped into a new batch.
     async fn record_rejection(&self, batch_id: i64, reason: &str) -> Result<(), SenderError> {
         let now = (self.state.now)();
-        let mut tx = self.state.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = WriteTx::begin(&self.state.pool).await?;
         let result = async {
             sqlx::query(
                 "UPDATE batches SET rejected_at = ?, rejection_reason = ?, last_rpc_outcome = ? \
@@ -710,10 +710,7 @@ impl Sender {
         built: &BuiltTx,
     ) -> Result<i64, BatchError> {
         let now = (self.state.now)();
-        let mut tx = self
-            .state
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        let mut tx = WriteTx::begin(&self.state.pool)
             .await
             .map_err(BatchError::Sqlx)?;
         let result = async {
@@ -830,7 +827,7 @@ impl From<sqlx::Error> for BatchError {
 }
 
 async fn finish_tx(
-    tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+    tx: WriteTx,
     result: Result<(), sqlx::Error>,
 ) -> Result<(), sqlx::Error> {
     let tx = tx;
