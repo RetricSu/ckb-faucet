@@ -225,25 +225,23 @@ jobs:
           SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
           CREATED: ${{ steps.buildmeta.outputs.created }}
         run: |
-          AMD64_DIGEST="$(python3 -c 'import json; e=json.load(open("stage-evidence.json")); print([p["manifest_digest"] for p in e["platforms"] if p["platform"]=="linux/amd64"][0])')"
-          ARM64_DIGEST="$(python3 -c 'import json; e=json.load(open("stage-evidence.json")); print([p["manifest_digest"] for p in e["platforms"] if p["platform"]=="linux/arm64"][0])')"
-          AMD64_REF="${IMAGE}@${AMD64_DIGEST}"
-          ARM64_REF="${IMAGE}@${ARM64_DIGEST}"
-          # Pull the exact staged linux/amd64 manifest (no rebuild) and run
-          # full OCI + real-only + fail-closed + loopback real-mode smoke.
-          docker pull --platform linux/amd64 "$AMD64_REF"
-          bash faucet/scripts/verify-release-image.sh \
-            --image "$AMD64_REF" \
-            --expected-repo-digest "$AMD64_REF" \
-            --version v0.1.0 \
-            --revision "$REVISION" \
-            --source "$SOURCE_URL" \
-            --created "$CREATED" \
-            --stub-bin faucet/target/debug/examples/pudge_stub
-          # Verify the exact staged linux/arm64 binary executes under QEMU.
-          ARM_HELP="$(docker run --rm --platform linux/arm64 "$ARM64_REF" --help)"
-          echo "$ARM_HELP" | grep -qi "real Pudge" || { echo "::error::arm64 --help missing real Pudge"; exit 1; }
-          if echo "$ARM_HELP" | grep -qi "mock"; then echo "::error::arm64 --help exposes mock options"; exit 1; fi
+          # Pull each exact staged platform manifest (no rebuild) and run the
+          # full OCI + RepoDigests + real-only + fail-closed + loopback
+          # real-mode startup smoke on both linux/amd64 and linux/arm64
+          # (arm64 executes under QEMU on the amd64 runner).
+          for PLAT in amd64 arm64; do
+            PLAT_DIGEST="$(python3 -c 'import json,sys; e=json.load(open("stage-evidence.json")); print([p["manifest_digest"] for p in e["platforms"] if p["platform"]=="linux/"+sys.argv[1]][0])' "$PLAT")"
+            PLAT_REF="${IMAGE}@${PLAT_DIGEST}"
+            docker pull --platform "linux/${PLAT}" "$PLAT_REF"
+            bash faucet/scripts/verify-release-image.sh \
+              --image "$PLAT_REF" \
+              --expected-repo-digest "$PLAT_REF" \
+              --version v0.1.0 \
+              --revision "$REVISION" \
+              --source "$SOURCE_URL" \
+              --created "$CREATED" \
+              --stub-bin faucet/target/debug/examples/pudge_stub
+          done
 
       - name: Promote verified immutable digest to v0.1.0 and bind publish digests
         shell: bash
