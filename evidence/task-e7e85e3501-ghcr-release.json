@@ -12,18 +12,22 @@
   },
   "image_coordinate": "ghcr.io/retricsu/ckb-faucet:v0.1.0",
   "local_candidate_build": {
-    "command": "bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --allow-dirty",
+    "command": "bash faucet/scripts/publish-ghcr.sh --version v0.1.0 (clean worktree, no --allow-dirty)",
     "platform": "linux/arm64 (Apple Silicon host; multi-arch linux/amd64,linux/arm64 configured for CI/--push)",
-    "image_id": "sha256:2293ba3086803432ec8fb69cce5c938859ca7c3e44d3d63c0e58df7028385590",
-    "size_bytes": 122892860,
+    "image_id": "sha256:5b563a8b7e0e17cfc4219ef67134fc4d9752d0a1415ea288af8fe634315c1a54",
+    "size_bytes": 122892864,
     "oci_labels_verified": [
       "org.opencontainers.image.title=Pudge Dual-Asset Faucet",
-      "org.opencontainers.image.source=https://github.com/RetricSu/ckb-faucet",
-      "org.opencontainers.image.version=v0.1.0",
+      "org.opencontainers.image.source=https://github.com/RetricSu/ckb-faucet (SSH/HTTPS remote normalized + asserted)",
+      "org.opencontainers.image.version=v0.1.0 (Docker-safe SemVer, no '+', <=128 chars)",
       "org.opencontainers.image.revision=<git HEAD>",
       "org.opencontainers.image.created=<UTC ISO8601>"
     ],
     "real_only_boundary": "faucet --help matches 'real Pudge' and contains no 'mock'; bare container start without explicit DB/secrets exits 1"
+  },
+  "review_convergence": {
+    "reviewer_codex": "Request Changes on 45abeee: fixed GHA script injection via env indirection + explicit workflow_dispatch branch, split pull-only compose.yaml from compose.build.yaml (local tag pudge-faucet:local), fixed multi-scope gh token parsing, gated type=gha cache to GITHUB_ACTIONS=true, added ephemeral DOCKER_CONFIG login.",
+    "sentinel_kimi": "Request Changes on 45abeee: fixed ignored --build trap in all docs/comments, removed '+' from version regex + added 128-char limit, normalized SSH origin to https and asserted label, guarded remote tag overwrite via imagetools inspect (--force-retag opt-out), resolved PAT identity from token, validated missing CLI option values, added pre-release latest guard and WAL-safe backup docs, moved runtime OCI LABEL after apt layer."
   },
   "compose_prebuilt_smoke": {
     "command": "docker compose -p ghcr-smoke -f faucet/compose.yaml -f faucet/compose.dual-asset.yaml up -d --no-build (FAUCET_IMAGE=ghcr.io/retricsu/ckb-faucet:v0.1.0, loopback pudge_stub + synthetic 0600 keys)",
