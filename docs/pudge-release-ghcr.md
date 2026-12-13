@@ -7,11 +7,11 @@
 - **GHCR 镜像**：`ghcr.io/retricsu/ckb-faucet`
 - **首发版本**：`v0.1.0`（与 `faucet/Cargo.toml` 的 `version = "0.1.0"` 对齐）
 - **支持架构**：`linux/amd64`、`linux/arm64`（Docker Buildx 多架构 manifest）
-- **标签约定**：
-  - `v0.1.0`：不可变版本标签（首发/后续每次发布递增）
-  - `latest`：最近一次带版本号的正式发布（纯快照发布不会移动它）
+- **标签约定**（仅接受 Docker 安全的 SemVer `vX.Y.Z[-prerelease]`，长度 ≤128，不接受含 `+` 的构建元数据）：
+  - `v0.1.0`：正式版本标签（约定不覆盖；本地脚本 `--push` 推送前会检查远端同名标签并拒绝覆盖，除非显式加 `--force-retag`）
+  - `latest`：最近一次稳定版发布（预发布与留空版本的 sha 快照均不移动它）
   - `sha-<7位短哈希>`：对应源码提交的构建
-  - `@sha256:<digest>`：内容寻址的不可变摘要，**生产切流建议钉死摘要**
+  - `@sha256:<digest>`：内容寻址的不可变摘要，**生产切流必须钉死摘要**（工作流重复以同名 `version` 手动触发会覆盖同名 tag）
 
 | 路径 | 作用 |
 | --- | --- |
@@ -33,11 +33,11 @@ git push origin v0.1.0
 工作流（Actions -> `faucet-release`）执行顺序：
 
 1. **`test` job**：`cargo test --locked --manifest-path faucet/Cargo.toml`（默认 real-only）与 `--features local-mock` 全量测试，任一失败即中止发布。
-2. **`publish` job**：校验并规范化版本号（支持 `v0.1.0` 或 `faucet-v0.1.0`，其他格式直接报错）→ QEMU + Buildx → 使用 `${{ secrets.GITHUB_TOKEN }}` 登录 `ghcr.io` → 构建 `linux/amd64,linux/arm64` 并推送 `v0.1.0`、`latest`、`sha-<short>` → 在 Job Summary 输出不可变 digest。
+2. **`publish` job**：校验并规范化版本号（支持 `v0.1.0` 或 `faucet-v0.1.0`）→ QEMU + Buildx → 使用 `${{ secrets.GITHUB_TOKEN }}` 登录 `ghcr.io` → 构建 `linux/amd64,linux/arm64` 并推送 `v0.1.0`、`latest`、`sha-<short>` → 在 Job Summary 输出不可变 digest。
 
 - 也可以在 GitHub 页面手动触发：**Actions -> faucet-release -> Run workflow**。
-- 填入 `version`（如 `v0.1.0`）：校验格式后按正式版本发布并更新 `latest`（预发布版本如 `v0.1.0-rc.1` 不更新 `latest`）。
-- 留空 `version`：只发布 `sha-<short>` 快照，不移动 `latest`。
+  - 填入 `version`（如 `v0.1.0`）：校验格式后按正式版本发布并更新 `latest`（预发布版本如 `v0.1.0-rc.1` 不更新 `latest`）。
+  - 留空 `version`：只发布 `sha-<short>` 快照，不移动 `latest`。
 
 ## 3. 发布方式 B：本地脚本构建与推送（首发备用路径）
 
@@ -47,7 +47,7 @@ git push origin v0.1.0
 bash faucet/scripts/publish-ghcr.sh --version v0.1.0
 ```
 
-脚本会构建 `ghcr.io/retricsu/ckb-faucet:v0.1.0`（同时打 `:latest` 与 `:sha-<short>` 本地标签），并断言：OCI `version`/`revision`/`source` 标签正确、`--help` 无 mock 入口、裸启动缺配置以非 0 退出码拒绝。
+脚本会构建 `ghcr.io/retricsu/ckb-faucet:v0.1.0`（稳定版同时打 `:latest` 与 `:sha-<short>` 本地标签），并断言：OCI `version`/`revision`/`source`（https URL）标签正确、`--help` 无 mock 入口、裸启动缺配置以非 0 退出码拒绝。
 
 **推送多架构镜像到 GHCR**：
 
@@ -96,12 +96,20 @@ curl -fsS http://127.0.0.1:3000/api/config
 
 - 仅 CKB 单资产：`.env` 中设 `COMPOSE_FILE=compose.yaml`（或 CLI 加 `-f compose.yaml`），只需 `FAUCET_CKB_SECRET_FILE`。
 - 真实只接单/停发：`.env` 中设 `FAUCET_NO_SENDER=true` 后 `docker compose up -d --no-build`。
-- **正式镜像与源码构建隔离**：`compose.yaml` 只声明 `image:`，不包含 `build:`。`docker compose pull && docker compose up -d --no-build` 只使用 GHCR 预构建镜像，拉取失败会直接报错退出，**不会静默回退为本地源码构建**。开发/联调需从源码构建时，显式叠加构建层：`docker compose -f compose.yaml -f compose.build.yaml up --build -d`（双资产再加 `-f compose.dual-asset.yaml`）。密钥挂载、Linux `chown 10001:10001`、持久卷与单发送器约束见 [faucet/README.md](../faucet/README.md)。
+- **正式镜像与源码构建隔离**：| `compose.yaml` 只声明 `image:`，不包含 `build:`。`docker compose pull && docker compose up -d --no-build` 只使用 GHCR 预构建镜像，拉取失败会直接报错退出，**不会静默回退为本地源码构建**。注意：不带 `-f compose.build.yaml` 的 `docker compose up --build -d` 会被 Compose 静默忽略 `--build` 而直接运行远程镜像；开发/联调从源码构建必须显式叠加：`docker compose -f compose.yaml -f compose.build.yaml up --build -d`（双资产再加 `-f compose.dual-asset.yaml`，本地默认标记为 `pudge-faucet:local`，不覆盖已拉取的 GHCR 标签）。密钥挂载、Linux `chown 10001:10001`、持久卷与单发送器约束见 [faucet/README.md](../faucet/README.md)。
 
 ## 6. 升级与回滚
 
 - **升级**：更新 `.env` 中的 `FAUCET_IMAGE` 为新版本或新 digest，执行 `docker compose pull && docker compose up -d --no-build`（保持同一命名卷）。
-- **回滚**：将 `FAUCET_IMAGE` 改回上一版 digest，`docker compose up -d --no-build` 重启。**数据库迁移只前进不回滚**：跨含新迁移的版本回滚前，必须先备份 `/var/lib/faucet/pudge-dual.db` 并核对迁移兼容性（见 `docs/architecture.md` §6–§7）。
+- **回滚**：将 `FAUCET_IMAGE` 改回上一版 digest，`docker compose up -d --no-build` 重启。**数据库迁移只前进不回滚**：跨含新迁移的版本回滚前，必须先做 WAL 安全备份并核对迁移兼容性（见 [faucet/README.md](../faucet/README.md) §4 与 `docs/architecture.md` §6–§7）。备份应在停服后或使用 SQLite 在线 `.backup`（不要直接 `cp` 运行中的 `.db` 而遗漏 `-wal`）：
+  ```sh
+  docker compose stop faucet
+  mkdir -p backups
+  docker run --rm -v "${FAUCET_VOLUME_NAME:-pudge-faucet-data}:/data:ro" \
+    -v "$PWD/backups:/backup" alpine:3.20 sh -c \
+    'apk add --no-cache sqlite >/dev/null && sqlite3 /data/pudge-dual.db ".backup /backup/pudge-dual-$(date +%F).db"'
+  ```
+  （也可在宿主机安装 sqlite3 后对挂载卷执行同一 `.backup` 命令；恢复前保持 `FAUCET_NO_SENDER=true` 并核对在途批次。）
 
 ## 7. 本次接入验证边界
 

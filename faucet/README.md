@@ -18,7 +18,7 @@
 
 ## 2. Docker Compose 快速启动（部署方填写项）
 
-前置：Docker Engine / Docker Desktop（BuildKit + Compose v2）、两个不同的 Pudge 热钱包 0600 JSON 密钥文件、可用的 Pudge RPC/索引器（默认公网 `https://testnet.ckb.dev`）。
+前置：Docker Engine / Docker Desktop（BuildKit + Compose v2）、两个不同的 Pudge 热钱包 0600 JSON 密钥文件、可用的 Pudge RPC/索引器（默认公网 `https://testnet.ckb.dev`）。拉取 GHCR 正式镜像需该版本已按 [GHCR 接入指南](../docs/pudge-release-ghcr.md) 发布；镜像尚未推送前请直接使用下方的源码构建方式。
 
 ```sh
 cd faucet

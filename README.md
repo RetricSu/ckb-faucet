@@ -10,6 +10,7 @@
 - Docker Engine / Docker Desktop（含 BuildKit 与 Compose v2）；本地构建镜像需联网拉取 Rust/Debian 基础镜像与 crates 依赖。
 - 两个**不同**的 Pudge 热钱包 0600 JSON 密钥文件（`{"private_key":"0x...","address":"ckt1..."}`，私钥绝不写入 `.env` 或镜像）；CKB 钱包备有原生 CKB，cWBTC 钱包备有 cWBTC 代币与 ≥200 CKB/笔的容量及手续费 CKB。
 - 可用的 Pudge RPC 与索引器端点（默认公网 `https://testnet.ckb.dev` 与 `/indexer`）。
+- 拉取 GHCR 正式镜像需该版本已发布（首发需先按 [docs/pudge-release-ghcr.md](docs/pudge-release-ghcr.md) 推送 tag 触发工作流或执行 `publish-ghcr.sh --push`）；镜像尚未推送前请使用下方的源码构建方式启动。
 
 ```sh
 cd faucet

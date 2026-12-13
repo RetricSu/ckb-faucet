@@ -50,6 +50,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && ! /usr/local/bin/faucet >/dev/null 2>&1
 
 FROM ${RUNTIME_IMAGE} AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 faucet \
+    && useradd --system --uid 10001 --gid faucet --home-dir /nonexistent --shell /usr/sbin/nologin faucet \
+    && install -d -o 10001 -g 10001 -m 0755 /var/lib/faucet
+
+# OCI provenance metadata after the apt layer so version/revision bumps do
+# not invalidate the runtime package cache.
 ARG FAUCET_VERSION
 ARG FAUCET_REVISION
 ARG FAUCET_CREATED
@@ -61,14 +72,6 @@ LABEL org.opencontainers.image.title="Pudge Dual-Asset Faucet" \
       org.opencontainers.image.version="${FAUCET_VERSION}" \
       org.opencontainers.image.revision="${FAUCET_REVISION}" \
       org.opencontainers.image.created="${FAUCET_CREATED}"
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates curl libssl3 \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 10001 faucet \
-    && useradd --system --uid 10001 --gid faucet --home-dir /nonexistent --shell /usr/sbin/nologin faucet \
-    && install -d -o 10001 -g 10001 -m 0755 /var/lib/faucet
 
 COPY --from=builder /usr/local/bin/faucet /usr/local/bin/faucet
 

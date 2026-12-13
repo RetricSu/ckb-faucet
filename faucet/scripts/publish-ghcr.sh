@@ -15,7 +15,7 @@
 #   GHCR_USER=RetricSu GHCR_TOKEN=<pat-with-write:packages> \
 #     bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --push
 #
-# Requires: Docker Buildx, git, python3; `gh` CLI (unless GHCR_USER + GHCR_TOKEN are set).
+# Requires: Docker Buildx, git, curl, python3; `gh` CLI (unless GHCR_USER + GHCR_TOKEN are set).
 set -euo pipefail
 
 IMAGE="${FAUCET_GHCR_IMAGE:-ghcr.io/retricsu/ckb-faucet}"
@@ -24,6 +24,7 @@ PLATFORMS="linux/amd64,linux/arm64"
 PUSH=0
 LATEST=1
 ALLOW_DIRTY=0
+FORCE_RETAG=0
 
 cleanup() {
   if [ -n "${TMP_DOCKER_CONFIG:-}" ]; then
@@ -45,6 +46,7 @@ Options:
   --platforms LIST    Target platforms for --push (default: linux/amd64,linux/arm64)
   --push              Push multi-arch manifest to GHCR (requires clean committed tree)
   --no-latest         Do not move the :latest tag when pushing a stable release
+  --force-retag       Allow overwriting an existing remote version tag (default: refuse)
   --allow-dirty       Allow local (non-push) build from an uncommitted tree
   -h, --help          Show this help
 EOF
@@ -52,11 +54,17 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --version) VERSION="${2:-}"; shift 2 ;;
-    --image) IMAGE="${2:-}"; shift 2 ;;
-    --platforms) PLATFORMS="${2:-}"; shift 2 ;;
+    --version|--image|--platforms)
+      [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }
+      case "$1" in
+        --version) VERSION="$2" ;;
+        --image) IMAGE="$2" ;;
+        --platforms) PLATFORMS="$2" ;;
+      esac
+      shift 2 ;;
     --push) PUSH=1; shift ;;
     --no-latest) LATEST=0; shift ;;
+    --force-retag) FORCE_RETAG=1; shift ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -68,8 +76,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # Normalize `faucet-v0.1.0` -> `v0.1.0` (matches .github/workflows/faucet-release.yml).
 VERSION="${VERSION#faucet-}"
-[[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] \
-  || fail "invalid or missing --version '$VERSION' (expected SemVer vX.Y.Z[-prerelease] or faucet-vX.Y.Z[-prerelease])"
+[[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]] \
+  || fail "invalid or missing --version '$VERSION' (expected Docker-safe SemVer vX.Y.Z[-prerelease])"
+[ "${#VERSION}" -le 128 ] || fail "--version exceeds Docker's 128-char tag limit"
 IMAGE="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -79,6 +88,11 @@ SHORT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD)"
 CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SOURCE_URL="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || echo https://github.com/RetricSu/ckb-faucet)"
 SOURCE_URL="${SOURCE_URL%.git}"
+case "$SOURCE_URL" in
+  git@*:*) SOURCE_URL="https://${SOURCE_URL#git@}"; SOURCE_URL="${SOURCE_URL/://}" ;;
+  ssh://git@*) SOURCE_URL="https://${SOURCE_URL#ssh://git@}" ;;
+esac
+[[ "$SOURCE_URL" == https://* ]] || fail "could not normalize origin remote '$SOURCE_URL' to an https:// OCI source URL"
 
 if [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
   if [ "$PUSH" -eq 1 ] || [ "$ALLOW_DIRTY" -eq 0 ]; then
@@ -92,7 +106,7 @@ if [ "$PUSH" -eq 1 ]; then
   chmod 700 "$TMP_DOCKER_CONFIG"
   if [ -n "${GHCR_TOKEN:-}" ]; then
     if [ -z "${GHCR_USER:-}" ]; then
-      GHCR_USER="$(gh api /user --jq .login 2>/dev/null || true)"
+      GHCR_USER="$(curl -fsS --max-time 15 -H "Authorization: Bearer ${GHCR_TOKEN}" https://api.github.com/user 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("login", ""))' 2>/dev/null || true)"
     fi
   elif command -v gh >/dev/null 2>&1; then
     SCOPES="$(gh api /user -i 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="x-oauth-scopes:" {sub(/^[^:]*:[[:space:]]*/, ""); print}' || true)"
@@ -110,6 +124,11 @@ if [ "$PUSH" -eq 1 ]; then
   printf '%s\n' "$GHCR_TOKEN" | DOCKER_CONFIG="$TMP_DOCKER_CONFIG" docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
   unset GHCR_TOKEN
   echo "Logged in to ghcr.io as $GHCR_USER (ephemeral DOCKER_CONFIG)"
+  if [ "$FORCE_RETAG" -eq 0 ]; then
+    if DOCKER_CONFIG="$TMP_DOCKER_CONFIG" docker buildx imagetools inspect "${IMAGE}:${VERSION}" >/dev/null 2>&1; then
+      fail "remote tag ${IMAGE}:${VERSION} already exists; bump the version (or pass --force-retag to intentionally overwrite)"
+    fi
+  fi
 else
   step "1/4 Local build mode (no GHCR login or remote push)"
 fi
@@ -161,7 +180,7 @@ else
   ACTUAL_SRC="$(docker image inspect "${IMAGE}:${VERSION}" --format '{{ index .Config.Labels "org.opencontainers.image.source" }}')"
   [ "$ACTUAL_VER" = "$VERSION" ] || fail "image version label '$ACTUAL_VER' != '$VERSION'"
   [ "$ACTUAL_REV" = "$REVISION" ] || fail "image revision label '$ACTUAL_REV' != '$REVISION'"
-  [ -n "$ACTUAL_SRC" ] || fail "image missing org.opencontainers.image.source label"
+  case "$ACTUAL_SRC" in https://*) ;; *) fail "image source label '$ACTUAL_SRC' is not an https:// URL" ;; esac
   IMG_HELP="$(docker run --rm "${IMAGE}:${VERSION}" --help)"
   echo "$IMG_HELP" | grep -qi "real Pudge" || fail "image --help does not advertise real Pudge mode"
   ! echo "$IMG_HELP" | grep -qi "mock" || fail "release image --help exposes mock options"
