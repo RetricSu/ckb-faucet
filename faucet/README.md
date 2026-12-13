@@ -51,7 +51,7 @@ docker compose pull                     # 拉取默认正式镜像 ghcr.io/retri
 ```
 
 ```sh
-docker compose up -d --no-build          # 使用拉取的 GHCR 镜像；源码构建用 docker compose -f compose.yaml -f compose.build.yaml up --build -d
+docker compose up -d --no-build          # 使用拉取的 GHCR 镜像；源码构建双资产用 docker compose -f compose.yaml -f compose.build.yaml -f compose.dual-asset.yaml up --build -d
 docker compose logs -f faucet            # 确认输出 REAL Pudge CKB + cWBTC sender enabled 与两个公开地址
 curl -fsS http://127.0.0.1:3000/healthz
 curl -fsS http://127.0.0.1:3000/api/config

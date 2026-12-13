@@ -10,9 +10,9 @@
 
 services:
   faucet:
-    # Keep local source builds on a separate default tag so `--build` never
-    # overwrites a pulled official GHCR tag in the local image store.
-    image: ${FAUCET_IMAGE:-pudge-faucet:local}
+    # Keep local source builds on a separate default tag (FAUCET_LOCAL_IMAGE)
+    # so `--build` never overwrites a pulled/pinned FAUCET_IMAGE GHCR tag.
+    image: ${FAUCET_LOCAL_IMAGE:-pudge-faucet:local}
     build:
       context: .
       dockerfile: Dockerfile

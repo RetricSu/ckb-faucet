@@ -89,7 +89,7 @@ CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SOURCE_URL="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || echo https://github.com/RetricSu/ckb-faucet)"
 SOURCE_URL="${SOURCE_URL%.git}"
 case "$SOURCE_URL" in
-  git@*:*) SOURCE_URL="https://${SOURCE_URL#git@}"; SOURCE_URL="${SOURCE_URL/://}" ;;
+  git@*:*) SOURCE_URL="${SOURCE_URL#git@}"; SOURCE_URL="https://${SOURCE_URL/://}" ;;
   ssh://git@*) SOURCE_URL="https://${SOURCE_URL#ssh://git@}" ;;
 esac
 [[ "$SOURCE_URL" == https://* ]] || fail "could not normalize origin remote '$SOURCE_URL' to an https:// OCI source URL"

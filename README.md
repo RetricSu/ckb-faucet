@@ -20,7 +20,7 @@ cp .env.example .env
 #   原生 Linux 还需 chown 10001:10001 这两个 0600 文件；详见 faucet/README.md）
 # 默认拉取 GHCR 正式镜像 ghcr.io/retricsu/ckb-faucet:v0.1.0（发布流程见 docs/pudge-release-ghcr.md）
 docker compose pull
-docker compose up -d --no-build            # 需从本地源码构建时改用 docker compose -f compose.yaml -f compose.build.yaml up --build -d
+docker compose up -d --no-build            # 源码构建双资产：docker compose -f compose.yaml -f compose.build.yaml -f compose.dual-asset.yaml up --build -d
 curl -fsS http://127.0.0.1:3000/healthz    # 进程 liveness -> {"status":"ok"}
 curl -fsS http://127.0.0.1:3000/api/config # 模式、网络、可用资产与浏览器链接
 ```

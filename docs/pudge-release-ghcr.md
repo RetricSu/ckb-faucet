@@ -96,7 +96,7 @@ curl -fsS http://127.0.0.1:3000/api/config
 
 - 仅 CKB 单资产：`.env` 中设 `COMPOSE_FILE=compose.yaml`（或 CLI 加 `-f compose.yaml`），只需 `FAUCET_CKB_SECRET_FILE`。
 - 真实只接单/停发：`.env` 中设 `FAUCET_NO_SENDER=true` 后 `docker compose up -d --no-build`。
-- **正式镜像与源码构建隔离**：`compose.yaml` 只声明 `image:`，不包含 `build:`。`docker compose pull && docker compose up -d --no-build` 只使用 GHCR 预构建镜像，拉取失败会直接报错退出，**不会静默回退为本地源码构建**。注意：不带 `-f compose.build.yaml` 的 `docker compose up --build -d` 会被 Compose 静默忽略 `--build` 而直接运行远程镜像；开发/联调从源码构建必须显式叠加：`docker compose -f compose.yaml -f compose.build.yaml up --build -d`（双资产再加 `-f compose.dual-asset.yaml`，本地默认标记为 `pudge-faucet:local`，不覆盖已拉取的 GHCR 标签）。密钥挂载、Linux `chown 10001:10001`、持久卷与单发送器约束见 [faucet/README.md](../faucet/README.md)。
+- **正式镜像与源码构建隔离**：`compose.yaml` 只声明 `image:`，不包含 `build:`。`docker compose pull && docker compose up -d --no-build` 只使用 GHCR 预构建镜像，拉取失败会直接报错退出，**不会静默回退为本地源码构建**。注意：不带 `-f compose.build.yaml` 的 `docker compose up --build -d` 会被 Compose 静默忽略 `--build` 而直接运行远程镜像；开发/联调从源码构建必须显式叠加：`docker compose -f compose.yaml -f compose.build.yaml up --build -d`（双资产再加 `-f compose.dual-asset.yaml`，本地默认标记为 `${FAUCET_LOCAL_IMAGE:-pudge-faucet:local}`，不覆盖已拉取的 GHCR 标签或 digest）。密钥挂载、Linux `chown 10001:10001`、持久卷与单发送器约束见 [faucet/README.md](../faucet/README.md)。
 
 ## 6. 升级与回滚
 
