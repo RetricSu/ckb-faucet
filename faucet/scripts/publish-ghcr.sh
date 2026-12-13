@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Build (and optionally push) the official Pudge release image to GitHub
+# Container Registry (ghcr.io/retricsu/ckb-faucet).
+#
+# Default mode builds + verifies a single-arch local image without touching
+# the remote registry:
+#   bash faucet/scripts/publish-ghcr.sh --version v0.1.0
+#
+# Push a multi-arch release manifest (linux/amd64 + linux/arm64) to GHCR:
+#   gh auth refresh -h github.com -s write:packages   # one-time PAT scope grant
+#   bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --push
+#
+# Non-interactive CI / token injection (token is piped to docker login stdin,
+# never written to disk or passed on argv):
+#   GHCR_USER=RetricSu GHCR_TOKEN=<pat-with-write:packages> \
+#     bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --push
+#
+# Requires: Docker Buildx, git, curl, python3; `gh` CLI (unless GHCR_TOKEN is set).
+set -euo pipefail
+
+IMAGE="${FAUCET_GHCR_IMAGE:-ghcr.io/retricsu/ckb-faucet}"
+VERSION=""
+PLATFORMS="linux/amd64,linux/arm64"
+PUSH=0
+LATEST=1
+ALLOW_DIRTY=0
+
+usage() {
+  cat <<'EOF'
+Usage: bash faucet/scripts/publish-ghcr.sh --version vX.Y.Z [options]
+
+Options:
+  --version TAG       Release version (vX.Y.Z or faucet-vX.Y.Z; required)
+  --image REF         Registry image (default: ghcr.io/retricsu/ckb-faucet)
+  --platforms LIST    Target platforms for --push (default: linux/amd64,linux/arm64)
+  --push              Push multi-arch manifest to GHCR (default: local build + verify only)
+  --no-latest         Do not move the :latest tag when pushing a release
+  --allow-dirty       Allow building from an uncommitted working tree
+  -h, --help          Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version) VERSION="${2:-}"; shift 2 ;;
+    --image) IMAGE="${2:-}"; shift 2 ;;
+    --platforms) PLATFORMS="${2:-}"; shift 2 ;;
+    --push) PUSH=1; shift ;;
+    --no-latest) LATEST=0; shift ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+step() { echo; echo "===== $* ====="; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# Normalize `faucet-v0.1.0` -> `v0.1.0` (matches .github/workflows/faucet-release.yml).
+VERSION="${VERSION#faucet-}"
+[[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]] \
+  || fail "invalid or missing --version '$VERSION' (expected vX.Y.Z or faucet-vX.Y.Z)"
+IMAGE="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$ROOT/.." && pwd)"
+REVISION="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+SHORT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD)"
+CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+SOURCE_URL="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || echo https://github.com/RetricSu/ckb-faucet)"
+SOURCE_URL="${SOURCE_URL%.git}"
+
+if [ "$ALLOW_DIRTY" -eq 0 ] && [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
+  fail "working tree has uncommitted changes; commit/stash first or pass --allow-dirty"
+fi
+
+if [ "$PUSH" -eq 1 ]; then
+  step "1/4 Verify GHCR credentials (write:packages) before building"
+  if [ -n "${GHCR_TOKEN:-}" ]; then
+    GHCR_USER="${GHCR_USER:-$(gh api /user --jq .login 2>/dev/null || true)}"
+  elif command -v gh >/dev/null 2>&1; then
+    SCOPES="$(gh api /user -i 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="x-oauth-scopes:" {print substr($0, index($0, $2))}')"
+    case ", ${SCOPES// /}, " in
+      *,\ write:packages,\ *) GHCR_USER="$(gh api /user --jq .login)" ;;
+      *) fail "gh token scopes ('${SCOPES:-none}') lack write:packages. Run: gh auth refresh -h github.com -s write:packages" ;;
+    esac
+    GHCR_TOKEN="$(gh auth token)"
+  else
+    fail "set GHCR_USER + GHCR_TOKEN (PAT with write:packages) or install/login gh CLI"
+  fi
+  [ -n "$GHCR_USER" ] || fail "could not resolve GHCR username; set GHCR_USER explicitly"
+  # Mask token in any diagnostic output and feed login via stdin.
+  printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
+  unset GHCR_TOKEN
+  echo "Logged in to ghcr.io as $GHCR_USER"
+else
+  step "1/4 Local build mode (no GHCR login or remote push)"
+fi
+
+BUILD_TAGS=(-t "${IMAGE}:${VERSION}" -t "${IMAGE}:sha-${SHORT_SHA}")
+if [ "$LATEST" -eq 1 ]; then
+  BUILD_TAGS+=(-t "${IMAGE}:latest")
+fi
+
+META_ARGS=(
+  --build-arg "FAUCET_VERSION=${VERSION}"
+  --build-arg "FAUCET_REVISION=${REVISION}"
+  --build-arg "FAUCET_CREATED=${CREATED}"
+  --build-arg "FAUCET_SOURCE=${SOURCE_URL}"
+)
+
+if [ "$PUSH" -eq 1 ]; then
+  step "2/4 Build & push multi-arch release image ($PLATFORMS)"
+  TMP_META="$(mktemp "${TMPDIR:-/tmp}/faucet-ghcr-meta.XXXXXX.json")"
+  trap 'rm -f "$TMP_META"' EXIT INT TERM
+  docker buildx build \
+    --platform "$PLATFORMS" \
+    "${BUILD_TAGS[@]}" \
+    "${META_ARGS[@]}" \
+    --provenance=true \
+    --sbom=true \
+    --cache-from type=gha,scope=faucet-release \
+    --metadata-file "$TMP_META" \
+    --push \
+    "$ROOT"
+  DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$TMP_META")"
+  echo "Pushed ${IMAGE}:${VERSION}@${DIGEST}"
+  echo "Immutable pull: docker pull ${IMAGE}@${DIGEST}"
+else
+  step "2/4 Build local single-arch release image (${IMAGE}:${VERSION})"
+  docker buildx build \
+    --load \
+    "${BUILD_TAGS[@]}" \
+    "${META_ARGS[@]}" \
+    "$ROOT"
+
+  step "3/4 Verify OCI labels and real-only binary boundary"
+  ACTUAL_VER="$(docker image inspect "${IMAGE}:${VERSION}" --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+  ACTUAL_REV="$(docker image inspect "${IMAGE}:${VERSION}" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
+  ACTUAL_SRC="$(docker image inspect "${IMAGE}:${VERSION}" --format '{{ index .Config.Labels "org.opencontainers.image.source" }}')"
+  [ "$ACTUAL_VER" = "$VERSION" ] || fail "image version label '$ACTUAL_VER' != '$VERSION'"
+  [ "$ACTUAL_REV" = "$REVISION" ] || fail "image revision label '$ACTUAL_REV' != '$REVISION'"
+  [ -n "$ACTUAL_SRC" ] || fail "image missing org.opencontainers.image.source label"
+  IMG_HELP="$(docker run --rm "${IMAGE}:${VERSION}" --help)"
+  echo "$IMG_HELP" | grep -qi "real Pudge" || fail "image --help does not advertise real Pudge mode"
+  ! echo "$IMG_HELP" | grep -qi "mock" || fail "release image --help exposes mock options"
+  set +e
+  docker run --rm "${IMAGE}:${VERSION}" >/dev/null 2>&1
+  BARE_CODE=$?
+  set -e
+  [ "$BARE_CODE" -ne 0 ] || fail "release image started without explicit DB/secrets (must fail closed)"
+  echo "Verified: version=$ACTUAL_VER revision=$ACTUAL_REV bare_start_exit=$BARE_CODE"
+fi
+
+step "4/4 Next steps"
+if [ "$PUSH" -eq 1 ]; then
+  echo "Published: ${IMAGE}:${VERSION} (${PLATFORMS})"
+  echo "Note: first-time GHCR packages are private by default. Set package visibility to Public (or log in on the deploy host with read:packages) before 'docker compose pull'."
+else
+  echo "Local image ready: ${IMAGE}:${VERSION}"
+  echo "To publish multi-arch to GHCR: bash faucet/scripts/publish-ghcr.sh --version ${VERSION} --push"
+fi

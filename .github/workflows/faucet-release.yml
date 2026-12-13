@@ -1,0 +1,140 @@
+name: faucet-release
+
+# Publishes the production real-only Pudge faucet image to GitHub Container
+# Registry (ghcr.io/<owner>/ckb-faucet) for linux/amd64 + linux/arm64.
+# Trigger by pushing a release tag (`v0.1.0` or `faucet-v0.1.0`) or manually
+# via Actions -> faucet-release -> Run workflow. Runbook: docs/pudge-release-ghcr.md
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.1.0 or faucet-v0.1.0; leave empty for sha-only snapshot)"
+        required: false
+        type: string
+  push:
+    tags:
+      - "v*.*.*"
+      - "faucet-v*.*.*"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: faucet-release-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run faucet tests (production real-only default)
+        run: cargo test --locked --manifest-path faucet/Cargo.toml
+
+      - name: Run faucet tests with explicit local-mock test feature
+        run: cargo test --locked --manifest-path faucet/Cargo.toml --features local-mock
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate and normalize release version
+        id: version
+        shell: bash
+        run: |
+          raw="${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}"
+          if [ -z "$raw" ]; then
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "No version supplied; publishing sha-only snapshot."
+            exit 0
+          fi
+          ver="${raw#faucet-}"
+          if [[ ! "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release version '$raw' (expected vX.Y.Z or faucet-vX.Y.Z)"
+            exit 1
+          fi
+          echo "tag=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU (multi-arch emulation)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image tags and OCI labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=${{ steps.version.outputs.tag }},enable=${{ steps.version.outputs.tag != '' }}
+            type=raw,value=latest,enable=${{ steps.version.outputs.tag != '' }}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.title=Pudge Dual-Asset Faucet
+            org.opencontainers.image.description=Real Pudge CKB + cWBTC testnet faucet service (release build, no local-mock)
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          flavor: latest=false
+
+      - name: Build and push multi-arch release image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: faucet
+          file: faucet/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            FAUCET_VERSION=${{ steps.version.outputs.tag }}
+            FAUCET_REVISION=${{ github.sha }}
+            FAUCET_CREATED=${{ steps.meta.outputs.created }}
+            FAUCET_SOURCE=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=faucet-release
+          cache-to: type=gha,mode=max,scope=faucet-release
+          provenance: true
+          sbom: true
+
+      - name: Summarize published image
+        shell: bash
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          repo="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "### Pudge release image published to GHCR"
+            echo ""
+            echo "- Repository: \`${repo}\`"
+            echo "- Immutable digest: \`${repo}@${DIGEST}\`"
+            [ -n "$TAG" ] && echo "- Production pull: \`docker pull ${repo}:${TAG}\`"
+            echo "- Tags:"
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

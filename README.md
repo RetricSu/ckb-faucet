@@ -17,7 +17,9 @@ cp .env.example .env
 # 必须填写：.env 中的 FAUCET_CKB_SECRET_FILE 与 FAUCET_CWBTC_SECRET_FILE
 # （默认 COMPOSE_FILE 加载 compose.yaml + compose.dual-asset.yaml 双资产；
 #   原生 Linux 还需 chown 10001:10001 这两个 0600 文件；详见 faucet/README.md）
-docker compose up --build -d
+# 默认拉取 GHCR 正式镜像 ghcr.io/retricsu/ckb-faucet:v0.1.0（发布流程见 docs/pudge-release-ghcr.md）
+docker compose pull
+docker compose up -d --no-build            # 需从本地源码构建时改用 docker compose up --build -d
 curl -fsS http://127.0.0.1:3000/healthz    # 进程 liveness -> {"status":"ok"}
 curl -fsS http://127.0.0.1:3000/api/config # 模式、网络、可用资产与浏览器链接
 ```
@@ -26,7 +28,8 @@ curl -fsS http://127.0.0.1:3000/api/config # 模式、网络、可用资产与�
 
 ```sh
 cd faucet
-docker compose -f compose.yaml up --build -d   # 可加 FAUCET_NO_SENDER=true 进入只接单/停发模式
+docker compose -f compose.yaml pull
+docker compose -f compose.yaml up -d --no-build   # 可加 FAUCET_NO_SENDER=true 进入只接单/停发模式；源码构建加 --build
 ```
 
 端口默认仅绑定 `127.0.0.1:3000`，对外域名、TLS 与访问控制由部署侧 ingress 终止。完整的启动/停发、受限密钥、持久卷、迁移先行与单发送器约束、全部配置项和已知边界见 **[faucet/README.md](faucet/README.md)**。
@@ -35,6 +38,7 @@ docker compose -f compose.yaml up --build -d   # 可加 FAUCET_NO_SENDER=true �
 
 - **正式双资产 Pudge 服务（`faucet/`）**：默认即真实发放，缺 `--db`/密钥、钱包同址、非 Pudge 链/创世哈希或旧 mock 库均拒绝启动；原生 CKB 与独立 cWBTC 热钱包隔离，支持真实只接单/停发（`FAUCET_NO_SENDER=true`）与同库只读库存盘点 CLI（`inventory_snapshot`）。真实试发证据：[CKB 批次](evidence/task-b3e1e94651-real-ckb-batch.json)、[cWBTC 批次](evidence/task-56da5fadf6-real-cwbtc-batch.json)（[验证报告](docs/verification-faucet-cwbtc.md)）。
 - **容器与离线验收**：多阶段 `faucet/Dockerfile`（非 root `10001:10001`、持久 SQLite 卷、`/healthz` 健康检查、构建期校验无 mock 入口）、无密钥 `faucet/compose.yaml` + `faucet/.env.example`；合成密钥 + loopback stub 的容器验收脚本 `bash faucet/scripts/verify-container-dual-asset.sh`（[历史验证记录](docs/verification-container-dual-asset.md)）。
+- **正式镜像与 GHCR 接入**：默认 `FAUCET_IMAGE=ghcr.io/retricsu/ckb-faucet:v0.1.0`；GitHub Actions 工作流 [.github/workflows/faucet-release.yml](.github/workflows/faucet-release.yml) 在推送 `v*` / `faucet-v*` tag 或手动触发时，经锁定测试门禁构建并推送多架构镜像（`linux/amd64,linux/arm64`、OCI 溯源标签、provenance + SBOM）；本地构建/推送脚本 `bash faucet/scripts/publish-ghcr.sh --version v0.1.0 [--push]`。发布、包可见性、部署拉取与回滚步骤见 **[GHCR 接入指南](docs/pudge-release-ghcr.md)**。
 - **只读库存盘点与人工补仓运维**：值班速查与授权操作边界见 [双资产人工补仓值班 Runbook](docs/dual-asset-replenishment-runbook.md)；字段口径与选币公式见 [库存盘点与人工补仓操作稿](docs/inventory-and-manual-replenishment.md)。
 - **链上验证工具（`verify/` 与根 crate）**：原生 CKB 两批互不重叠输入背靠背广播验证（[报告](docs/pudge-native-ckb-batch-verification.md)）；cWBTC 多收款转账验证（[报告](docs/verification-cwbtc.md)）。
 - **高峰吞吐与并发边界实测**：同库多接单 + 单发送器基线、双发送器受控探索（保留单发送器约束）、空库迁移竞态与真实 Pudge 双资产确认延迟，见 [实测报告](docs/pudge-concurrency-throughput-benchmark.md)。

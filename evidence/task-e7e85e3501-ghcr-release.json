@@ -1,0 +1,47 @@
+{
+  "task": "task_e7e85e3501 首发准备：构建正式 Pudge 镜像并接入 GitHub Container Registry",
+  "date": "2026-12-13",
+  "base_commit": "d4e8f08c4c60586b2f32bf35d05414d009a14ea8",
+  "scope": "Local candidate release image build + synthetic loopback verification + GHCR publishing workflow/script + docs. No git push, no git tag, no remote image upload, no GitHub Release, no deployment/cutover, no real wallet/asset operation, no Context mutation.",
+  "runtime_observed": {
+    "session_id": "01a26da1-eeab-7f02-ba71-a8479efcb13c",
+    "provider": "kimi-coding",
+    "model": "kimi-for-coding",
+    "reasoning_level": "high",
+    "note": "Task session runs on Pi kimi-coding/kimi-for-coding (K2.8 Preview); roster default for agent_generalist was overridden at launch."
+  },
+  "image_coordinate": "ghcr.io/retricsu/ckb-faucet:v0.1.0",
+  "local_candidate_build": {
+    "command": "bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --allow-dirty",
+    "platform": "linux/arm64 (Apple Silicon host; multi-arch linux/amd64,linux/arm64 configured for CI/--push)",
+    "image_id": "sha256:2293ba3086803432ec8fb69cce5c938859ca7c3e44d3d63c0e58df7028385590",
+    "size_bytes": 122892860,
+    "oci_labels_verified": [
+      "org.opencontainers.image.title=Pudge Dual-Asset Faucet",
+      "org.opencontainers.image.source=https://github.com/RetricSu/ckb-faucet",
+      "org.opencontainers.image.version=v0.1.0",
+      "org.opencontainers.image.revision=<git HEAD>",
+      "org.opencontainers.image.created=<UTC ISO8601>"
+    ],
+    "real_only_boundary": "faucet --help matches 'real Pudge' and contains no 'mock'; bare container start without explicit DB/secrets exits 1"
+  },
+  "compose_prebuilt_smoke": {
+    "command": "docker compose -p ghcr-smoke -f faucet/compose.yaml -f faucet/compose.dual-asset.yaml up -d --no-build (FAUCET_IMAGE=ghcr.io/retricsu/ckb-faucet:v0.1.0, loopback pudge_stub + synthetic 0600 keys)",
+    "result": "PASS: config resolves image ghcr.io/retricsu/ckb-faucet:v0.1.0; container healthy; /healthz -> {\"status\":\"ok\"}; /api/config -> {\"assets\":[\"ckb\",\"cwbtc\"],\"mode\":\"pudge-real\",\"network\":\"ckb_testnet\"}"
+  },
+  "container_acceptance": {
+    "command": "bash faucet/scripts/verify-container-dual-asset.sh",
+    "result": "PASS 8/8 (default real-only + local-mock locked tests, image boundary, dual-asset CKB/cWBTC claims to confirmed, idempotency + 409, restart persistence without duplicate broadcast, CKB-only + intake-only single-key mode, wallet-isolation refusal, image/sample credential hygiene)"
+  },
+  "pending_push_security_audit": {
+    "range": "origin/main..HEAD (77 commits, 92 added paths)",
+    "sensitive_paths": "none (.env, .secrets/, *.pem, *.key, *.db not committed; only .env.example)",
+    "secret_patterns": "no GitHub tokens, PEM private keys, AWS keys or bearer tokens; only deterministic synthetic test fixture (0x42*32) in faucet/tests/pudge.rs for 0600/address-mismatch refusal tests",
+    "largest_blob_bytes": 195917,
+    "remote_repo_visibility": "private"
+  },
+  "ghcr_push_not_executed": {
+    "reason": "Current gh OAuth token scopes are gist, read:org, repo, workflow (no write:packages / read:packages); Manager boundary also restricts this task to local build + synthetic verification only.",
+    "next_step": "After human merges and authorizes release: grant write:packages (gh auth refresh -s write:packages) or push tag v0.1.0 to trigger .github/workflows/faucet-release.yml (uses GITHUB_TOKEN with packages: write), then set GHCR package visibility (repo is private) or docker login with read:packages on the deploy host."
+  }
+}

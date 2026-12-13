@@ -46,13 +46,21 @@ npm run check:mock
 
 也可对真实试发库的临时只读副本用 `--no-sender` 复跑 [faucet/tests-browser/real-page-check.js](../faucet/tests-browser/real-page-check.js)（用法见 tests-browser README）。
 
-## 4. 容器离线验收（合成数据 + loopback stub）
+## 4. 容器离线验收（合成数据 + loopback stub）与正式镜像构建
 
 ```sh
 bash faucet/scripts/verify-container-dual-asset.sh
 ```
 
 脚本执行：默认与 `local-mock` 两套离线锁定测试 → `docker build`（构建期断言 `--help` 无 mock、裸启动缺配置退出码非 0）→ 临时目录生成 0600 合成密钥 → 启动 loopback `pudge_stub` → 独立 Compose 项目 + 隔离命名卷启动双资产实模式容器（`compose.yaml` + `compose.dual-asset.yaml`）→ 校验 `/healthz`、`/api/config`、CKB + cWBTC 领取至 `confirmed`、幂等与 409、重启不重发 → 仅 CKB + 停发模式（仅 `-f compose.yaml` 与单把 CKB 密钥，不挂载 cWBTC 密钥，双资产缺 cWBTC 密钥在 Compose 插值阶段拒绝）→ 两钱包同址拒绝启动、镜像无凭据/DB/stub 扫描 → 自动清理容器、卷、镜像与临时目录（curl 均带 `--max-time 10`）。历史验收记录见 [verification-container-dual-asset.md](verification-container-dual-asset.md)。
+
+构建并校验正式 GHCR 标签的本地镜像（不推送远程）：
+
+```sh
+bash faucet/scripts/publish-ghcr.sh --version v0.1.0
+```
+
+推送多架构镜像到 GitHub Container Registry 请使用打 tag 触发的 `.github/workflows/faucet-release.yml`，或显式加 `--push`（需 `write:packages` 令牌），详见 [Pudge 正式镜像发布与 GHCR 接入指南](pudge-release-ghcr.md)。
 
 ## 5. 库存盘点与同钱包人工补仓演练
 
