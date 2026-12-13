@@ -1,8 +1,10 @@
 # Reproducible container build for the Pudge dual-asset faucet service.
 # Build context: faucet/ (this directory).
-#   docker build -t pudge-faucet:pre .
+#   docker build -t ghcr.io/retricsu/ckb-faucet:v0.1.0 .
 # Multi-arch (e.g. amd64 for a Linux host, arm64 for Apple Silicon):
-#   docker buildx build --platform linux/amd64 -t pudge-faucet:pre --load .
+#   docker buildx build --platform linux/amd64 -t ghcr.io/retricsu/ckb-faucet:v0.1.0 --load .
+# Official release + GHCR push (or use .github/workflows/faucet-release.yml):
+#   bash faucet/scripts/publish-ghcr.sh --version v0.1.0 --push
 #
 # The image contains ONLY the release binary and runtime CA/OpenSSL libraries.
 # No source tree, local SQLite DBs, .secrets/ key files or browser test
@@ -12,6 +14,12 @@ ARG RUST_IMAGE=rust:1-slim-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 # Crate versions are pinned by Cargo.lock (`cargo build --locked`); override
 # RUST_IMAGE / RUNTIME_IMAGE with digest-pinned refs for bit-reproducible bases.
+# OCI provenance metadata (passed by publish-ghcr.sh and faucet-release.yml;
+# declared before FROM so it never invalidates the cargo build cache).
+ARG FAUCET_VERSION=0.1.0
+ARG FAUCET_REVISION=unknown
+ARG FAUCET_CREATED=unknown
+ARG FAUCET_SOURCE=https://github.com/RetricSu/ckb-faucet
 
 FROM ${RUST_IMAGE} AS builder
 WORKDIR /build
@@ -42,6 +50,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && ! /usr/local/bin/faucet >/dev/null 2>&1
 
 FROM ${RUNTIME_IMAGE} AS runtime
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl libssl3 \
@@ -49,6 +58,20 @@ RUN apt-get update \
     && groupadd --system --gid 10001 faucet \
     && useradd --system --uid 10001 --gid faucet --home-dir /nonexistent --shell /usr/sbin/nologin faucet \
     && install -d -o 10001 -g 10001 -m 0755 /var/lib/faucet
+
+# OCI provenance metadata after the apt layer so version/revision bumps do
+# not invalidate the runtime package cache.
+ARG FAUCET_VERSION
+ARG FAUCET_REVISION
+ARG FAUCET_CREATED
+ARG FAUCET_SOURCE
+
+LABEL org.opencontainers.image.title="Pudge Dual-Asset Faucet" \
+      org.opencontainers.image.description="Real Pudge CKB + cWBTC testnet faucet service (release build, no local-mock)" \
+      org.opencontainers.image.source="${FAUCET_SOURCE}" \
+      org.opencontainers.image.version="${FAUCET_VERSION}" \
+      org.opencontainers.image.revision="${FAUCET_REVISION}" \
+      org.opencontainers.image.created="${FAUCET_CREATED}"
 
 COPY --from=builder /usr/local/bin/faucet /usr/local/bin/faucet
 

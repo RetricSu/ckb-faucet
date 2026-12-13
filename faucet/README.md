@@ -18,13 +18,17 @@
 
 ## 2. Docker Compose 快速启动（部署方填写项）
 
-前置：Docker Engine / Docker Desktop（BuildKit + Compose v2）、两个不同的 Pudge 热钱包 0600 JSON 密钥文件、可用的 Pudge RPC/索引器（默认公网 `https://testnet.ckb.dev`）。
+前置：Docker Engine / Docker Desktop（BuildKit + Compose v2）、两个不同的 Pudge 热钱包 0600 JSON 密钥文件、可用的 Pudge RPC/索引器（默认公网 `https://testnet.ckb.dev`）。拉取 GHCR 正式镜像需该版本已按 [GHCR 接入指南](../docs/pudge-release-ghcr.md) 发布；镜像尚未推送前请直接使用下方的源码构建方式。
 
 ```sh
 cd faucet
-docker build -t pudge-faucet:pre .       # 可选：单独预构建；compose up --build 也会构建
 cp .env.example .env
+docker compose pull                     # 拉取默认正式镜像 ghcr.io/retricsu/ckb-faucet:v0.1.0
 ```
+
+若需从本地源码构建，显式叠加 `compose.build.yaml`：`docker compose -f compose.yaml -f compose.build.yaml build`（双资产再加 `-f compose.dual-asset.yaml`）。
+
+首发打包、多架构推送 GHCR、包可见性设置与部署回滚详见 **[Pudge 正式镜像发布与 GHCR 接入指南](../docs/pudge-release-ghcr.md)**。
 
 **部署方必须填写 / 核对的值**（`.env` 已 gitignore，绝不放私钥明文）：
 
@@ -33,6 +37,7 @@ cp .env.example .env
 | `FAUCET_CKB_SECRET_FILE` | **必填** | 原生 CKB 热钱包 JSON 的宿主绝对路径，权限 `0600` |
 | `FAUCET_CWBTC_SECRET_FILE` | 双资产**必填**（CKB-only 不需要） | 专用 cWBTC 热钱包 JSON 的宿主绝对路径，权限 `0600`，推导 lock 必须与 CKB 不同 |
 | `COMPOSE_FILE` | 否 | `.env.example` 默认 `compose.yaml:compose.dual-asset.yaml`；仅 CKB 时改为 `compose.yaml` 或直接在 CLI 传 `-f compose.yaml` |
+| `FAUCET_IMAGE` | 否 | 默认 `ghcr.io/retricsu/ckb-faucet:v0.1.0`；生产切流建议钉死为 `ghcr.io/retricsu/ckb-faucet@sha256:<digest>` |
 | `FAUCET_REAL_CWBTC` | 否 | 基础 `compose.yaml` 默认 `false`，双资产 overlay 默认 `true` |
 | `FAUCET_NO_SENDER` | 否（默认 `false`） | `true` 切换为真实只接单/停发模式 |
 | `FAUCET_PUDGE_RPC` / `FAUCET_PUDGE_INDEXER` | 否 | 默认 `https://testnet.ckb.dev` 与 `/indexer`；启动与每次广播前均校验 `chain=ckb_testnet` 与钉死创世哈希 |
@@ -46,7 +51,7 @@ cp .env.example .env
 ```
 
 ```sh
-docker compose up -d --no-build          # 或 docker compose up --build -d
+docker compose up -d --no-build          # 使用拉取的 GHCR 镜像；源码构建双资产用 docker compose -f compose.yaml -f compose.build.yaml -f compose.dual-asset.yaml up --build -d
 docker compose logs -f faucet            # 确认输出 REAL Pudge CKB + cWBTC sender enabled 与两个公开地址
 curl -fsS http://127.0.0.1:3000/healthz
 curl -fsS http://127.0.0.1:3000/api/config
@@ -56,7 +61,7 @@ curl -fsS http://127.0.0.1:3000/api/config
 
 ```sh
 cd faucet
-FAUCET_REAL_CWBTC=false FAUCET_NO_SENDER=true docker compose -f compose.yaml up --build -d
+FAUCET_REAL_CWBTC=false FAUCET_NO_SENDER=true docker compose -f compose.yaml up -d --no-build
 curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["ckb"],...}
 ```
 

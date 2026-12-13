@@ -1,14 +1,24 @@
 # Secret-free real Pudge startup sample (deployment preparation).
 #
+# Pull the official prebuilt GHCR image (no local Rust toolchain required):
+#   cd faucet
+#   cp .env.example .env   # fill in FAUCET_CKB_SECRET_FILE / FAUCET_CWBTC_SECRET_FILE
+#   docker compose pull
+#   docker compose up -d --no-build
+#
 # This base file runs CKB-only real mode and mounts ONLY the CKB hot wallet:
 #   cd faucet
 #   FAUCET_CKB_SECRET_FILE=/absolute/path/to/ckb-hot.json \
-#     docker compose -f compose.yaml up --build -d
+#     docker compose -f compose.yaml up -d --no-build
 #
 # Dual-asset CKB + cWBTC (default in .env.example via COMPOSE_FILE):
 #   cp .env.example .env   # set FAUCET_CKB_SECRET_FILE + FAUCET_CWBTC_SECRET_FILE
-#   docker compose up --build -d
+#   docker compose pull && docker compose up -d --no-build
 #   # equivalently: docker compose -f compose.yaml -f compose.dual-asset.yaml up -d
+#
+# To build from local source instead of pulling GHCR, explicitly add the
+# compose.build.yaml overlay: `docker compose -f compose.yaml -f compose.build.yaml up --build -d`.
+# See docs/pudge-release-ghcr.md for publishing.
 #
 # Set FAUCET_NO_SENDER=true for real intake-only / disbursement-paused mode.
 # No private key material belongs in this file, in .env, or in the image.
@@ -22,10 +32,7 @@ name: ${FAUCET_COMPOSE_PROJECT:-pudge-faucet}
 
 services:
   faucet:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: ${FAUCET_IMAGE:-pudge-faucet:pre}
+    image: ${FAUCET_IMAGE:-ghcr.io/retricsu/ckb-faucet:v0.1.0}
     user: "${FAUCET_RUN_USER:-10001:10001}"
     ports:
       # Loopback-only by default; terminate TLS / auth at your ingress.

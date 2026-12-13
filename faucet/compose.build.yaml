@@ -1,0 +1,18 @@
+# Local source-build overlay for faucet/compose.yaml (development / CI only).
+# Production deployments should pull the published GHCR image with compose.yaml
+# alone (`docker compose pull && docker compose up -d --no-build`), so a failed
+# registry pull never silently falls back to building local source.
+#
+# Usage from faucet/ (order matters):
+#   docker compose -f compose.yaml -f compose.build.yaml up --build -d
+#   # dual-asset + local build:
+#   docker compose -f compose.yaml -f compose.build.yaml -f compose.dual-asset.yaml up --build -d
+
+services:
+  faucet:
+    # Keep local source builds on a separate default tag (FAUCET_LOCAL_IMAGE)
+    # so `--build` never overwrites a pulled/pinned FAUCET_IMAGE GHCR tag.
+    image: ${FAUCET_LOCAL_IMAGE:-pudge-faucet:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
