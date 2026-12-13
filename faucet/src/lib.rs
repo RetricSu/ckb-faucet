@@ -48,8 +48,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use address::{parse_pudge_address, LockScript};
 use serde::{Deserialize, Serialize};
+use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{FromRow, Row, SqlitePool};
+use sqlx::{FromRow, Row, SqliteConnection, SqlitePool};
 
 pub const CWBTC_BASE_UNIT: i64 = 100_000_000; // 1 cWBTC = 10^8 base units
 pub const CWBTC_CLAIM_BASE: i64 = 100 * CWBTC_BASE_UNIT;
@@ -332,12 +333,76 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Cancellation-safe `BEGIN IMMEDIATE` write transaction on a pooled SQLite
+/// connection (architecture §4).
+///
+/// `Pool::begin_with("BEGIN IMMEDIATE")` is not cancellation-safe on sqlx 0.8:
+/// `SqliteTransactionManager::begin` starts the transaction on the worker
+/// thread and then awaits `lock_handle()` before `Transaction::begin` can
+/// construct the `Transaction` guard. Cancelling the request future in that
+/// window returns the pooled connection with the write transaction still open
+/// (holding the SQLite write lock and failing subsequent `begin_with` calls
+/// with `begin_with at non-zero transaction depth`).
+///
+/// Acquiring the connection explicitly and marking `close_on_drop` until the
+/// transaction has cleanly committed or rolled back guarantees that a dropped
+/// future closes the connection (rolling back SQLite) instead of returning a
+/// dirty connection to the pool.
+pub struct WriteTx {
+    conn: PoolConnection<sqlx::Sqlite>,
+    finished: bool,
+}
+
+impl WriteTx {
+    pub async fn begin(pool: &SqlitePool) -> Result<Self, sqlx::Error> {
+        let mut tx = Self {
+            conn: pool.acquire().await?,
+            finished: false,
+        };
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *tx).await?;
+        Ok(tx)
+    }
+
+    pub async fn commit(mut self) -> Result<(), sqlx::Error> {
+        sqlx::query("COMMIT").execute(&mut *self).await?;
+        self.finished = true;
+        Ok(())
+    }
+
+    pub async fn rollback(mut self) -> Result<(), sqlx::Error> {
+        sqlx::query("ROLLBACK").execute(&mut *self).await?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for WriteTx {
+    type Target = SqliteConnection;
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for WriteTx {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+impl Drop for WriteTx {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.conn.close_on_drop();
+        }
+    }
+}
+
 /// Accept a claim: idempotency lookup, quota check and insert happen in one
 /// serializable short write transaction (`BEGIN IMMEDIATE`), per architecture §4.
 /// Returns the stored row and whether this call was a deduplicated retry.
 ///
-/// The transaction is a sqlx `Transaction`: it commits only after all work
-/// succeeded (including the idempotent-retry path, which returns the
+/// The transaction is a cancellation-safe [`WriteTx`]: it commits only after
+/// all work succeeded (including the idempotent-retry path, which returns the
 /// original row without consuming quota), and rolls back on any error or if
 /// the request future is cancelled, so a pooled connection never goes back
 /// with an open write transaction.
@@ -347,7 +412,7 @@ pub async fn submit_claim(
     claim: NewClaim,
 ) -> SubmitResult<(ClaimRow, bool)> {
     let now = (state.now)();
-    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = WriteTx::begin(&state.pool).await?;
     let result = claim_work(
         &mut tx,
         &claim,
@@ -373,7 +438,7 @@ pub async fn submit_claim(
 }
 
 async fn claim_work(
-    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    tx: &mut WriteTx,
     claim: &NewClaim,
     source: IpAddr,
     now: i64,
@@ -447,7 +512,7 @@ const FIND_BY_ID: &str =
 /// Quota consumption check for one candidate claim. Runs inside the caller's
 /// serializable write transaction; `conn` shares it so the reads are consistent.
 async fn check_quota(
-    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    tx: &mut WriteTx,
     claim: &NewClaim,
     source: IpAddr,
     now: i64,
@@ -657,7 +722,7 @@ pub async fn claim_sender_mode(pool: &SqlitePool, requested: &str) -> Result<(),
             }
         }
     }
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = WriteTx::begin(pool).await?;
     let result = async {
         let existing: Option<String> =
             sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")

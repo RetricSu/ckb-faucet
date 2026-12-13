@@ -13,10 +13,10 @@ use axum::http::{Request, StatusCode};
 use faucet::address::{LockScript, SIGHASH_CODE_HASH, HASH_TYPE_DATA, HASH_TYPE_TYPE};
 use faucet::routes::router;
 use faucet::{
-    beijing_month_range, connect, submit_claim, ClaimRow, FaucetState, NewClaim, QuotaConfig,
-    ServiceMode,
+    beijing_month_range, connect, ClaimRow, FaucetState, QuotaConfig, ServiceMode,
 };
 use serde_json::{json, Value};
+use sqlx::Connection;
 use tower::ServiceExt;
 
 // 2026-12-01 15:59:59 UTC == 2026-11-30 23:59:59 Beijing (one second before month flip)
@@ -159,12 +159,17 @@ async fn cwbbtc_restricted_to_standard_sighash_lock() {
     std::fs::remove_file(&db).ok();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn aborted_request_future_leaves_no_open_write_txn() {
-    // Dropping/cancelling the request future mid-transaction must not strand a
-    // write transaction on the pooled connection: subsequent writes must
-    // proceed, committed rows must remain visible, and quota occupation must
-    // stay exact (no partial or ghost rows from aborted attempts).
+    // Dropping/cancelling concurrent HTTP request futures mid-transaction (or
+    // while queued for BEGIN IMMEDIATE) must not strand a write transaction
+    // on a pooled connection: subsequent writes proceed immediately, committed
+    // rows stay intact, idempotent retries dedupe cleanly, and quota
+    // occupation reflects exactly the committed rows (no ghost/partial rows).
+    // Regression: sqlx 0.8 `Pool::begin_with("BEGIN IMMEDIATE")` awaits
+    // `lock_handle()` after starting the transaction on the worker thread;
+    // cancellation in that window returned a dirty pooled connection and
+    // caused `begin_with at non-zero transaction depth` + `database is locked`.
     let db = temp_db("abort");
     let state = test_state(&db, T_DEC_FIRST_SEC, QuotaConfig::default()).await;
     let app = build_app(state.clone());
@@ -174,32 +179,97 @@ async fn aborted_request_future_leaves_no_open_write_txn() {
     let (s0, b0) = post_claim(&app, ip, ckb_req("abort-anchor", ADDR_A, 10_000)).await;
     assert_eq!(s0, StatusCode::OK);
 
-    // Race submit_claim futures and abort half of them at unpredictable points.
-    let mut accepted = 1;
-    for i in 0..16 {
-        let st = state.clone();
+    // Race 32 concurrent POST /api/claims futures across 4 worker threads and
+    // drop even-numbered ones at staggered points straddling the write-lock
+    // release (0.5ms..6.8ms vs a 5ms hold) while odd-numbered ones run to
+    // completion. Thus cancellations hit both queued BEGIN IMMEDIATE calls
+    // and active claim_work transactions, and every interleaving is verified.
+    // Hold the SQLite write lock briefly so all 32 racing requests contend
+    // inside BEGIN IMMEDIATE (not just pool.acquire).
+    let blocker = state.pool.acquire().await.unwrap();
+    let mut blocker_conn = blocker.detach();
+    let blocker_tx = blocker_conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(33));
+
+    let mut handles = Vec::new();
+    for i in 0..32u32 {
+        let app = app.clone();
+        let barrier = barrier.clone();
         let rid = format!("abort-{i}");
         let addr = LockScript::short_address(&[i as u8 + 1; 20]);
-        let claim = NewClaim::validate("ckb", &addr, &json!(10_000), &rid).unwrap();
-        let handle = tokio::spawn(async move { submit_claim(&st, ip, claim).await });
-        // Let the task enter the write transaction, then abort every other one.
-        tokio::task::yield_now().await;
-        if i % 2 == 0 {
-            handle.abort();
-            let _ = handle.await;
-        } else if let Ok(Ok(_)) = handle.await {
-            accepted += 1;
+        let body = ckb_req(&rid, &addr, 10_000);
+        handles.push(tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/claims")
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(SocketAddr::new(ip, 0)))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            barrier.wait().await;
+            let fut = app.oneshot(req);
+            if i % 2 == 0 {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep(std::time::Duration::from_micros(500 + (i as u64 % 8) * 900)) => None,
+                    res = fut => Some(res.unwrap()),
+                }
+            } else {
+                Some(fut.await.unwrap())
+            }
+        }));
+    }
+    barrier.wait().await;
+    // Give the racers a moment to queue on BEGIN IMMEDIATE before releasing
+    // the write lock; the 0.5ms..6.8ms cancellation timers straddle this 5ms
+    // release so both queued BEGIN IMMEDIATE and active claim_work futures
+    // are dropped in flight.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    blocker_tx.rollback().await.unwrap();
+
+    for (i, h) in handles.into_iter().enumerate() {
+        let res = h.await.unwrap();
+        if i % 2 == 1 {
+            let resp = res.expect("non-cancelled request must complete");
+            assert_eq!(resp.status(), StatusCode::OK, "non-cancelled request {i} failed");
         }
     }
 
-    // The pool must still accept writes immediately (no leaked write txn would
-    // block BEGIN IMMEDIATE past busy_timeout).
+    // A leaked write txn on a pooled connection would stall the next
+    // BEGIN IMMEDIATE past the 5s busy_timeout.
     let (s1, b1) = post_claim(&app, ip, ckb_req("abort-final", ADDR_A, 10_000)).await;
     assert_eq!(s1, StatusCode::OK, "writes still work after aborted futures");
-    accepted += 1;
+    assert_eq!(b1["deduped"], false);
 
-    // No ghost rows: exactly the accepted count, and the anchor is intact.
-    assert_eq!(row_count(&state).await, accepted);
+    // Every committed row is complete and consistent; no partial/ghost rows.
+    let (rows, total_base): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(amount_base), 0) FROM claims WHERE source_ip = ?",
+    )
+    .bind(ip.to_string())
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(total_base, rows * 10_000, "every claim occupies exact quota");
+    assert!((2..=34).contains(&rows), "anchor + final + 0..32 concurrent rows, got {rows}");
+
+    // Retrying every raced request_id must deterministically converge: either
+    // dedupe to its committed row (same id, params unchanged) or insert once.
+    for i in 0..32u32 {
+        let rid = format!("abort-{i}");
+        let addr = LockScript::short_address(&[i as u8 + 1; 20]);
+        let (status, body) = post_claim(&app, ip, ckb_req(&rid, &addr, 10_000)).await;
+        assert_eq!(status, StatusCode::OK, "retry of {rid} failed: {body}");
+        // A retry with conflicting params must be a 409, never a second row.
+        let (conflict, _) = post_claim(&app, ip, ckb_req(&rid, ADDR_A, 10_000)).await;
+        assert_eq!(conflict, StatusCode::CONFLICT);
+    }
+    let final_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM claims WHERE source_ip = ?")
+        .bind(ip.to_string())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(final_rows, 34, "1 anchor + 32 raced claims + 1 final claim");
+
     let (s2, b2) = post_claim(&app, ip, ckb_req("abort-anchor", ADDR_A, 10_000)).await;
     assert_eq!(s2, StatusCode::OK);
     assert_eq!(b2["id"], b0["id"], "idempotent retry returns the original id");
@@ -210,9 +280,6 @@ async fn aborted_request_future_leaves_no_open_write_txn() {
     let tx = probe.begin_with("BEGIN IMMEDIATE").await.unwrap();
     tx.rollback().await.unwrap();
     drop(probe);
-
-    // Quota occupation is exact: 10,000 x accepted stayed within the monthly cap.
-    let _ = b1;
     std::fs::remove_file(&db).ok();
 }
 
