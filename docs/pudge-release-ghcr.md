@@ -117,7 +117,7 @@ curl -fsS http://127.0.0.1:3000/api/config
 ## 7. 首发门禁验证边界（task_100a3ac49d）
 
 - 已在 macOS arm64 / Docker Desktop 29.2.0 实测：
-  - `bash faucet/scripts/test-release-gate.sh`：28 项离线合成检查全部通过（覆盖成功路径、Cargo/提交/入口校验失败、同名版本拒绝、401/403/超时失败关闭、禁止 `:latest` 与本地推送/手动触发旁路、推送后双架构与 OCI 标签复核）。
+  - `bash faucet/scripts/test-release-gate.sh`：29 项离线合成检查全部通过（覆盖成功路径、Cargo/提交/入口校验失败、同名版本拒绝、401/403/超时失败关闭、禁止 `:latest` 与本地推送/手动触发旁路、Linux 等效 GNU stat/docker0 网关/密钥属主冒烟分支、推送后双架构与 OCI 标签复核）。
   - `bash faucet/scripts/publish-ghcr.sh --version v0.1.0`：真实构建正式候选镜像，OCI 标签、`--help` real-only 边界、裸启动与缺失密钥退出码非 0，以及 loopback `pudge_stub` 实模式启动 `/healthz` + `/api/config` 检查全部通过，且未改动既有本地 `:latest`。
   - 项目验收 `cargo test --offline --locked --manifest-path faucet/Cargo.toml` 通过。
 - 未在本工作树执行远程 GHCR 推送、打 Git 标签或推送 `main`：实际 GitHub 云端多架构构建与 `release-evidence.json` 制品证据将在后续专用执行单推送 `v0.1.0` tag 时产生。

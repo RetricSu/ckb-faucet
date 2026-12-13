@@ -27,7 +27,9 @@ ALLOW_DIRTY=0
 cleanup() {
   if [ -n "${TMP_META:-}" ]; then rm -f "$TMP_META"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'

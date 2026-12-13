@@ -181,17 +181,49 @@ case "${1:-}" in
     esac ;;
   image)
     if [ -n "${MOCK_LABELS_JSON:-}" ]; then echo "$MOCK_LABELS_JSON"; else echo '{}'; fi ;;
+  network)
+    echo "172.17.0.1" ;;
   run)
+    if [ "${2:-}" = "-d" ]; then echo "docker $*" >> "${MOCK_DOCKER_LOG:-/dev/null}"; echo "deadbeefcafe"; exit 0; fi
     shift
     while [ "${1:-}" = "--rm" ] || [ "${1:-}" = "-e" ]; do
       if [ "$1" = "-e" ]; then shift 2; else shift; fi
     done
     if [ "${2:-}" = "--help" ] || [ "${1:-}" = "--help" ]; then printf '%s\n' "${MOCK_HELP_TEXT:-real Pudge faucet}"; exit 0; fi
     exit "${MOCK_BARE_EXIT:-1}" ;;
+  ps) echo "deadbeefcafe" ;;
+  port) echo "127.0.0.1:18080" ;;
+  stop) exit 0 ;;
 esac
 exit 0
 EOF
 chmod +x "$TMP/mock-bin/docker"
+
+cat > "$TMP/mock-bin/uname" <<'EOF'
+#!/usr/bin/env bash
+if [ "${MOCK_UNAME:-}" = "Linux" ]; then echo "Linux"; else /usr/bin/uname "$@"; fi
+EOF
+cat > "$TMP/mock-bin/stat" <<'EOF'
+#!/usr/bin/env bash
+if [ "${MOCK_UNAME:-}" = "Linux" ]; then
+  if [ "${1:-}" = "-c" ]; then echo "600"; exit 0; fi
+  # Mimic GNU stat: -f means --file-system and prints unknown %Lp with exit 0.
+  echo "%Lp"; exit 0
+fi
+/usr/bin/stat "$@"
+EOF
+cat > "$TMP/mock-bin/curl" <<'EOF'
+#!/usr/bin/env bash
+[ "${MOCK_CURL:-0}" = "1" ] || exec /usr/bin/curl "$@"
+url="${!#}"
+case "$url" in
+  http://172.17.0.1:*/__stats) echo '{"send_calls":0}' ;;
+  */healthz) echo '{"status":"ok"}' ;;
+  */api/config) echo '{"mode":"pudge-real","network":"ckb_testnet","assets":["ckb"]}' ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$TMP/mock-bin/uname" "$TMP/mock-bin/stat" "$TMP/mock-bin/curl"
 for mode in "403 Forbidden" "401 Unauthorized" "dial tcp: i/o timeout"; do
   expect_fail "unreliable absence check ($mode) fails closed" env PATH="$TMP/mock-bin:$PATH" MOCK_TAG_MODE="$mode" bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "ghcr.io/retricsu/ckb-faucet:v0.1.0"
 done
@@ -274,6 +306,24 @@ UNKNOWN_LABELS="$(echo "$GOOD_LABELS" | sed 's/2026-12-13T05:00:00Z/unknown/')"
 expect_fail "candidate image with unknown created label rejected" env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$UNKNOWN_LABELS" bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" --image img --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --created unknown
 expect_fail "candidate image exposing mock help rejected" env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$GOOD_LABELS" MOCK_HELP_TEXT="real Pudge --mock-seed" bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" --image img --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z
 expect_fail "candidate image with zero-exit bare startup rejected" env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$GOOD_LABELS" MOCK_BARE_EXIT=0 bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" --image img --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z
+cat > "$TMP/mock-stub" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--gen-synthetic-keys" ]; then
+  mkdir -p "$2"
+  echo '{}' > "$2/ckb-hot.json"; echo '{}' > "$2/cwbtc-hot.json"
+  chmod 600 "$2/ckb-hot.json" "$2/cwbtc-hot.json"
+  echo "ckt1mocka"; echo "ckt1mockb"
+  exit 0
+fi
+sleep 30
+EOF
+chmod +x "$TMP/mock-stub"
+env PATH="$TMP/mock-bin:$PATH" MOCK_UNAME=Linux MOCK_CURL=1 MOCK_DOCKER_LOG="$TMP/linux-docker.log" MOCK_LABELS_JSON="$GOOD_LABELS" \
+  bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" --image img --version v0.1.0 --revision "$REV" \
+  --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z --stub-bin "$TMP/mock-stub" >/dev/null
+grep -q -- "--user $(id -u):$(id -g)" "$TMP/linux-docker.log" \
+  || { echo "FAIL: Linux smoke container missing host uid:gid override" >&2; exit 1; }
+ok "Linux-equivalent startup smoke passes (GNU stat, docker0 gateway probe, host uid:gid secret read)"
 expect_fail "publish-ghcr.sh --push rejected" bash "$REPO_ROOT/faucet/scripts/publish-ghcr.sh" --version v0.1.0 --push
 expect_fail "publish-ghcr.sh --force-retag rejected" bash "$REPO_ROOT/faucet/scripts/publish-ghcr.sh" --version v0.1.0 --force-retag
 expect_fail "publish-ghcr.sh --no-latest rejected" bash "$REPO_ROOT/faucet/scripts/publish-ghcr.sh" --version v0.1.0 --no-latest

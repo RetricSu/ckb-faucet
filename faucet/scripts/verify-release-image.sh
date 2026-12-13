@@ -128,14 +128,20 @@ else
   CKB_ADDR="$(echo "$ADDRESSES" | sed -n '1p')"
   CWBTC_ADDR="$(echo "$ADDRESSES" | sed -n '2p')"
   for f in ckb-hot.json cwbtc-hot.json; do
-    MODE="$(stat -f '%Lp' "$TMP_DIR/secrets/$f" 2>/dev/null || stat -c '%a' "$TMP_DIR/secrets/$f")"
+    if [ "$(uname -s)" = "Darwin" ]; then
+      MODE="$(stat -f '%Lp' "$TMP_DIR/secrets/$f")"
+    else
+      MODE="$(stat -c '%a' "$TMP_DIR/secrets/$f")"
+    fi
     [ "$MODE" = "600" ] || fail "synthetic key $f has mode $MODE, expected 600"
   done
   STUB_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
   STUB_BIND="127.0.0.1:${STUB_PORT}"
+  PROBE_HOST="127.0.0.1"
   if [ "$(uname -s)" != "Darwin" ]; then
     GW_IP="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)"
     STUB_BIND="${GW_IP:-0.0.0.0}:${STUB_PORT}"
+    if [ -n "$GW_IP" ]; then PROBE_HOST="$GW_IP"; fi
     "$STUB_BIN" --addr "$STUB_BIND" --ckb-address "$CKB_ADDR" --cwbtc-address "$CWBTC_ADDR" --allow-non-loopback \
       >"$TMP_DIR/stub.log" 2>&1 &
   else
@@ -145,12 +151,14 @@ else
   STUB_PID=$!
   READY=0
   for _ in $(seq 1 40); do
-    if curl -fsS --max-time 5 "http://127.0.0.1:${STUB_PORT}/__stats" >/dev/null 2>&1; then READY=1; break; fi
+    if curl -fsS --max-time 5 "http://${PROBE_HOST}:${STUB_PORT}/__stats" >/dev/null 2>&1; then READY=1; break; fi
     sleep 0.25
   done
   [ "$READY" = "1" ] || { cat "$TMP_DIR/stub.log" >&2 || true; fail "loopback pudge_stub did not become ready"; }
 
-  CONTAINER_ID="$(docker run -d --rm --add-host host.docker.internal:host-gateway \
+  # Run as the invoking host uid:gid so native Linux bind mounts of the
+  # 0600 host-owned synthetic key remain readable inside the container.
+  CONTAINER_ID="$(docker run -d --rm --user "$(id -u):$(id -g)" --add-host host.docker.internal:host-gateway \
     -e FAUCET_DB=/tmp/release-gate.db \
     -e FAUCET_NO_SENDER=true \
     -e FAUCET_REAL_CWBTC=false \

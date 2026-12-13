@@ -28,17 +28,37 @@ import urllib.request
 from typing import Optional
 
 ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+NOT_FOUND = re.compile(r"(: not found|manifest unknown|MANIFEST_UNKNOWN)", re.I)
 
 
-def imagetools_raw(ref: str) -> bytes:
+class ImageNotFound(Exception):
+    pass
+
+
+class StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Do not forward the registry Bearer token to cross-origin SAS redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            if urllib.parse.urlsplit(req.full_url).netloc != urllib.parse.urlsplit(newurl).netloc:
+                new_req.remove_header("Authorization")
+        return new_req
+
+
+OPENER = urllib.request.build_opener(StripAuthRedirectHandler)
+
+
+def imagetools_raw(ref: str, allow_missing: bool = False) -> bytes:
     proc = subprocess.run(
         ["docker", "buildx", "imagetools", "inspect", "--raw", ref],
         capture_output=True,
     )
     if proc.returncode != 0:
-        raise SystemExit(
-            f"FAIL: imagetools inspect --raw {ref} failed:\n{proc.stderr.decode(errors='replace')}"
-        )
+        err = proc.stderr.decode(errors="replace")
+        if allow_missing and NOT_FOUND.search(err):
+            raise ImageNotFound(ref)
+        raise SystemExit(f"FAIL: imagetools inspect --raw {ref} failed:\n{err}")
     return proc.stdout
 
 
@@ -60,7 +80,7 @@ def registry_token(registry: str, repo: str) -> Optional[str]:
         headers["Authorization"] = f"Basic {basic}"
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with OPENER.open(req, timeout=20) as resp:
             return json.load(resp)["token"]
     except urllib.error.HTTPError as exc:
         if user and token:
@@ -78,7 +98,7 @@ def fetch_config_labels(registry: str, repo: str, config_digest: str, token: Opt
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(f"{registry_scheme(registry)}://{registry}/v2/{repo}/blobs/{config_digest}", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with OPENER.open(req, timeout=20) as resp:
             return (json.load(resp).get("config") or {}).get("Labels") or {}
     except urllib.error.HTTPError as exc:
         raise SystemExit(f"FAIL: fetching config blob {config_digest} returned HTTP {exc.code}")
@@ -174,9 +194,9 @@ def main() -> None:
 
     latest_digest = None
     try:
-        latest_raw = imagetools_raw(f"{args.image}:latest")
+        latest_raw = imagetools_raw(f"{args.image}:latest", allow_missing=True)
         latest_digest = f"sha256:{hashlib.sha256(latest_raw).hexdigest()}"
-    except SystemExit:
+    except ImageNotFound:
         latest_digest = None
     if latest_digest == args.digest:
         raise SystemExit("FAIL: :latest points to the v0.1.0 first-release digest; first release must not move :latest")

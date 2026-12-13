@@ -14,7 +14,9 @@ if [ -z "$REF" ] || [ $# -ne 1 ]; then
 fi
 
 OUT="$(mktemp "${TMPDIR:-/tmp}/faucet-tag-check.XXXXXX")"
-trap 'rm -f "$OUT"' EXIT INT TERM
+trap 'rm -f "$OUT"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if docker buildx imagetools inspect "$REF" >"$OUT" 2>&1; then
   echo "FAIL: remote tag $REF already exists; refusing to overwrite an existing version" >&2
