@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
-"""Post-push verification and evidence capture for the official GHCR release.
+"""Two-phase immutable artifact verification and evidence capture for GHCR.
 
-Verifies that the pushed manifest index digest matches the build output,
-contains both linux/amd64 and linux/arm64 image manifests, resolves the
-release tag to the same digest, and fetches each platform's OCI image config
-blob from the registry to confirm version/revision/source/created labels
-match the locally verified candidate. Never moves or deletes tags.
+Phase ``stage`` (after digest-only push, before the v0.1.0 tag is written):
+  * Verifies the registry index digest equals the build digest.
+  * Requires linux/amd64 and linux/arm64 image manifests.
+  * Fetches each platform's OCI config blob and asserts version/revision/
+    source/created labels match the release coordinates.
+  * Asserts the official release tag (v0.1.0) does NOT exist yet.
+  * Records per-platform manifest, config and layer digests to --evidence-out.
+
+Phase ``publish`` (after promoting the verified digest to v0.1.0):
+  * Asserts v0.1.0 resolves to the exact verified index digest.
+  * Re-verifies the index, platforms and OCI config labels.
+  * If --stage-evidence is given, asserts every platform's manifest_digest,
+    config_digest and layer digests are identical to the pre-promotion stage.
+  * Asserts :latest does not point to the v0.1.0 digest.
 
 Usage:
   GHCR_USER=<user> GHCR_TOKEN=<token> python3 faucet/scripts/verify_ghcr_manifest.py \
-    --image ghcr.io/owner/ckb-faucet --tag v0.1.0 --digest sha256:... \
+    --phase stage --image ghcr.io/owner/ckb-faucet --tag v0.1.0 --digest sha256:... \
     --version v0.1.0 --revision <40-char-sha> --source https://github.com/owner/repo \
-    --evidence-out release-evidence.json
+    --evidence-out stage-evidence.json
 """
 import argparse
 import base64
@@ -28,6 +37,7 @@ import urllib.request
 from typing import Optional
 
 ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 NOT_FOUND = re.compile(r"(: not found|manifest unknown|MANIFEST_UNKNOWN)", re.I)
 
 
@@ -60,6 +70,14 @@ def imagetools_raw(ref: str, allow_missing: bool = False) -> bytes:
             raise ImageNotFound(ref)
         raise SystemExit(f"FAIL: imagetools inspect --raw {ref} failed:\n{err}")
     return proc.stdout
+
+
+def resolve_tag_digest(image: str, tag: str) -> Optional[str]:
+    try:
+        raw = imagetools_raw(f"{image}:{tag}", allow_missing=True)
+        return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+    except ImageNotFound:
+        return None
 
 
 def registry_scheme(registry: str) -> str:
@@ -113,22 +131,24 @@ def check_labels(labels: dict, args) -> None:
     for key, want in expected.items():
         got = labels.get(key)
         if got != want:
-            raise SystemExit(f"FAIL: published {labels} label {key}={got!r} != {want!r}")
+            raise SystemExit(f"FAIL: {args.phase} {labels} label {key}={got!r} != {want!r}")
     created = labels.get("org.opencontainers.image.created", "")
     if not ISO_UTC.match(created):
-        raise SystemExit(f"FAIL: published OCI created label {created!r} is not ISO-8601 UTC")
+        raise SystemExit(f"FAIL: {args.phase} OCI created label {created!r} is not ISO-8601 UTC")
     if not labels.get("org.opencontainers.image.title"):
-        raise SystemExit("FAIL: published OCI title label is missing")
+        raise SystemExit(f"FAIL: {args.phase} OCI title label is missing")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--phase", choices=("stage", "publish"), required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--digest", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--source", required=True)
+    parser.add_argument("--stage-evidence")
     parser.add_argument("--evidence-out", required=True)
     args = parser.parse_args()
 
@@ -137,7 +157,7 @@ def main() -> None:
         raise SystemExit("FAIL: only canonical v0.1.0 release is allowed")
     if not re.match(r"^[0-9a-f]{40}$", args.revision):
         raise SystemExit("FAIL: --revision must be a full 40-char lowercase git SHA")
-    if not re.match(r"^sha256:[0-9a-f]{64}$", args.digest):
+    if not SHA256_RE.match(args.digest):
         raise SystemExit("FAIL: --digest must be a sha256 digest")
     if not args.source.startswith("https://"):
         raise SystemExit("FAIL: --source must be https://")
@@ -145,10 +165,21 @@ def main() -> None:
         raise SystemExit("FAIL: --image must be <registry>/<repo>")
     registry, repo = args.image.split("/", 1)
 
+    if args.phase == "stage":
+        existing = resolve_tag_digest(args.image, args.tag)
+        if existing is not None:
+            raise SystemExit(f"FAIL: official tag {args.image}:{args.tag} already exists ({existing}); refusing to overwrite")
+    else:
+        tag_digest = resolve_tag_digest(args.image, args.tag)
+        if tag_digest is None:
+            raise SystemExit(f"FAIL: official tag {args.image}:{args.tag} does not exist after promotion")
+        if tag_digest != args.digest:
+            raise SystemExit(f"FAIL: tag {args.tag} resolves to {tag_digest}, expected {args.digest}")
+
     raw_index = imagetools_raw(f"{args.image}@{args.digest}")
     got_digest = f"sha256:{hashlib.sha256(raw_index).hexdigest()}"
     if got_digest != args.digest:
-        raise SystemExit(f"FAIL: registry index digest {got_digest} != build digest {args.digest}")
+        raise SystemExit(f"FAIL: registry index digest {got_digest} != expected {args.digest}")
     index = json.loads(raw_index)
     manifests = index.get("manifests") or []
 
@@ -168,7 +199,7 @@ def main() -> None:
 
     missing = [p for p in ("linux/amd64", "linux/arm64") if p not in platforms]
     if missing:
-        raise SystemExit(f"FAIL: published manifest is missing required platforms: {missing}")
+        raise SystemExit(f"FAIL: {args.phase} manifest is missing required platforms: {missing}")
 
     token = registry_token(registry, repo)
     platform_evidence = []
@@ -177,31 +208,44 @@ def main() -> None:
         plat_digest = platforms[key]
         raw_manifest = json.loads(imagetools_raw(f"{args.image}@{plat_digest}"))
         config_digest = (raw_manifest.get("config") or {}).get("digest")
-        if not config_digest:
-            raise SystemExit(f"FAIL: platform manifest {plat_digest} has no config digest")
+        if not config_digest or not SHA256_RE.match(config_digest):
+            raise SystemExit(f"FAIL: platform manifest {plat_digest} has an invalid config digest")
+        layers = [layer["digest"] for layer in (raw_manifest.get("layers") or [])]
         labels = fetch_config_labels(registry, repo, config_digest, token)
         check_labels(labels, args)
         label_sets.append(labels)
-        platform_evidence.append({"platform": key, "manifest_digest": plat_digest, "config_digest": config_digest, "labels": labels})
+        platform_evidence.append({
+            "platform": key,
+            "manifest_digest": plat_digest,
+            "config_digest": config_digest,
+            "layer_digests": layers,
+            "labels": labels,
+        })
 
     if label_sets[0] != label_sets[1]:
-        raise SystemExit("FAIL: OCI labels differ between linux/amd64 and linux/arm64")
+        raise SystemExit(f"FAIL: {args.phase} OCI labels differ between linux/amd64 and linux/arm64")
 
-    tag_raw = imagetools_raw(f"{args.image}:{args.tag}")
-    tag_digest = f"sha256:{hashlib.sha256(tag_raw).hexdigest()}"
-    if tag_digest != args.digest:
-        raise SystemExit(f"FAIL: tag {args.tag} resolves to {tag_digest}, expected {args.digest}")
+    if args.phase == "publish" and args.stage_evidence:
+        stage = json.load(open(args.stage_evidence, encoding="utf-8"))
+        if stage.get("digest") != args.digest or stage.get("revision") != args.revision:
+            raise SystemExit("FAIL: stage evidence digest/revision does not match publish coordinates")
+        stage_plats = {p["platform"]: p for p in stage.get("platforms", [])}
+        for plat in platform_evidence:
+            before = stage_plats.get(plat["platform"])
+            if before is None:
+                raise SystemExit(f"FAIL: platform {plat['platform']} missing from stage evidence")
+            for field in ("manifest_digest", "config_digest", "layer_digests"):
+                if before.get(field) != plat[field]:
+                    raise SystemExit(
+                        f"FAIL: {plat['platform']} {field} changed between stage ({before.get(field)}) and publish ({plat[field]})"
+                    )
 
-    latest_digest = None
-    try:
-        latest_raw = imagetools_raw(f"{args.image}:latest", allow_missing=True)
-        latest_digest = f"sha256:{hashlib.sha256(latest_raw).hexdigest()}"
-    except ImageNotFound:
-        latest_digest = None
+    latest_digest = resolve_tag_digest(args.image, "latest")
     if latest_digest == args.digest:
         raise SystemExit("FAIL: :latest points to the v0.1.0 first-release digest; first release must not move :latest")
 
     evidence = {
+        "phase": args.phase,
         "image": args.image,
         "tag": args.tag,
         "digest": args.digest,
@@ -210,12 +254,14 @@ def main() -> None:
         "source": args.source,
         "platforms": platform_evidence,
         "attestations": attestations,
-        "latest_digest_after_push": latest_digest,
+        "latest_digest": latest_digest,
         "checks": [
             "index_digest_matches_build",
             "linux_amd64_and_linux_arm64_present",
-            "oci_config_labels_match_candidate",
-            "tag_resolves_to_digest",
+            "per_platform_manifest_config_layer_digests_recorded",
+            "oci_config_labels_match_release",
+            ("official_tag_absent_before_promotion" if args.phase == "stage" else "tag_resolves_to_staged_digest"),
+            ("stage_digests_bound_to_publish" if args.phase == "publish" and args.stage_evidence else "stage_evidence_not_supplied"),
             "latest_not_moved_to_v0_1_0",
         ],
         "verified_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -223,7 +269,9 @@ def main() -> None:
     with open(args.evidence_out, "w", encoding="utf-8") as fh:
         json.dump(evidence, fh, indent=2, sort_keys=True)
         fh.write("\n")
-    print(f"PASS: published {evidence['immutable_ref']} verified for linux/amd64 + linux/arm64")
+    print(f"PASS [{args.phase}]: {evidence['immutable_ref']} verified for linux/amd64 + linux/arm64")
+    for plat in platform_evidence:
+        print(f"  {plat['platform']}: manifest={plat['manifest_digest']} config={plat['config_digest']}")
     print(f"Evidence written to {args.evidence_out}")
 
 

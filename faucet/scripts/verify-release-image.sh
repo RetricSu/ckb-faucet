@@ -21,6 +21,7 @@ REVISION=""
 SOURCE=""
 CREATED=""
 STUB_BIN=""
+EXPECTED_REPO_DIGEST=""
 
 cleanup() {
   local code=$?
@@ -49,7 +50,7 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --image|--version|--revision|--source|--created|--stub-bin)
+    --image|--version|--revision|--source|--created|--stub-bin|--expected-repo-digest)
       [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }
       case "$1" in
         --image) IMAGE="$2" ;;
@@ -58,6 +59,7 @@ while [ $# -gt 0 ]; do
         --source) SOURCE="$2" ;;
         --created) CREATED="$2" ;;
         --stub-bin) STUB_BIN="$2" ;;
+        --expected-repo-digest) EXPECTED_REPO_DIGEST="$2" ;;
       esac
       shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -98,6 +100,17 @@ if not labels.get("org.opencontainers.image.title"):
     raise SystemExit("FAIL: OCI label org.opencontainers.image.title is missing")
 print(f"Verified OCI labels: version={ver} revision={rev} source={src} created={created}")
 EOF
+
+if [ -n "$EXPECTED_REPO_DIGEST" ]; then
+  REPO_DIGESTS="$(docker image inspect "$IMAGE" --format '{{json .RepoDigests}}')"
+  python3 - "$REPO_DIGESTS" "$EXPECTED_REPO_DIGEST" <<'EOF'
+import json, sys
+digests = json.loads(sys.argv[1]) or []
+if sys.argv[2] not in digests:
+    raise SystemExit(f"FAIL: local image RepoDigests {digests} does not contain staged {sys.argv[2]}")
+print(f"Bound local image to immutable staged manifest: {sys.argv[2]}")
+EOF
+fi
 
 step "2/4 Verify real-only binary boundary"
 IMG_HELP="$(docker run --rm "$IMAGE" --help)" || fail "image --help failed"

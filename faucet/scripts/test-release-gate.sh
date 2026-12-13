@@ -83,7 +83,15 @@ manifests = {
     "bad-rev": bad_idx_b, bad_idx_d: bad_idx_b,
 }
 blobs = {c1: cb1, c2: cb2, bad_c: bad_cb}
-repos = {"ckb-faucet": manifests, "ckb-faucet-moved": dict(manifests, **{"latest": idx_b, "v0.1.0": idx_b})}
+staged_only = {idx_d: idx_b, m1: b1, m2: b2}
+repos = {
+    "ckb-faucet": manifests,
+    "ckb-faucet-moved": dict(manifests, **{"latest": idx_b, "v0.1.0": idx_b}),
+    "ckb-faucet-promote": dict(staged_only),
+    "ckb-faucet-tampered": {bad_idx_d: bad_idx_b, m1: b1, bad_m: bad_b},
+    "ckb-faucet-runtime-fail": dict(staged_only),
+    "ckb-faucet-existing": dict(manifests, **{"v0.1.0": idx_amd64_b}),
+}
 media = {}
 for repo in repos.values():
     for ref, raw in repo.items():
@@ -92,8 +100,11 @@ for repo in repos.values():
         )
 json.dump({
     "digest": idx_d,
+    "amd64_manifest_digest": m1,
+    "arm64_manifest_digest": m2,
     "bad_rev_digest": bad_idx_d,
     "only_amd64_digest": idx_amd64_d,
+    "existing_digest": idx_amd64_d,
     "repos": {k: {ref: raw.decode() for ref, raw in v.items()} for k, v in repos.items()},
     "blobs": {k: v.decode() for k, v in blobs.items()},
     "media": media,
@@ -131,42 +142,120 @@ class H(BaseHTTPRequestHandler):
                 return
         self.send_response(404); self.send_header("Content-Type", "application/json"); self.end_headers()
         if body: self.wfile.write(b'{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}')
+    def do_PUT(self):
+        parts = self.path.split("?", 1)[0].split("/")
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with open(sys.argv[3], "a") as log:
+            log.write(self.path + "\n")
+        if len(parts) == 5 and parts[1] == "v2" and parts[2] in store["repos"] and parts[3] == "manifests":
+            digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+            store["repos"][parts[2]][parts[4]] = raw.decode()
+            store["repos"][parts[2]][digest] = raw.decode()
+            store["media"][digest[7:]] = self.headers.get("Content-Type", "application/vnd.oci.image.index.v1+json")
+            self.send_response(201); self.send_header("Docker-Content-Digest", digest); self.end_headers(); return
+        self.send_response(404); self.end_headers()
 srv = HTTPServer(("127.0.0.1", 0), H)
 open(sys.argv[2], "w").write(str(srv.server_address[1]))
 srv.serve_forever()
 EOF
-python3 "$TMP/mock_registry.py" "$REGISTRY_JSON" "$TMP/registry.port" &
+python3 "$TMP/mock_registry.py" "$REGISTRY_JSON" "$TMP/registry.port" "$TMP/registry-puts.log" &
 PIDS+=("$!")
 for _ in $(seq 1 40); do [ -s "$TMP/registry.port" ] && break; sleep 0.1; done
 REG_PORT="$(cat "$TMP/registry.port")"
 LOCAL_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet"
 MOVED_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet-moved"
+PROMOTE_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet-promote"
+TAMPERED_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet-tampered"
+EXISTING_IMAGE="127.0.0.1:${REG_PORT}/ckb-faucet-existing"
 DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' "$REGISTRY_JSON")"
 BAD_REV_DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["bad_rev_digest"])' "$REGISTRY_JSON")"
 ONLY_AMD64_DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["only_amd64_digest"])' "$REGISTRY_JSON")"
 REV="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+GOOD_LABELS='{"org.opencontainers.image.title":"Pudge","org.opencontainers.image.version":"v0.1.0","org.opencontainers.image.revision":"'"$REV"'","org.opencontainers.image.source":"https://github.com/RetricSu/ckb-faucet","org.opencontainers.image.created":"2026-12-13T05:00:00Z"}'
 
-step "A. Fail-closed remote tag check + published manifest verification (loopback OCI registry)"
+step "A. Fail-closed remote tag check + staged/publish manifest verification (loopback OCI registry)"
 bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "${LOCAL_IMAGE}:v9.9.9" >/dev/null
 ok "absent remote tag confirmed via real imagetools inspect"
 expect_fail "existing remote version tag rejected" bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "${LOCAL_IMAGE}:v0.1.0"
 
 FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
-  --image "$LOCAL_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
+  --phase publish --image "$LOCAL_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
   --revision "$REV" --source https://github.com/RetricSu/ckb-faucet \
   --evidence-out "$TMP/evidence.json" >/dev/null
-python3 -c 'import json,sys; e=json.load(open(sys.argv[1])); assert [p["platform"] for p in e["platforms"]]==["linux/amd64","linux/arm64"]; assert e["latest_digest_after_push"] is None' "$TMP/evidence.json"
+python3 -c 'import json,sys; e=json.load(open(sys.argv[1])); assert [p["platform"] for p in e["platforms"]]==["linux/amd64","linux/arm64"]; assert e["latest_digest"] is None' "$TMP/evidence.json"
 ok "published manifest passes for amd64+arm64 with matching OCI config labels and untouched :latest"
 
 expect_fail "published manifest with wrong source revision rejected" env FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
-  --image "$LOCAL_IMAGE" --tag bad-rev --digest "$BAD_REV_DIGEST" --version v0.1.0 \
+  --phase publish --image "$LOCAL_IMAGE" --tag bad-rev --digest "$BAD_REV_DIGEST" --version v0.1.0 \
   --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --evidence-out "$TMP/evidence-bad.json"
 expect_fail "published manifest missing linux/arm64 rejected" env FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
-  --image "$LOCAL_IMAGE" --tag only-amd64 --digest "$ONLY_AMD64_DIGEST" --version v0.1.0 \
+  --phase publish --image "$LOCAL_IMAGE" --tag only-amd64 --digest "$ONLY_AMD64_DIGEST" --version v0.1.0 \
   --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --evidence-out "$TMP/evidence-amd64.json"
 expect_fail "published manifest rejected when :latest moved to v0.1.0" env FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
-  --image "$MOVED_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
+  --phase publish --image "$MOVED_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
   --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --evidence-out "$TMP/evidence-moved.json"
+
+step "A2. Immutable stage -> verify -> promote binding (no official tag write on failure)"
+expect_fail "stage phase refuses when official v0.1.0 tag already exists" env FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
+  --phase stage --image "$LOCAL_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
+  --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --evidence-out "$TMP/stage-early.json"
+
+chmod +x "$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh"
+FAUCET_REGISTRY_INSECURE_LOCAL=1 bash "$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh" \
+  --image "$PROMOTE_IMAGE" --tag v0.1.0 --digest "$DIGEST" --revision "$REV" \
+  --source https://github.com/RetricSu/ckb-faucet --short-sha aaaaaaa \
+  --stage-evidence "$TMP/stage-promote.json" --evidence-out "$TMP/publish-promote.json" >/dev/null 2>&1
+python3 - "$TMP/stage-promote.json" "$TMP/publish-promote.json" <<'EOF'
+import json, sys
+s, p = map(lambda f: json.load(open(f)), sys.argv[1:3])
+assert s["digest"] == p["digest"]
+for a, b in zip(s["platforms"], p["platforms"]):
+    for k in ("manifest_digest", "config_digest", "layer_digests"):
+        assert a[k] == b[k], (k, a, b)
+EOF
+ok "promotion binds published v0.1.0 and sha tag to exact staged index/manifest/config digests"
+
+: > "$TMP/registry-puts.log"
+expect_fail "tampered arm64 staged artifact fails pre-check before official tag write" env FAUCET_REGISTRY_INSECURE_LOCAL=1 bash "$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh" \
+  --image "$TAMPERED_IMAGE" --tag v0.1.0 --digest "$BAD_REV_DIGEST" --revision "$REV" \
+  --source https://github.com/RetricSu/ckb-faucet --short-sha aaaaaaa \
+  --stage-evidence "$TMP/stage-tampered.json" --evidence-out "$TMP/publish-tampered.json"
+bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "${TAMPERED_IMAGE}:v0.1.0" >/dev/null
+! grep -q "/v2/ckb-faucet-tampered/manifests/v0.1.0" "$TMP/registry-puts.log" \
+  || { echo "FAIL: official tag was written despite failed pre-check" >&2; exit 1; }
+ok "failed pre-check left official v0.1.0 unwritten (registry PUT log clean)"
+
+expect_fail "promotion refuses to overwrite an already-existing v0.1.0 tag" env FAUCET_REGISTRY_INSECURE_LOCAL=1 bash "$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh" \
+  --image "$EXISTING_IMAGE" --tag v0.1.0 --digest "$DIGEST" --revision "$REV" \
+  --source https://github.com/RetricSu/ckb-faucet --short-sha aaaaaaa \
+  --stage-evidence "$TMP/stage-existing.json" --evidence-out "$TMP/publish-existing.json"
+[ "$(docker buildx imagetools inspect --raw "${EXISTING_IMAGE}:v0.1.0" | shasum -a 256 | awk '{print $1}')" = "${ONLY_AMD64_DIGEST#sha256:}" ] \
+  || { echo "FAIL: pre-existing v0.1.0 tag was modified" >&2; exit 1; }
+ok "existing v0.1.0 tag digest remained untouched on refused promotion"
+
+python3 - "$TMP/stage-promote.json" "$TMP/stage-mismatch.json" <<'EOF'
+import json, sys
+s = json.load(open(sys.argv[1]))
+s["platforms"][1]["config_digest"] = "sha256:" + "0" * 64
+json.dump(s, open(sys.argv[2], "w"))
+EOF
+expect_fail "publish phase rejects per-platform config digest mismatch vs stage evidence" env FAUCET_REGISTRY_INSECURE_LOCAL=1 python3 "$REPO_ROOT/faucet/scripts/verify_ghcr_manifest.py" \
+  --phase publish --image "$PROMOTE_IMAGE" --tag v0.1.0 --digest "$DIGEST" --version v0.1.0 \
+  --revision "$REV" --source https://github.com/RetricSu/ckb-faucet \
+  --stage-evidence "$TMP/stage-mismatch.json" --evidence-out "$TMP/publish-mismatch.json"
+
+# Runtime pre-check failure (bare start exits 0) must abort before promotion.
+expect_fail "runtime pre-check failure aborts before official tag promotion" bash -c "
+  set -e
+  PATH='$TMP/mock-bin:$PATH' MOCK_LABELS_JSON='$GOOD_LABELS' MOCK_BARE_EXIT=0 \
+    bash '$REPO_ROOT/faucet/scripts/verify-release-image.sh' --image img --version v0.1.0 --revision '$REV' \
+      --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z
+  FAUCET_REGISTRY_INSECURE_LOCAL=1 bash '$REPO_ROOT/faucet/scripts/promote-ghcr-release.sh' \
+    --image '127.0.0.1:${REG_PORT}/ckb-faucet-runtime-fail' --tag v0.1.0 --digest '$DIGEST' --revision '$REV' \
+    --source https://github.com/RetricSu/ckb-faucet --stage-evidence '$TMP/stage-rt.json' --evidence-out '$TMP/pub-rt.json'
+"
+bash "$REPO_ROOT/faucet/scripts/check-ghcr-tag-absent.sh" "127.0.0.1:${REG_PORT}/ckb-faucet-runtime-fail:v0.1.0" >/dev/null
+ok "failed runtime pre-check left official v0.1.0 unwritten"
 
 # Cross-origin 307 redirect must strip the registry Authorization header.
 python3 - "$REPO_ROOT/faucet/scripts" <<'EOF'
@@ -207,7 +296,8 @@ case "${1:-}" in
       *) echo "ERROR: failed to authorize: ${MOCK_TAG_MODE}" >&2; exit 1 ;;
     esac ;;
   image)
-    if [ -n "${MOCK_LABELS_JSON:-}" ]; then echo "$MOCK_LABELS_JSON"; else echo '{}'; fi ;;
+    if [[ " $* " == *RepoDigests* ]]; then echo "${MOCK_REPO_DIGESTS:-[]}";
+    elif [ -n "${MOCK_LABELS_JSON:-}" ]; then echo "$MOCK_LABELS_JSON"; else echo '{}'; fi ;;
   network)
     echo "172.17.0.1" ;;
   run)
@@ -322,10 +412,17 @@ git -C "$TMP/repo" reset -q --hard HEAD~1
 git -C "$TMP/repo" push -qf origin main
 
 step "C. Candidate image verification + local push/latest bypass rejection"
-GOOD_LABELS='{"org.opencontainers.image.title":"Pudge","org.opencontainers.image.version":"v0.1.0","org.opencontainers.image.revision":"'"$REV"'","org.opencontainers.image.source":"https://github.com/RetricSu/ckb-faucet","org.opencontainers.image.created":"2026-12-13T05:00:00Z"}'
 env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$GOOD_LABELS" bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" \
   --image img --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z >/dev/null
 ok "candidate image passes OCI + real-only + fail-closed startup checks"
+STAGED_REF="ghcr.io/retricsu/ckb-faucet@sha256:$(printf '1%.0s' $(seq 1 64))"
+env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$GOOD_LABELS" MOCK_REPO_DIGESTS="[\"$STAGED_REF\"]" bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" \
+  --image "$STAGED_REF" --expected-repo-digest "$STAGED_REF" --version v0.1.0 --revision "$REV" \
+  --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z >/dev/null
+ok "candidate runtime check binds to the exact staged manifest digest"
+expect_fail "candidate runtime check rejects unpulled/mismatched repo digest" env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$GOOD_LABELS" MOCK_REPO_DIGESTS='[]' bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" \
+  --image "$STAGED_REF" --expected-repo-digest "$STAGED_REF" --version v0.1.0 --revision "$REV" \
+  --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z
 
 BAD_LABELS="$(echo "$GOOD_LABELS" | sed "s/$REV/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/")"
 expect_fail "candidate image with mismatched revision label rejected" env PATH="$TMP/mock-bin:$PATH" MOCK_LABELS_JSON="$BAD_LABELS" bash "$REPO_ROOT/faucet/scripts/verify-release-image.sh" --image img --version v0.1.0 --revision "$REV" --source https://github.com/RetricSu/ckb-faucet --created 2026-12-13T05:00:00Z
@@ -372,12 +469,19 @@ try:
     assert any("Enforce first-release gate" in n for n in gate_names), gate_names
     publish_steps = jobs["publish"]["steps"]
     names = [s["name"] for s in publish_steps]
-    push_idx = next(i for i, s in enumerate(publish_steps) if s.get("uses", "").startswith("docker/build-push-action"))
-    for required in ("Re-validate release entry", "Confirm remote version tag", "Verify candidate image", "Re-confirm remote version tag"):
-        assert any(required in n for n in names[:push_idx]), f"missing pre-push step: {required}"
-    tags_block = publish_steps[push_idx]["with"]["tags"]
-    assert "latest" not in tags_block.lower(), tags_block
-    assert "v0.1.0" in tags_block
+    def find_idx(sub):
+        return next(i for i, n in enumerate(names) if sub in n)
+    stage_idx = find_idx("Build multi-arch artifact and push by immutable digest only")
+    verify_stage_idx = find_idx("Verify staged immutable multi-arch manifest")
+    runtime_idx = find_idx("Verify runtime of the exact staged")
+    promote_idx = find_idx("Promote verified immutable digest")
+    assert stage_idx < verify_stage_idx < runtime_idx < promote_idx, names
+    build_run = publish_steps[stage_idx]["run"]
+    assert "push-by-digest=true" in build_run, build_run
+    assert "${IMAGE}:v0.1.0" not in build_run and "-t " not in build_run, build_run
+    for required in ("Re-validate release entry", "Confirm official version tag is absent"):
+        assert any(required in n for n in names[:stage_idx]), f"missing pre-stage step: {required}"
+    assert not any(s.get("uses", "").startswith("docker/build-push-action") for s in publish_steps)
 except ImportError:
     assert not re.search(r"^\s+workflow_dispatch:", text, re.M)
     assert '"v0.1.0"' in text and "cancel-in-progress: false" in text

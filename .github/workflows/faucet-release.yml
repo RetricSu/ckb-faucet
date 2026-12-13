@@ -8,8 +8,9 @@ name: faucet-release
 #     faucet/Cargo.toml and merged into main) triggers a release.
 #   * No workflow_dispatch, no faucet-* tags, no :latest tag updates.
 #   * Existing remote tags (or any registry check failure) block the push.
-#   * The single-arch candidate is verified (OCI labels, real-only boundary,
-#     fail-closed + real-mode startup) before the multi-arch manifest is pushed.
+#   * The multi-arch image is pushed by immutable digest ONLY (no release
+#     tag); both platforms' manifest/config/layer digests and runtime checks
+#     are verified against that staged digest before v0.1.0 is promoted.
 # Runbook: docs/pudge-release-ghcr.md
 
 on:
@@ -159,13 +160,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Confirm remote version tag is still absent before building candidate
+      - name: Confirm official version tag is absent before staging artifact
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
         run: bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}:v0.1.0"
 
-      - name: Build single-arch candidate with release coordinates
+      - name: Build loopback Pudge stub for staged artifact verification
+        run: cargo build --locked --features local-mock --manifest-path faucet/Cargo.toml --example pudge_stub
+
+      - name: Build multi-arch artifact and push by immutable digest only (no release tag)
+        id: stage_build
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
@@ -173,88 +178,101 @@ jobs:
           SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
           CREATED: ${{ steps.buildmeta.outputs.created }}
         run: |
+          META_FILE="$(mktemp "${TMPDIR:-/tmp}/faucet-stage-meta.XXXXXX.json")"
+          trap 'rm -f "$META_FILE"' EXIT
+          # push-by-digest=true (docker-container builder) writes no tag:
+          # the official v0.1.0 tag is only created after staged verification.
           docker buildx build \
-            --platform linux/amd64 \
-            --load \
-            -t "${IMAGE}:v0.1.0" \
+            --platform linux/amd64,linux/arm64 \
             --build-arg "FAUCET_VERSION=v0.1.0" \
             --build-arg "FAUCET_REVISION=${REVISION}" \
             --build-arg "FAUCET_CREATED=${CREATED}" \
             --build-arg "FAUCET_SOURCE=${SOURCE_URL}" \
+            --provenance=true \
+            --sbom=true \
             --cache-from type=gha,scope=faucet-release \
+            --cache-to type=gha,mode=max,scope=faucet-release \
+            --output "type=image,name=${IMAGE},push=true,push-by-digest=true" \
+            --metadata-file "$META_FILE" \
             faucet
+          echo "digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$META_FILE")" >> "$GITHUB_OUTPUT"
 
-      - name: Build loopback Pudge stub for pre-push startup verification
-        run: cargo build --locked --features local-mock --manifest-path faucet/Cargo.toml --example pudge_stub
-
-      - name: Verify candidate image (OCI labels, real-only, fail-closed + real startup)
+      - name: Verify staged immutable multi-arch manifest before any official tag write
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
-          REVISION: ${{ github.sha }}
-          SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
-          CREATED: ${{ steps.buildmeta.outputs.created }}
-        run: |
-          bash faucet/scripts/verify-release-image.sh \
-            --image "${IMAGE}:v0.1.0" \
-            --version v0.1.0 \
-            --revision "$REVISION" \
-            --source "$SOURCE_URL" \
-            --created "$CREATED" \
-            --stub-bin faucet/target/debug/examples/pudge_stub
-
-      - name: Re-confirm remote version tag is absent immediately before push
-        shell: bash
-        env:
-          IMAGE: ${{ needs.gate.outputs.image }}
-        run: bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}:v0.1.0"
-
-      - name: Build and push multi-arch release image (no :latest)
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: faucet
-          file: faucet/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          # Explicit version + sha tags only; never latest.
-          tags: |
-            ${{ needs.gate.outputs.image }}:v0.1.0
-            ${{ needs.gate.outputs.image }}:sha-${{ steps.buildmeta.outputs.short_sha }}
-          build-args: |
-            FAUCET_VERSION=v0.1.0
-            FAUCET_REVISION=${{ github.sha }}
-            FAUCET_CREATED=${{ steps.buildmeta.outputs.created }}
-            FAUCET_SOURCE=${{ steps.buildmeta.outputs.source }}
-          cache-from: type=gha,scope=faucet-release
-          cache-to: type=gha,mode=max,scope=faucet-release
-          provenance: true
-          sbom: true
-
-      - name: Verify published manifest, platforms, OCI labels, and capture evidence
-        shell: bash
-        env:
-          IMAGE: ${{ needs.gate.outputs.image }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.stage_build.outputs.digest }}
           REVISION: ${{ github.sha }}
           SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 faucet/scripts/verify_ghcr_manifest.py \
+            --phase stage \
             --image "$IMAGE" \
             --tag v0.1.0 \
             --digest "$DIGEST" \
             --version v0.1.0 \
             --revision "$REVISION" \
             --source "$SOURCE_URL" \
+            --evidence-out stage-evidence.json
+
+      - name: Verify runtime of the exact staged linux/amd64 and linux/arm64 digests
+        shell: bash
+        env:
+          IMAGE: ${{ needs.gate.outputs.image }}
+          REVISION: ${{ github.sha }}
+          SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
+          CREATED: ${{ steps.buildmeta.outputs.created }}
+        run: |
+          AMD64_DIGEST="$(python3 -c 'import json; e=json.load(open("stage-evidence.json")); print([p["manifest_digest"] for p in e["platforms"] if p["platform"]=="linux/amd64"][0])')"
+          ARM64_DIGEST="$(python3 -c 'import json; e=json.load(open("stage-evidence.json")); print([p["manifest_digest"] for p in e["platforms"] if p["platform"]=="linux/arm64"][0])')"
+          AMD64_REF="${IMAGE}@${AMD64_DIGEST}"
+          ARM64_REF="${IMAGE}@${ARM64_DIGEST}"
+          # Pull the exact staged linux/amd64 manifest (no rebuild) and run
+          # full OCI + real-only + fail-closed + loopback real-mode smoke.
+          docker pull --platform linux/amd64 "$AMD64_REF"
+          bash faucet/scripts/verify-release-image.sh \
+            --image "$AMD64_REF" \
+            --expected-repo-digest "$AMD64_REF" \
+            --version v0.1.0 \
+            --revision "$REVISION" \
+            --source "$SOURCE_URL" \
+            --created "$CREATED" \
+            --stub-bin faucet/target/debug/examples/pudge_stub
+          # Verify the exact staged linux/arm64 binary executes under QEMU.
+          ARM_HELP="$(docker run --rm --platform linux/arm64 "$ARM64_REF" --help)"
+          echo "$ARM_HELP" | grep -qi "real Pudge" || { echo "::error::arm64 --help missing real Pudge"; exit 1; }
+          if echo "$ARM_HELP" | grep -qi "mock"; then echo "::error::arm64 --help exposes mock options"; exit 1; fi
+
+      - name: Promote verified immutable digest to v0.1.0 and bind publish digests
+        shell: bash
+        env:
+          IMAGE: ${{ needs.gate.outputs.image }}
+          DIGEST: ${{ steps.stage_build.outputs.digest }}
+          REVISION: ${{ github.sha }}
+          SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
+          SHORT_SHA: ${{ steps.buildmeta.outputs.short_sha }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash faucet/scripts/promote-ghcr-release.sh \
+            --image "$IMAGE" \
+            --tag v0.1.0 \
+            --digest "$DIGEST" \
+            --revision "$REVISION" \
+            --source "$SOURCE_URL" \
+            --short-sha "$SHORT_SHA" \
+            --stage-evidence stage-evidence.json \
             --evidence-out release-evidence.json
 
       - name: Upload release artifact evidence
         uses: actions/upload-artifact@v4
         with:
           name: pudge-v0.1.0-release-evidence
-          path: release-evidence.json
+          path: |
+            stage-evidence.json
+            release-evidence.json
           if-no-files-found: error
           retention-days: 90
 
@@ -262,7 +280,7 @@ jobs:
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.stage_build.outputs.digest }}
           REVISION: ${{ github.sha }}
           SHORT_SHA: ${{ steps.buildmeta.outputs.short_sha }}
         run: |

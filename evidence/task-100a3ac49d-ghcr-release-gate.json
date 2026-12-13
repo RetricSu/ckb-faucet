@@ -2,19 +2,15 @@
   "task": "task_100a3ac49d GHCR 首发门禁：发布前验证镜像并固定 v0.1.0",
   "date": "2026-12-13",
   "base_commit": "7d362817904a93a24246ccaaa7722163a8e32b69",
-  "reviewed_commits": [
-    "c9596bbf678ccb293541add841cb2d5b92f0760c",
-    "1a34c0d5b794884284c0899329329b7783d1dacd"
-  ],
   "scope": "Local delivery of the private GHCR v0.1.0 first-release gate. No git push to main, no git tag creation, no remote image upload, no GitHub Release, no package visibility change, no deployment/cutover, no wallet/asset operation, no Context verification or mutation.",
   "gate_invariants": {
     "release_entry": "Only push of canonical annotated tag v0.1.0 triggers .github/workflows/faucet-release.yml (on.push.tags == ['v0.1.0'], github.ref_type == tag, EVENT_NAME == push). workflow_dispatch, faucet-v0.1.0, prereleases and other tags are rejected.",
     "cargo_and_source": "verify-release-gate.sh checks faucet/Cargo.toml version == 0.1.0 via cargo metadata --offline --no-deps, clean working tree, annotated tag v0.1.0, HEAD == v0.1.0^{commit} == github.sha, and git merge-base --is-ancestor origin/main.",
     "no_local_or_manual_bypass": "publish-ghcr.sh rejects --push, --force-retag and --no-latest with exit code 2; local mode only builds and verifies single-arch images.",
-    "no_latest": "Neither local build nor CI push tags or updates :latest; post-push verification fails if :latest resolves to the v0.1.0 digest.",
-    "remote_tag_uniqueness": "check-ghcr-tag-absent.sh allows push only on explicit not found / manifest unknown from docker buildx imagetools inspect; existing tags and 401/403/timeout/network errors fail closed. Checked in gate job, before candidate build, and immediately before multi-arch push. Concurrency group faucet-release-${{ github.ref }} with cancel-in-progress: false serializes runs.",
-    "pre_push_artifact_verification": "publish job builds single-arch linux/amd64 candidate with the exact release build-args, then runs verify-release-image.sh (OCI version/revision/source/created/title labels, real-only --help without mock, bare start and missing-secret fail-closed exit != 0, and loopback pudge_stub real-mode startup /healthz + /api/config) before any remote push.",
-    "post_push_artifact_evidence": "verify_ghcr_manifest.py verifies registry index sha256 == build digest, linux/amd64 + linux/arm64 manifests present, per-platform OCI config labels (fetched with cross-origin redirect auth stripping) identical to the verified candidate, tag resolves to digest, and :latest not moved; writes release-evidence.json uploaded as a 90-day Actions artifact."
+    "no_latest": "Neither local build nor CI push creates or updates :latest; both stage and publish phases fail if :latest resolves to the v0.1.0 digest.",
+    "remote_tag_uniqueness": "check-ghcr-tag-absent.sh allows push/promotion only on explicit not found / manifest unknown; existing tags and 401/403/timeout/network errors fail closed. Checked in gate job, before staging, in stage phase, and right before promotion. Concurrency group faucet-release-${{ github.ref }} with cancel-in-progress: false serializes runs.",
+    "immutable_artifact_identity": "Two-phase publish eliminates rebuild drift: (1) build linux/amd64+linux/arm64 once and push by digest only (--output type=image,name=<image>,push=true,push-by-digest=true, no release tag); (2) verify_ghcr_manifest.py --phase stage records per-platform manifest/config/layer digests + OCI labels and asserts v0.1.0 is absent; (3) pull the exact staged linux/amd64 manifest digest and run verify-release-image.sh --expected-repo-digest (asserts RepoDigests binding, OCI labels, real-only, fail-closed startup, loopback real-mode smoke), plus QEMU arm64 --help check on the staged arm64 manifest digest; (4) promote-ghcr-release.sh re-verifies stage evidence and tag absence, then uses docker buildx imagetools create to tag the exact verified digest as v0.1.0 and sha-<short> without rebuilding; (5) --phase publish asserts v0.1.0 resolves to the verified digest and every platform's manifest/config/layer digests match the stage evidence.",
+    "evidence_upload": "stage-evidence.json and release-evidence.json are uploaded as a 90-day GitHub Actions artifact."
   },
   "review_convergence": {
     "round_1_sentinel": {
@@ -26,36 +22,40 @@
         "GNU stat -f '%Lp' returned literal %Lp on Linux -> branch on uname -s (BSD stat -f vs GNU stat -c '%a').",
         "Stub bound to docker0 gateway on Linux but probed 127.0.0.1 -> probe PROBE_HOST (gateway IP or 127.0.0.1 fallback).",
         "Container USER 10001 could not read host uid 0600 bind-mounted synthetic key on native Linux -> run smoke container with --user $(id -u):$(id -g).",
-        "Medium: strip Authorization on cross-origin registry blob redirects; only treat explicit not-found as absent for :latest check.",
-        "Low: removed unused buildmeta image output, passed FAUCET_GHCR_IMAGE explicitly, installed Rust before gate re-check in publish, made INT/TERM traps exit non-zero."
+        "Medium: strip Authorization on cross-origin registry blob redirects; only treat explicit not-found as absent for :latest check."
       ]
     },
     "round_2_sentinel": {
       "commit": "1a34c0d5b794884284c0899329329b7783d1dacd",
       "verdict": "Approve",
-      "notes": "All 4 blockers (B1-B4) and 2 medium items (M1-M2) verified fixed; no new blockers or medium issues. Optional info items (split INT/TERM trap in verify-release-image.sh and cross-origin 307 redirect synthetic test) were also completed in the final cleanup commit."
+      "notes": "All 4 blockers (B1-B4) and 2 medium items (M1-M2) verified fixed."
+    },
+    "manager_intervention_immutable_artifact": {
+      "concern": "Pre-push verification tested a separately built single-arch local candidate while CI rebuilt and pushed amd64/arm64; identical build args/labels do not prove the verified image is the published artifact.",
+      "resolution": "Replaced rebuild-then-push with digest-only staging of the multi-arch artifact, pre-promotion verification of the exact staged index/manifest/config/layer digests and pulled-artifact runtime checks, and tag promotion via imagetools create bound by stage-vs-publish per-platform digest comparison. Added regression tests asserting no official tag write on tampered artifact, runtime pre-check failure, existing tag, or publish-stage digest mismatch.",
+      "round_3_sentinel": "pending"
     }
   },
   "verification_results": {
-    "acceptance_check": "cargo test --offline --locked --manifest-path faucet/Cargo.toml -> PASS (60 tests across unit/integration/doc targets)",
+    "acceptance_check": "cargo test --offline --locked --manifest-path faucet/Cargo.toml -> PASS (60 tests)",
     "local_mock_tests": "cargo test --offline --locked --features local-mock --manifest-path faucet/Cargo.toml -> PASS (70 tests)",
-    "synthetic_gate_suite": "bash faucet/scripts/test-release-gate.sh -> PASS 30/30 (loopback mock OCI registry exercised with real docker buildx imagetools; success path, cargo/git/entry failures, existing remote tag, 401/403/timeout fail-closed, cross-origin 307 auth strip, no latest/local-push/manual bypass, Linux-equivalent GNU stat + docker0 gateway + uid:gid smoke path, published manifest amd64+arm64/label/digest checks)",
+    "synthetic_gate_suite": "bash faucet/scripts/test-release-gate.sh -> PASS 41/41 (includes real imagetools create promotion against loopback mock OCI registry, per-platform manifest/config/layer digest binding, clean registry PUT log and 404 on v0.1.0 after tampered artifact or runtime pre-check failure, unchanged digest on existing v0.1.0, publish-stage digest mismatch rejection, RepoDigests binding, Linux-equivalent smoke, cross-origin 307 auth strip)",
     "real_local_candidate_build": {
-      "command": "bash faucet/scripts/publish-ghcr.sh --version v0.1.0 (clean worktree at 7d36281 and c9596bb; and --allow-dirty at 1a34c0d)",
+      "command": "bash faucet/scripts/publish-ghcr.sh --version v0.1.0",
       "host": "macOS arm64 / Docker Desktop 29.2.0",
-      "result": "PASS: built ghcr.io/retricsu/ckb-faucet:v0.1.0 (no remote push), OCI labels verified, real-only --help verified, bare_exit=1 missing_secret_exit=1, loopback real-mode startup /healthz={'status':'ok'} /api/config mode=pudge-real network=ckb_testnet",
-      "local_latest_untouched": "ghcr.io/retricsu/ckb-faucet:latest remained image sha256:a375a717913d5a38529753fe03de5f6c7c4fbc74176386d617ac36c9e67fc7ca (created 2026-12-12T14:49:09Z from prior task)"
+      "result": "PASS: built ghcr.io/retricsu/ckb-faucet:v0.1.0 (no remote push), OCI labels verified, real-only --help verified, bare_exit=1 missing_secret_exit=1, loopback real-mode startup /healthz={'status':'ok'} /api/config mode=pudge-real network=ckb_testnet; local :latest untouched",
+      "note": "docker-container builder for push-by-digest=true could not be pulled locally because Docker Hub TLS handshakes time out in this environment; push-by-digest staging runs on docker/setup-buildx-action@v3's docker-container builder in CI and imagetools create promotion was verified locally against the loopback OCI registry."
     },
     "secret_scan": "git diff base..HEAD scanned for GitHub tokens, PEM blocks and 64-hex private keys -> 0 hits"
   },
   "unverified_items": [
-    "GitHub Actions ubuntu-latest cloud execution of faucet-release.yml (requires pushing tag v0.1.0, forbidden in this task); Linux smoke fixes verified via macOS real Docker build plus simulated-Linux mock test, not on a native Linux runner.",
-    "Real GHCR authenticated tag-absence check and post-push multi-arch manifest/config verification (gh token lacks read:packages/write:packages and remote push is forbidden).",
+    "GitHub Actions ubuntu-latest cloud execution of faucet-release.yml (requires pushing tag v0.1.0, forbidden in this task): specifically docker-container push-by-digest=true against private GHCR, QEMU arm64 --help check, and imagetools create promotion on GHCR.",
+    "Real GHCR authenticated tag-absence check and post-promotion multi-arch manifest/config verification (gh token lacks read:packages/write:packages and remote push is forbidden).",
     "Full 8-step verify-container-dual-asset.sh was not re-run in this task (prior task_e7e85e3501 passed it; faucet application code and Cargo manifests were unchanged)."
   ],
   "remaining_risks": [
-    "GHCR Packages does not provide native registry-side tag immutability for this repo; a maintainer holding a write:packages PAT could bypass Actions and overwrite tags manually. Mitigation: keep PATs out of local scripts and restrict package admin access.",
-    "GitHub Actions concurrency queues one running plus one pending run per ref; a superseded pending run is harmless because the running release publishes v0.1.0 and subsequent runs fail closed on the existing tag.",
+    "GHCR Packages does not provide native registry-side tag immutability; a maintainer holding a write:packages PAT could bypass Actions and overwrite tags manually. Mitigation: keep PATs out of local scripts and restrict package admin access.",
+    "If stage verification or runtime pre-check fails after the digest-only push, an untagged manifest/blobs remain on GHCR under the package digest (no v0.1.0 tag is written); cleanup of orphaned untagged manifests requires package admin action.",
     "First-time GHCR package visibility defaults to Private on this private repo; deploy host needs read:packages login or explicit visibility change in the follow-up execution task."
   ]
 }
