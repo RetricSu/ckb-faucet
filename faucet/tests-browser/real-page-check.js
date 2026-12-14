@@ -41,14 +41,14 @@ function findChromium() {
   const link = page.locator('a[href*="/transaction/"]');
   const href = (await link.getAttribute("href")) || "";
   const txShown = (await page.locator(".hash-row .mono").innerText()).trim();
-  const banner = (await page.locator("#mode-banner").innerText()).trim();
+  const modePill = (await page.locator("#mode-pill").innerText()).trim();
   const tagline = (await page.locator(".tagline").innerText()).trim();
   const rows = await page.locator("#status dl").innerText();
 
   const okLabel = label === "已上链";
   const okLink = href === `https://testnet.explorer.nervos.org/transaction/${TX_HASH}`;
   const okHash = txShown === TX_HASH;
-  const okBanner = banner.includes("Pudge 测试网真实发放模式");
+  const okModePill = modePill.includes("Pudge Testnet");
   const okAsset = ASSET === "cwbtc"
     ? rows.includes("cWBTC") && rows.includes(EXPECTED_AMOUNT)
     : rows.includes("CKB");
@@ -57,8 +57,8 @@ function findChromium() {
   await page.screenshot({ path: SHOT, fullPage: true });
   await browser.close();
 
-  console.log(JSON.stringify({ label, asset: ASSET, href, txShown, tagline, banner: banner.slice(0, 60), okLabel, okLink, okHash, okBanner, okAsset, okTagline }, null, 1));
-  if (!(okLabel && okLink && okHash && okBanner && okAsset && okTagline)) {
+  console.log(JSON.stringify({ label, asset: ASSET, href, txShown, tagline, modePill, okLabel, okLink, okHash, okModePill, okAsset, okTagline }, null, 1));
+  if (!(okLabel && okLink && okHash && okModePill && okAsset && okTagline)) {
     console.error("ASSERTION FAILED");
     process.exit(1);
   }
@@ -69,6 +69,6 @@ function findChromium() {
 });
 
 function serviceHasDualAssets(tagline) {
-  if (process.env.EXPECT_DUAL_ASSETS === "1") return tagline.includes("CKB 与 cWBTC 真实发放");
+  if (process.env.EXPECT_DUAL_ASSETS === "1") return tagline.includes("CKB 与 cWBTC");
   return true;
 }

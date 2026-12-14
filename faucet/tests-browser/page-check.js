@@ -265,8 +265,9 @@ const ok = (name, cond, extra = "") => {
     ok(`long Pudge address visible @${width}`, addrText === LONG_ADDR && (await addrLoc.isVisible()) && addrUnclipped);
     ok(`full tx hash visible @${width}`, hashText === FULL_TX_HASH && (await hashLoc.isVisible()) && hashUnclipped);
 
-    // 键盘焦点可见：全新加载后用 Tab 顺序遍历资产 Tab、地址、金额、提交、复制与浏览器链接
-    const expectedFocus = ["tab-ckb", "address", "amount", "submit", "copy", "区块浏览器"];
+    // 键盘焦点可见：从资产 Tab 开始用 Tab 顺序遍历表单、复制与浏览器链接
+    await narrowPage.locator("#tab-ckb").focus();
+    const expectedFocus = ["address", "paste-btn", "amount", "查看规则", "submit", "copy", "区块浏览器 ↗"];
     const focusIssues = [];
     const focusSeen = [];
     for (let step = 0; step < expectedFocus.length; step++) {
