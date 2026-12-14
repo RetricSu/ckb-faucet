@@ -179,9 +179,11 @@ jobs:
           REPO_SLUG: ${{ github.repository }}
           SERVER_URL: ${{ github.server_url }}
         run: |
-          echo "source=${SERVER_URL}/${REPO_SLUG}" >> "$GITHUB_OUTPUT"
-          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+          {
+            echo "source=${SERVER_URL}/${REPO_SLUG}"
+            echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "short_sha=$(git rev-parse --short=7 HEAD)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU (multi-arch emulation)
         uses: docker/setup-qemu-action@v3
@@ -195,33 +197,24 @@ jobs:
       - name: Build loopback Pudge stub for staged artifact verification
         run: cargo build --locked --features local-mock --manifest-path faucet/Cargo.toml --example pudge_stub
 
+      # The official version tag is only created after staged verification.
       - name: Build multi-arch artifact and push by immutable digest only (no release tag)
         id: stage_build
-        shell: bash
-        env:
-          IMAGE: ${{ needs.gate.outputs.image }}
-          REVISION: ${{ github.sha }}
-          SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
-          CREATED: ${{ steps.buildmeta.outputs.created }}
-        run: |
-          META_FILE="$(mktemp "${TMPDIR:-/tmp}/faucet-stage-meta.XXXXXX.json")"
-          trap 'rm -f "$META_FILE"' EXIT
-          # push-by-digest=true (docker-container builder) writes no tag:
-          # the official v0.1.1 tag is only created after staged verification.
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            --build-arg "FAUCET_VERSION=v0.1.1" \
-            --build-arg "FAUCET_REVISION=${REVISION}" \
-            --build-arg "FAUCET_CREATED=${CREATED}" \
-            --build-arg "FAUCET_SOURCE=${SOURCE_URL}" \
-            --provenance=true \
-            --sbom=true \
-            --cache-from type=gha,scope=faucet-release \
-            --cache-to type=gha,mode=max,scope=faucet-release \
-            --output "type=image,name=${IMAGE},push=true,push-by-digest=true" \
-            --metadata-file "$META_FILE" \
-            faucet
-          echo "digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$META_FILE")" >> "$GITHUB_OUTPUT"
+        uses: docker/build-push-action@v6
+        with:
+          context: faucet
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            FAUCET_VERSION=v0.1.1
+            FAUCET_REVISION=${{ github.sha }}
+            FAUCET_CREATED=${{ steps.buildmeta.outputs.created }}
+            FAUCET_SOURCE=${{ steps.buildmeta.outputs.source }}
+          provenance: true
+          sbom: true
+          cache-from: |
+            type=gha,scope=faucet-release-amd64
+            type=gha,scope=faucet-release-arm64
+          outputs: type=image,name=${{ needs.gate.outputs.image }},push=true,push-by-digest=true
 
       - name: Verify staged immutable multi-arch manifest before any official tag write
         shell: bash
