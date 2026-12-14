@@ -1,6 +1,6 @@
 # 开发、模拟与离线测试指南（非正式运行入口）
 
-本文档收纳本地模拟发送器、模拟库存、loopback stub、浏览器回归、补仓演练与吞吐压测的复跑入口。**正式部署请走根目录 [README.md](../README.md) 与 [faucet/README.md](../faucet/README.md)**，不要从本文档启动正式服务。
+本文档收纳本地模拟发送器、模拟库存、loopback stub、浏览器回归、补仓演练与吞吐压测的复跑入口。本地页面预览见[原生启动说明](../README.md#2-本地开发原生启动)，部署见 [GHCR 运维手册](../faucet/README.md)。
 
 ## 1. 测试专用边界：`local-mock` feature
 
@@ -13,7 +13,7 @@
 - CLI `--mock-seed` / `--mock-ckb-inputs` / `--mock-cwbtc-inputs` / `--sender-confirm-ms` 与对应 `FAUCET_MOCK_*` / `FAUCET_SENDER_CONFIRM_MS` 环境变量。
 - `examples/pudge_stub.rs`：loopback JSON-RPC + 索引器 stub，以及 mock 专用集成测试 `tests/sender.rs` 与 `tests/concurrency.rs` 中的双发送器用例。
 
-在 `local-mock` 构建中，不传 `--real-ckb` / `FAUCET_REAL_CKB=true` 时默认启动本地模拟发送器；在默认（正式）构建中，这些参数与环境变量会被明确拒绝，且正式 `--help` 与页面不展示任何 mock 入口或默认文案。
+启用 `local-mock` 后，默认以模拟模式运行；`--real-ckb` 或 `FAUCET_REAL_CKB=true` 可在该构建中选用实模式。默认构建始终使用实模式，并拒绝模拟专用参数与环境变量。
 
 ## 2. 离线 Rust 测试
 
@@ -33,7 +33,7 @@ cargo test --offline --locked --test startup       # 正式二进制缺配置拒
 
 ## 3. 浏览器回归（无头 Chromium）
 
-前置：`cd faucet/tests-browser && npm ci`（需要本机已有 Chromium/Chrome，自动探测 `~/Library/Caches/ms-playwright` 或系统 Chrome；详见 [faucet/tests-browser/README.md](../faucet/tests-browser/README.md)）。
+前置：从仓库根目录执行 `cd faucet/tests-browser && npm ci`（需要本机已有 Chromium/Chrome，自动探测 `~/Library/Caches/ms-playwright` 或系统 Chrome；详见 [faucet/tests-browser/README.md](../faucet/tests-browser/README.md)）。
 
 ```sh
 # 正式实模式浏览器回归（推荐）：默认 real-only faucet + loopback pudge_stub + 合成 0600 密钥
@@ -70,15 +70,22 @@ bash faucet/scripts/verify-inventory-replenishment.sh [--evidence-out PATH]
 
 使用默认 real-only `faucet` 二进制 + `pudge_stub`（`--no-auto-confirm` / `indexer_lag`）+ 只读 `inventory_snapshot` CLI，在临时 SQLite 上复跑：首批耗尽在途 → 第二波排队与索引滞后不复用输入 → 同热钱包补仓 → 恢复发放 → 重启零重复广播。字段与值班步骤见 [inventory-and-manual-replenishment.md](inventory-and-manual-replenishment.md) 与 [dual-asset-replenishment-runbook.md](dual-asset-replenishment-runbook.md)。
 
-## 6. 本地模拟快速启动与吞吐压测
+## 6. 模拟启动与吞吐压测
+
+真实 Pudge 联调见根目录 README 的[原生启动说明](../README.md#2-本地开发原生启动)。需要离线开发时，使用独立的模拟数据库和另一个端口。请在未加载部署环境变量的终端从仓库根目录运行：
 
 ```sh
-cd faucet
-# 仅用于本地页面/接口联调的模拟服务（--features local-mock 必需）
-cargo run --features local-mock -- --db /tmp/faucet-mock.db --addr 127.0.0.1:3000
+faucet_mock_dir="$(mktemp -d)"
+cargo run --locked --manifest-path faucet/Cargo.toml --features local-mock --bin faucet -- \
+  --db "$faucet_mock_dir/faucet.db" --addr 127.0.0.1:3001
+```
 
-# 吞吐与多实例并发基准（脚本会显式以 --features local-mock 构建 release 二进制与 stub）
-bash faucet/scripts/bench-throughput.sh --evidence-out ../evidence/rerun-local.json
+打开 `http://127.0.0.1:3001/` 查看模拟页面，右上角显示「本地模拟」，`/api/config` 返回 `mode=mock`。若端口已占用，请换一个空闲端口。上面的 `npm run check:real` 使用正式构建、合成密钥与本机 stub。这个回归的页面也显示「Pudge 实模式」，交易确认由 stub 返回。核对实际链上连接时，检查服务的 RPC / 索引器配置并使用[原生实模式启动步骤](../README.md#2-本地开发原生启动)。
+
+从仓库根目录运行吞吐与多实例并发基准：
+
+```sh
+bash faucet/scripts/bench-throughput.sh --evidence-out evidence/rerun-local.json
 ```
 
 压测覆盖回环 HTTP 25/100/200 并发（mock 单实例与双接单）、loopback stub 下的实模式组批广播、双接单+单发送器与双发送器争用边界，详见 [pudge-concurrency-throughput-benchmark.md](pudge-concurrency-throughput-benchmark.md)。
