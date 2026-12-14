@@ -626,7 +626,7 @@ except ImportError:
 else:
     print("Workflow static invariants OK")
 EOF
-ok "workflow enforces tag-only v0.1.1, least-privilege per-job packages permissions, remote tag-object fetch + --tag-ref, no workflow_dispatch/latest, gate+verify before push"
+ok "workflow static checks completed (full YAML assertions require PyYAML)"
 
 echo
 echo "ALL $PASS_COUNT synthetic release-gate checks PASSED"
