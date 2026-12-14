@@ -10,7 +10,7 @@
 <header class="topbar">
   <div class="topbar-inner">
     <div class="topbar-left">
-      <a class="brand" href="/" aria-label="Nervos Faucet 首页">
+      <a class="brand" href="/" aria-label="Nervos Faucet 首页" data-i18n-aria="brand.aria">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" focusable="false">
             <path d="M4 19V5l7.2 7.2V5H14v14l-7.2-7.2V19H4Z" fill="currentColor"/>
@@ -28,26 +28,35 @@
       </span>
     </div>
 
-    <nav class="topbar-nav" aria-label="外部资源">
-      <a class="nav-link" href="https://docs.nervos.org/" target="_blank" rel="noopener">开发文档</a>
-      <a class="nav-link" id="nav-explorer" href="https://testnet.explorer.nervos.org" target="_blank" rel="noopener">区块浏览器<span class="ext-arrow" aria-hidden="true">↗</span></a>
+    <nav class="topbar-nav" aria-label="外部资源" data-i18n-aria="nav.aria">
+      <a class="nav-link" href="https://docs.nervos.org/" target="_blank" rel="noopener" data-i18n="nav.docs">开发文档</a>
+      <a class="nav-link" id="nav-explorer" href="https://testnet.explorer.nervos.org" target="_blank" rel="noopener"><span data-i18n="nav.explorer">区块浏览器</span><span class="ext-arrow" aria-hidden="true">↗</span></a>
       <a class="nav-link nav-icon" href="https://github.com/nervosnetwork/ckb" target="_blank" rel="noopener" aria-label="GitHub">
         <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true">
           <path fill-rule="evenodd" clip-rule="evenodd" d="M10 1.667a8.333 8.333 0 0 0-2.634 16.24c.417.077.567-.18.567-.4 0-.198-.008-.855-.011-1.552-2.317.503-2.805-.983-2.805-.983-.379-.962-.925-1.218-.925-1.218-.756-.517.057-.507.057-.507.836.059 1.276.858 1.276.858.743 1.273 1.949.905 2.424.692.075-.538.29-.906.529-1.114-1.85-.21-3.794-.925-3.794-4.117 0-.91.325-1.653.858-2.236-.086-.21-.372-1.058.081-2.205 0 0 .7-.224 2.292.854a7.98 7.98 0 0 1 4.174 0c1.591-1.078 2.29-.854 2.29-.854.455 1.147.169 1.995.083 2.205.534.583.857 1.326.857 2.236 0 3.2-1.948 3.904-3.803 4.11.298.257.565.764.565 1.54 0 1.112-.01 2.008-.01 2.281 0 .222.15.481.572.4A8.334 8.334 0 0 0 10 1.667Z"/>
         </svg>
       </a>
+      <span class="nav-sep" aria-hidden="true"></span>
+      <div class="lang-switch" role="group" aria-label="切换语言" data-i18n-aria="lang.aria">
+        <button type="button" class="lang-btn is-active" data-lang="zh" aria-pressed="true">中文</button>
+        <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+      </div>
     </nav>
 
     <details class="mobile-nav">
-      <summary class="mobile-nav-btn" aria-label="打开导航菜单">
+      <summary class="mobile-nav-btn" aria-label="打开导航菜单" data-i18n-aria="nav.mobileAria">
         <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
           <path d="M3.5 6h13M3.5 10h13M3.5 14h13"/>
         </svg>
       </summary>
       <div class="mobile-nav-panel">
-        <a href="https://docs.nervos.org/" target="_blank" rel="noopener">开发文档 ↗</a>
-        <a id="mobile-nav-explorer" href="https://testnet.explorer.nervos.org" target="_blank" rel="noopener">区块浏览器 ↗</a>
+        <a href="https://docs.nervos.org/" target="_blank" rel="noopener" data-i18n="nav.mobileDocs">开发文档 ↗</a>
+        <a id="mobile-nav-explorer" href="https://testnet.explorer.nervos.org" target="_blank" rel="noopener" data-i18n="nav.mobileExplorer">区块浏览器 ↗</a>
         <a href="https://github.com/nervosnetwork/ckb" target="_blank" rel="noopener">GitHub ↗</a>
+        <div class="mobile-lang-row" role="group" aria-label="切换语言" data-i18n-aria="lang.aria">
+          <button type="button" class="lang-btn is-active" data-lang="zh" aria-pressed="true">中文</button>
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+        </div>
       </div>
     </details>
   </div>
@@ -55,20 +64,20 @@
 
 <div class="mode-banner" id="mode-banner" role="note" hidden>
   <div class="mode-banner-inner">
-    <span class="mode-banner-text" id="mode-banner-text">正在读取服务配置…</span>
-    <button type="button" class="banner-retry" id="config-retry" hidden>重试</button>
+    <span class="mode-banner-text" id="mode-banner-text" data-i18n="banner.loading">正在读取服务配置…</span>
+    <button type="button" class="banner-retry" id="config-retry" data-i18n="banner.retry" hidden>重试</button>
   </div>
 </div>
 
 <main class="page">
   <header class="masthead">
-    <h1>CKB 测试网水龙头</h1>
+    <h1 data-i18n="masthead.title">CKB 测试网水龙头</h1>
     <p class="tagline">为 Pudge 测试网地址发放 CKB 与 cWBTC，通常 1 分钟内确认上链。</p>
   </header>
 
   <div class="workbench">
-    <section class="claim-card" aria-label="领取资产">
-      <div class="section-label" id="asset-label">选择资产</div>
+    <section class="claim-card" aria-label="领取资产" data-i18n-aria="claim.sectionAria">
+      <div class="section-label" id="asset-label" data-i18n="claim.selectAsset">选择资产</div>
       <div class="tabs" role="tablist" aria-labelledby="asset-label">
         <button type="button" role="tab" id="tab-ckb" data-asset="ckb"
                 aria-selected="true" aria-controls="claim-panel">
@@ -80,7 +89,7 @@
           </span>
           <span class="tab-copy">
             <span class="tab-name">CKB</span>
-            <span class="tab-sub">原生代币</span>
+            <span class="tab-sub" data-i18n="tab.ckbSub">原生代币</span>
           </span>
         </button>
         <button type="button" role="tab" id="tab-cwbtc" data-asset="cwbtc"
@@ -93,9 +102,9 @@
           </span>
           <span class="tab-copy">
             <span class="tab-name">cWBTC</span>
-            <span class="tab-sub">跨链 BTC 资产</span>
+            <span class="tab-sub" data-i18n="tab.cwbtcSub">跨链 BTC 资产</span>
           </span>
-          <span class="tab-badge" id="cwbtc-disabled-badge" hidden>暂未开放</span>
+          <span class="tab-badge" id="cwbtc-disabled-badge" data-i18n="tab.unavailable" hidden>暂未开放</span>
         </button>
       </div>
 
@@ -103,19 +112,19 @@
         <form id="claim-form" novalidate>
           <div class="field">
             <div class="field-head">
-              <label for="address">收款地址</label>
-              <span class="field-tag">Pudge 测试网</span>
+              <label for="address" data-i18n="form.addressLabel">收款地址</label>
+              <span class="field-tag" data-i18n="form.addressTag">Pudge 测试网</span>
             </div>
             <div class="input-wrap">
               <input id="address" name="address" type="text" autocomplete="off"
                      spellcheck="false" placeholder="ckt1…" aria-describedby="address-feedback">
-              <button type="button" class="paste-btn" id="paste-btn" hidden>粘贴</button>
+              <button type="button" class="paste-btn" id="paste-btn" data-i18n="form.paste" hidden>粘贴</button>
             </div>
             <p class="field-feedback" id="address-feedback" aria-live="polite" hidden></p>
           </div>
 
           <fieldset class="field">
-            <legend>领取数量</legend>
+            <legend data-i18n="form.amountLegend">领取数量</legend>
             <div id="amount-ckb" class="amounts">
               <div class="amount-options">
                 <label class="chip">
@@ -141,20 +150,20 @@
                 </label>
               </div>
               <p class="hint meta-row">
-                <span>每地址每月 300,000 CKB · 每 IP 24 小时 600,000 CKB</span>
-                <a class="inline-anchor" href="#rules">查看规则</a>
+                <span data-i18n="ckb.quotaHint">每地址每月 300,000 CKB · 每 IP 24 小时 600,000 CKB</span>
+                <a class="inline-anchor" href="#rules" data-i18n="ckb.viewRules">查看规则</a>
               </p>
             </div>
             <div id="amount-cwbtc" class="amounts" hidden>
               <p class="fixed-amount">
                 <strong>100 cWBTC</strong>
-                <span class="fixed-tag">固定数量</span>
+                <span class="fixed-tag" data-i18n="cwbtc.fixedTag">固定数量</span>
               </p>
-              <p class="hint">每地址 10 分钟限 1 笔，24 小时最多 3 笔；仅支持标准 secp256k1 锁地址。</p>
+              <p class="hint" data-i18n="cwbtc.quotaHint">每地址 10 分钟限 1 笔，24 小时最多 3 笔；仅支持标准 secp256k1 锁地址。</p>
               <p class="hint">
-                <a class="guide-link" href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC 使用指南<span class="external-arrow" aria-hidden="true">↗</span></a>
+                <a class="guide-link" href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener"><span data-i18n="cwbtc.guide">Fiber cWBTC 使用指南</span><span class="external-arrow" aria-hidden="true">↗</span></a>
               </p>
-              <p class="hint unavailable-hint" id="cwbtc-unavailable" hidden>当前仅开放 CKB 领取，cWBTC 暂未开放。</p>
+              <p class="hint unavailable-hint" id="cwbtc-unavailable" data-i18n="cwbtc.unavailable" hidden>当前仅开放 CKB 领取，cWBTC 暂未开放。</p>
             </div>
           </fieldset>
 
@@ -167,27 +176,27 @@
       </div>
     </section>
 
-    <aside class="status-rail" aria-label="申请进度与结果">
+    <aside class="status-rail" aria-label="申请进度与结果" data-i18n-aria="rail.aria">
       <div class="rail-head">
-        <h2>当前申请</h2>
-        <span class="rail-hint" id="rail-hint">实时追踪</span>
+        <h2 data-i18n="rail.title">当前申请</h2>
+        <span class="rail-hint" id="rail-hint" data-i18n="rail.hint">实时追踪</span>
       </div>
 
       <div class="status-empty" id="status-empty">
         <ol class="empty-timeline" aria-hidden="true">
-          <li><span class="empty-dot"></span><span>已受理</span></li>
-          <li><span class="empty-dot"></span><span>已组批</span></li>
-          <li><span class="empty-dot"></span><span>已广播</span></li>
-          <li><span class="empty-dot"></span><span>已上链</span></li>
+          <li><span class="empty-dot"></span><span data-i18n="step.queued">已受理</span></li>
+          <li><span class="empty-dot"></span><span data-i18n="step.batched">已组批</span></li>
+          <li><span class="empty-dot"></span><span data-i18n="step.broadcast">已广播</span></li>
+          <li><span class="empty-dot"></span><span data-i18n="step.confirmed">已上链</span></li>
         </ol>
-        <p class="empty-desc">提交领取申请后，这里会实时展示交易从受理到确认上链的每一步。</p>
+        <p class="empty-desc" data-i18n="rail.emptyDesc">提交领取申请后，这里会实时展示交易从受理到确认上链的每一步。</p>
       </div>
 
-      <section id="status" class="status" aria-live="polite" aria-label="申请状态" hidden></section>
+      <section id="status" class="status" aria-live="polite" aria-label="申请状态" data-i18n-aria="status.aria" hidden></section>
 
       <div class="recent-section" id="recent-claims" hidden>
         <div class="recent-head">
-          <h3>本浏览器最近申请</h3>
+          <h3 data-i18n="recent.title">本浏览器最近申请</h3>
         </div>
         <ul class="recent-list" id="recent-list"></ul>
       </div>
@@ -196,56 +205,56 @@
 
   <div class="details-grid" id="rules">
     <section class="quota-panel" aria-labelledby="quota-title">
-      <h2 id="quota-title">额度规则</h2>
+      <h2 id="quota-title" data-i18n="quota.title">额度规则</h2>
       <table class="quota-table">
         <thead>
           <tr>
-            <th scope="col">资产</th>
-            <th scope="col">单次数量</th>
-            <th scope="col">地址限额</th>
-            <th scope="col">IP / 全局限额</th>
+            <th scope="col" data-i18n="quota.colAsset">资产</th>
+            <th scope="col" data-i18n="quota.colPerClaim">单次数量</th>
+            <th scope="col" data-i18n="quota.colPerAddr">地址限额</th>
+            <th scope="col" data-i18n="quota.colIpGlobal">IP / 全局限额</th>
           </tr>
         </thead>
         <tbody>
           <tr>
             <th scope="row">CKB</th>
-            <td data-label="单次数量">10,000 / 100,000 / 300,000</td>
-            <td data-label="地址限额">自然月 300,000 CKB（北京时间）</td>
-            <td data-label="IP / 全局限额">滚动 24 小时 600,000 CKB</td>
+            <td data-label="单次数量" data-i18n-label="quota.colPerClaim">10,000 / 100,000 / 300,000</td>
+            <td data-label="地址限额" data-i18n-label="quota.colPerAddr" data-i18n="quota.ckbAddr">自然月 300,000 CKB（北京时间）</td>
+            <td data-label="IP / 全局限额" data-i18n-label="quota.colIpGlobal" data-i18n="quota.ckbIp">滚动 24 小时 600,000 CKB</td>
           </tr>
           <tr>
             <th scope="row">cWBTC</th>
-            <td data-label="单次数量">固定 100 cWBTC</td>
-            <td data-label="地址限额">冷却 10 分钟 · 24 小时 3 笔</td>
-            <td data-label="IP / 全局限额">冷却 60 秒 · 24 小时 IP 30 笔 / 全局 200 笔</td>
+            <td data-label="单次数量" data-i18n-label="quota.colPerClaim" data-i18n="quota.cwbtcPerClaim">固定 100 cWBTC</td>
+            <td data-label="地址限额" data-i18n-label="quota.colPerAddr" data-i18n="quota.cwbtcAddr">冷却 10 分钟 · 24 小时 3 笔</td>
+            <td data-label="IP / 全局限额" data-i18n-label="quota.colIpGlobal" data-i18n="quota.cwbtcIp">冷却 60 秒 · 24 小时 IP 30 笔 / 全局 200 笔</td>
           </tr>
         </tbody>
       </table>
-      <p class="hint">额度在受理时即占用，重复提交同一申请不会重复扣除。实际可领额度以服务端校验为准。</p>
+      <p class="hint" data-i18n="quota.footnote">额度在受理时即占用，重复提交同一申请不会重复扣除。实际可领额度以服务端校验为准。</p>
     </section>
 
     <section class="faq-panel" aria-labelledby="faq-title">
-      <h2 id="faq-title">常见问题</h2>
+      <h2 id="faq-title" data-i18n="faq.title">常见问题</h2>
       <div class="faq-list">
         <details class="faq-item">
-          <summary>提交后多久能到账？</summary>
-          <p>水龙头会按批次打包并广播交易，正常情况下约 30 秒至 1 分钟内即可在 Pudge 测试网确认上链。</p>
+          <summary data-i18n="faq.q1">提交后多久能到账？</summary>
+          <p data-i18n="faq.a1">水龙头会按批次打包并广播交易，正常情况下约 30 秒至 1 分钟内即可在 Pudge 测试网确认上链。</p>
         </details>
         <details class="faq-item">
-          <summary>重复点击提交会多扣额度吗？</summary>
-          <p>不会。相同的资产、地址与数量会被自动识别为同一次申请，不会重复占用你的领取额度；修改任一参数才会发起新申请。</p>
+          <summary data-i18n="faq.q2">重复点击提交会多扣额度吗？</summary>
+          <p data-i18n="faq.a2">不会。相同的资产、地址与数量会被自动识别为同一次申请，不会重复占用你的领取额度；修改任一参数才会发起新申请。</p>
         </details>
         <details class="faq-item">
-          <summary>支持哪些格式的收款地址？</summary>
-          <p>仅支持 Pudge 测试网地址（以 <code>ckt1</code> 开头）。同一私钥对应的旧版短地址与 CKB2021 全地址会被视为同一收款人共享额度；cWBTC 仅支持标准 secp256k1 锁地址。</p>
+          <summary data-i18n="faq.q3">支持哪些格式的收款地址？</summary>
+          <p data-i18n-html="faq.a3">仅支持 Pudge 测试网地址（以 <code>ckt1</code> 开头）。同一私钥对应的旧版短地址与 CKB2021 全地址会被视为同一收款人共享额度；cWBTC 仅支持标准 secp256k1 锁地址。</p>
         </details>
         <details class="faq-item">
-          <summary>cWBTC 是什么，如何使用？</summary>
-          <p>cWBTC 是测试网上的跨链 BTC 测试资产，可用于 Fiber 支付通道等场景。详情可查阅 <a href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC 使用指南 ↗</a>。</p>
+          <summary data-i18n="faq.q4">cWBTC 是什么，如何使用？</summary>
+          <p data-i18n-html="faq.a4">cWBTC 是测试网上的跨链 BTC 测试资产，可用于 Fiber 支付通道等场景。详情可查阅 <a href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC 使用指南 ↗</a>。</p>
         </details>
         <details class="faq-item">
-          <summary>刷新页面后申请进度会丢失吗？</summary>
-          <p>不会。当前浏览器会自动记住最近的申请记录，刷新或重新打开页面后可继续查看确认进度与交易哈希。</p>
+          <summary data-i18n="faq.q5">刷新页面后申请进度会丢失吗？</summary>
+          <p data-i18n="faq.a5">不会。当前浏览器会自动记住最近的申请记录，刷新或重新打开页面后可继续查看确认进度与交易哈希。</p>
         </details>
       </div>
     </section>
@@ -254,12 +263,12 @@
 
 <footer class="site-footer">
   <div class="footer-inner">
-    <span>测试网资产无真实价值 · 仅供开发测试使用</span>
+    <span data-i18n="footer.disclaimer">测试网资产无真实价值 · 仅供开发测试使用</span>
     <span class="footer-meta">
       <span>Nervos Network</span>
       <span class="footer-sep" aria-hidden="true">·</span>
       <span class="health-status" id="health-status">
-        服务状态 <span class="health-dot" aria-hidden="true"></span><span id="health-label">正常</span>
+        <span data-i18n="footer.healthPrefix">服务状态</span> <span class="health-dot" aria-hidden="true"></span><span id="health-label">正常</span>
       </span>
     </span>
   </div>

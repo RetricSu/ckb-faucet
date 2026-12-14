@@ -12,18 +12,296 @@
 
   const POLL_MS = 1500;
   const STORE_KEY = "faucet.claimPage.v1";
+  const LANG_STORE_KEY = "faucet.lang.v1";
   const MAX_TRACKED_APPS = 8; // 每个逻辑申请一条记录（参数 → request_id/claim_id）
 
-  // 与 faucet/src/lib.rs 的状态机一致；rejected 来自 batch_status。
-  // 静态默认即正式 Pudge 文案；仅当测试专用 local-mock 服务返回
-  // mode=mock 时才切换为本地模拟文案。
-  const STATUS_LABELS = {
-    queued: "等待组批",
-    batched: "已组批",
-    broadcast: "已广播（Pudge 交易池）",
-    confirmed: "已上链",
-    failed: "发放失败",
+  const I18N = {
+    zh: {
+      "title.real": "CKB 测试网水龙头 · Pudge",
+      "title.mock": "CKB 测试网水龙头 · 本地演示",
+      "brand.aria": "Nervos Faucet 首页",
+      "mode.pudgeSr": "（Pudge 实模式）",
+      "mode.mockLabel": "本地模拟",
+      "nav.aria": "外部资源",
+      "nav.docs": "开发文档",
+      "nav.explorer": "区块浏览器",
+      "nav.mobileAria": "打开导航菜单",
+      "nav.mobileDocs": "开发文档 ↗",
+      "nav.mobileExplorer": "区块浏览器 ↗",
+      "lang.aria": "切换语言",
+      "banner.loading": "正在读取服务配置…",
+      "banner.mock": "本地模拟环境：交易哈希为确定性模拟结果，不会广播至链上，也不提供区块浏览器链接。",
+      "banner.configError": "无法连接水龙头服务（/api/config），已暂停领取。",
+      "banner.retry": "重试",
+      "masthead.title": "CKB 测试网水龙头",
+      "masthead.taglineDual": "为 Pudge 测试网地址发放 CKB 与 cWBTC，通常 1 分钟内确认上链。",
+      "masthead.taglineCkbOnly": "为 Pudge 测试网地址发放 CKB，通常 1 分钟内确认上链。",
+      "masthead.taglineMock": "本地模拟环境 · 在同一页面体验 CKB 与 cWBTC 领取流程",
+      "claim.sectionAria": "领取资产",
+      "claim.selectAsset": "选择资产",
+      "tab.ckbSub": "原生代币",
+      "tab.cwbtcSub": "跨链 BTC 资产",
+      "tab.unavailable": "暂未开放",
+      "form.addressLabel": "收款地址",
+      "form.addressTag": "Pudge 测试网",
+      "form.paste": "粘贴",
+      "form.amountLegend": "领取数量",
+      "ckb.quotaHint": "每地址每月 300,000 CKB · 每 IP 24 小时 600,000 CKB",
+      "ckb.viewRules": "查看规则",
+      "cwbtc.fixedTag": "固定数量",
+      "cwbtc.quotaHint": "每地址 10 分钟限 1 笔，24 小时最多 3 笔；仅支持标准 secp256k1 锁地址。",
+      "cwbtc.guide": "Fiber cWBTC 使用指南",
+      "cwbtc.unavailable": "当前仅开放 CKB 领取，cWBTC 暂未开放。",
+      "submit.cwbtc": "领取 100 cWBTC",
+      "submit.ckb": "领取 {amount} CKB",
+      "submit.busy": "提交中…",
+      "addr.tooLong": "地址过长，请检查是否粘贴了多余内容",
+      "addr.notTestnet": "这不是测试网地址（应以 ckt1 开头）",
+      "addr.invalidChars": "地址包含无效字符，请使用小写 bech32/bech32m 地址",
+      "addr.valid": "✓ 测试网地址格式有效",
+      "rail.aria": "申请进度与结果",
+      "rail.title": "当前申请",
+      "rail.hint": "实时追踪",
+      "rail.emptyDesc": "提交领取申请后，这里会实时展示交易从受理到确认上链的每一步。",
+      "step.queued": "已受理",
+      "step.batched": "已组批",
+      "step.broadcast": "已广播",
+      "step.confirmed": "已上链",
+      "steps.aria": "发放进度",
+      "status.aria": "申请状态",
+      "status.queued": "等待组批",
+      "status.batched": "已组批",
+      "status.broadcastReal": "已广播（Pudge 交易池）",
+      "status.broadcastMock": "已广播",
+      "status.confirmedReal": "已上链",
+      "status.confirmedMock": "已上链（本地模拟）",
+      "status.failed": "发放失败",
+      "status.checking": "查询中",
+      "claim.heading": "申请 #{id}",
+      "claim.asset": "资产",
+      "claim.amount": "金额",
+      "claim.address": "收款地址",
+      "claim.txHash": "交易哈希",
+      "claim.reason": "原因",
+      "claim.copy": "复制",
+      "claim.copied": "✓ 已复制",
+      "claim.copyFailed": "复制失败",
+      "claim.explorer": "区块浏览器 ↗",
+      "claim.hashHintReal": "Pudge（ckb_testnet）链上交易，可在区块浏览器核对。",
+      "claim.hashHintMock": "本地模拟哈希，仅可复制核对，无链上链接。",
+      "claim.hashHintNoConfig": "交易哈希已记录，服务配置恢复后可查看链上链接。",
+      "claim.retry": "重新提交",
+      "elapsed.sec": "已用时 {s}s",
+      "elapsed.minSec": "已用时 {m}m {s}s",
+      "recent.title": "本浏览器最近申请",
+      "note.checking": "正在查询申请状态…",
+      "note.restored": "已恢复上次提交的申请，继续查询状态…",
+      "note.networkRetry": "网络暂时不可用，自动重试中…",
+      "note.notFound": "未找到该申请记录。",
+      "note.httpRetry": "查询暂时失败（HTTP {status}），自动重试中…",
+      "err.emptyAddress": "请输入收款地址。",
+      "err.tooLongAddress": "地址过长，请检查输入。",
+      "err.invalidAddress": "地址格式不正确：需要 Pudge 测试网地址（以 ckt1 开头的小写 bech32/bech32m）。",
+      "err.rateLimit": "已达到领取上限：{detail}。额度会按规则自动恢复（429）。",
+      "err.conflict": "申请与之前记录冲突：{detail}。修改地址或数量后可重新提交（409）。",
+      "err.badRequest": "请求无效：{detail}（400）。",
+      "err.serverError": "服务暂时不可用，请稍后再试（HTTP {status}）。",
+      "err.badResponse": "服务响应无法解析，请稍后重试。",
+      "err.network": "网络中断，无法确认是否已提交。直接重试即可，不会重复领取。",
+      "quota.title": "额度规则",
+      "quota.colAsset": "资产",
+      "quota.colPerClaim": "单次数量",
+      "quota.colPerAddr": "地址限额",
+      "quota.colIpGlobal": "IP / 全局限额",
+      "quota.ckbAddr": "自然月 300,000 CKB（北京时间）",
+      "quota.ckbIp": "滚动 24 小时 600,000 CKB",
+      "quota.cwbtcPerClaim": "固定 100 cWBTC",
+      "quota.cwbtcAddr": "冷却 10 分钟 · 24 小时 3 笔",
+      "quota.cwbtcIp": "冷却 60 秒 · 24 小时 IP 30 笔 / 全局 200 笔",
+      "quota.footnote": "额度在受理时即占用，重复提交同一申请不会重复扣除。实际可领额度以服务端校验为准。",
+      "faq.title": "常见问题",
+      "faq.q1": "提交后多久能到账？",
+      "faq.a1": "水龙头会按批次打包并广播交易，正常情况下约 30 秒至 1 分钟内即可在 Pudge 测试网确认上链。",
+      "faq.q2": "重复点击提交会多扣额度吗？",
+      "faq.a2": "不会。相同的资产、地址与数量会被自动识别为同一次申请，不会重复占用你的领取额度；修改任一参数才会发起新申请。",
+      "faq.q3": "支持哪些格式的收款地址？",
+      "faq.a3": "仅支持 Pudge 测试网地址（以 <code>ckt1</code> 开头）。同一私钥对应的旧版短地址与 CKB2021 全地址会被视为同一收款人共享额度；cWBTC 仅支持标准 secp256k1 锁地址。",
+      "faq.q4": "cWBTC 是什么，如何使用？",
+      "faq.a4": 'cWBTC 是测试网上的跨链 BTC 测试资产，可用于 Fiber 支付通道等场景。详情可查阅 <a href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC 使用指南 ↗</a>。',
+      "faq.q5": "刷新页面后申请进度会丢失吗？",
+      "faq.a5": "不会。当前浏览器会自动记住最近的申请记录，刷新或重新打开页面后可继续查看确认进度与交易哈希。",
+      "footer.disclaimer": "测试网资产无真实价值 · 仅供开发测试使用",
+      "footer.healthPrefix": "服务状态",
+      "footer.healthOk": "正常",
+      "footer.healthError": "异常",
+    },
+    en: {
+      "title.real": "CKB Testnet Faucet · Pudge",
+      "title.mock": "CKB Testnet Faucet · Local Demo",
+      "brand.aria": "Nervos Faucet Home",
+      "mode.pudgeSr": " (Pudge live mode)",
+      "mode.mockLabel": "Local Mock",
+      "nav.aria": "External links",
+      "nav.docs": "Docs",
+      "nav.explorer": "Explorer",
+      "nav.mobileAria": "Open navigation menu",
+      "nav.mobileDocs": "Docs ↗",
+      "nav.mobileExplorer": "Explorer ↗",
+      "lang.aria": "Switch language",
+      "banner.loading": "Loading service configuration…",
+      "banner.mock": "Local mock mode: transaction hashes are deterministic simulations, not broadcast on-chain, with no explorer links.",
+      "banner.configError": "Unable to reach the faucet service (/api/config). Claims are paused.",
+      "banner.retry": "Retry",
+      "masthead.title": "CKB Testnet Faucet",
+      "masthead.taglineDual": "Claim CKB and cWBTC for Pudge Testnet addresses, typically confirmed on-chain within 1 minute.",
+      "masthead.taglineCkbOnly": "Claim CKB for Pudge Testnet addresses, typically confirmed on-chain within 1 minute.",
+      "masthead.taglineMock": "Local mock environment · Try the CKB and cWBTC claim flow on one page",
+      "claim.sectionAria": "Claim assets",
+      "claim.selectAsset": "Select Asset",
+      "tab.ckbSub": "Native Token",
+      "tab.cwbtcSub": "Bridged BTC",
+      "tab.unavailable": "Unavailable",
+      "form.addressLabel": "Recipient Address",
+      "form.addressTag": "Pudge Testnet",
+      "form.paste": "Paste",
+      "form.amountLegend": "Amount",
+      "ckb.quotaHint": "300,000 CKB / address / month · 600,000 CKB / IP / 24h",
+      "ckb.viewRules": "View rules",
+      "cwbtc.fixedTag": "Fixed",
+      "cwbtc.quotaHint": "1 claim per 10 min and up to 3 per 24h per address; standard secp256k1 lock addresses only.",
+      "cwbtc.guide": "Fiber cWBTC Guide",
+      "cwbtc.unavailable": "Only CKB claims are currently enabled; cWBTC is temporarily unavailable.",
+      "submit.cwbtc": "Claim 100 cWBTC",
+      "submit.ckb": "Claim {amount} CKB",
+      "submit.busy": "Submitting…",
+      "addr.tooLong": "Address is too long. Check for extra pasted text.",
+      "addr.notTestnet": "Not a testnet address (must start with ckt1)",
+      "addr.invalidChars": "Invalid characters. Use a lowercase bech32/bech32m address.",
+      "addr.valid": "✓ Valid testnet address format",
+      "rail.aria": "Claim progress and status",
+      "rail.title": "Current Claim",
+      "rail.hint": "Live tracking",
+      "rail.emptyDesc": "Submit a claim to track every step from intake to on-chain confirmation in real time.",
+      "step.queued": "Queued",
+      "step.batched": "Batched",
+      "step.broadcast": "Broadcast",
+      "step.confirmed": "Confirmed",
+      "steps.aria": "Fulfillment progress",
+      "status.aria": "Claim status",
+      "status.queued": "Queued",
+      "status.batched": "Batched",
+      "status.broadcastReal": "Broadcast (Pudge mempool)",
+      "status.broadcastMock": "Broadcast",
+      "status.confirmedReal": "Confirmed",
+      "status.confirmedMock": "Confirmed (Local Mock)",
+      "status.failed": "Failed",
+      "status.checking": "Checking",
+      "claim.heading": "Claim #{id}",
+      "claim.asset": "Asset",
+      "claim.amount": "Amount",
+      "claim.address": "Address",
+      "claim.txHash": "Tx Hash",
+      "claim.reason": "Reason",
+      "claim.copy": "Copy",
+      "claim.copied": "✓ Copied",
+      "claim.copyFailed": "Copy failed",
+      "claim.explorer": "Explorer ↗",
+      "claim.hashHintReal": "On-chain Pudge (ckb_testnet) transaction. Verify in the block explorer.",
+      "claim.hashHintMock": "Local mock hash for verification only; no on-chain explorer link.",
+      "claim.hashHintNoConfig": "Tx hash recorded. Explorer link will appear once service config is restored.",
+      "claim.retry": "Submit Again",
+      "elapsed.sec": "Elapsed {s}s",
+      "elapsed.minSec": "Elapsed {m}m {s}s",
+      "recent.title": "Recent Claims (This Browser)",
+      "note.checking": "Checking claim status…",
+      "note.restored": "Restored your previous claim. Checking status…",
+      "note.networkRetry": "Network unavailable. Retrying automatically…",
+      "note.notFound": "Claim record not found.",
+      "note.httpRetry": "Status check failed (HTTP {status}). Retrying…",
+      "err.emptyAddress": "Please enter a recipient address.",
+      "err.tooLongAddress": "Address is too long. Please check your input.",
+      "err.invalidAddress": "Invalid address format: expected a Pudge testnet address (lowercase bech32/bech32m starting with ckt1).",
+      "err.rateLimit": "Rate limit reached: {detail}. Quotas reset automatically per rules (429).",
+      "err.conflict": "Request conflicts with an existing claim: {detail}. Change address or amount to retry (409).",
+      "err.badRequest": "Invalid request: {detail} (400).",
+      "err.serverError": "Service temporarily unavailable. Please try again later (HTTP {status}).",
+      "err.badResponse": "Unable to parse server response. Please try again later.",
+      "err.network": "Network error — submission status is uncertain. Retrying is safe and will not duplicate your claim.",
+      "quota.title": "Quota Rules",
+      "quota.colAsset": "Asset",
+      "quota.colPerClaim": "Per Claim",
+      "quota.colPerAddr": "Per Address",
+      "quota.colIpGlobal": "IP / Global Limit",
+      "quota.ckbAddr": "300,000 CKB / calendar month (UTC+8)",
+      "quota.ckbIp": "600,000 CKB / rolling 24h",
+      "quota.cwbtcPerClaim": "Fixed 100 cWBTC",
+      "quota.cwbtcAddr": "10m cooldown · 3 claims / 24h",
+      "quota.cwbtcIp": "60s cooldown · 30 / IP / 24h · 200 global / 24h",
+      "quota.footnote": "Quota is reserved upon intake; resubmitting the same claim will not double-deduct. Final eligibility is enforced by the server.",
+      "faq.title": "FAQ",
+      "faq.q1": "How long does confirmation take?",
+      "faq.a1": "The faucet batches and broadcasts transactions automatically. Confirmation on Pudge Testnet typically takes 30 seconds to 1 minute.",
+      "faq.q2": "Will clicking Submit multiple times deduct extra quota?",
+      "faq.a2": "No. Identical asset, address, and amount parameters are deduplicated as the same request and will not consume extra quota. Changing any parameter starts a new claim.",
+      "faq.q3": "Which address formats are supported?",
+      "faq.a3": "Only Pudge Testnet addresses (starting with <code>ckt1</code>) are supported. Legacy short and CKB2021 full addresses derived from the same lock share a quota; cWBTC requires a standard secp256k1 lock address.",
+      "faq.q4": "What is cWBTC and how do I use it?",
+      "faq.a4": 'cWBTC is a bridged BTC test asset on Pudge Testnet, used for Fiber payment channels and testing. See the <a href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC Guide ↗</a>.',
+      "faq.q5": "Will I lose my claim status if I refresh the page?",
+      "faq.a5": "No. This browser remembers your recent claims automatically, so you can refresh or return later to check confirmation progress and the transaction hash.",
+      "footer.disclaimer": "Testnet assets have no real value · For development & testing only",
+      "footer.healthPrefix": "Service",
+      "footer.healthOk": "Operational",
+      "footer.healthError": "Degraded",
+    },
   };
+
+  function normalizeLang(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    const v = raw.trim().toLowerCase();
+    if (v === "en" || v.startsWith("en-")) return "en";
+    if (v === "zh" || v.startsWith("zh-")) return "zh";
+    return null;
+  }
+
+  function detectInitialLang() {
+    const queryLang = normalizeLang(new URLSearchParams(location.search).get("lang"));
+    if (queryLang) return queryLang;
+    try {
+      const saved = normalizeLang(localStorage.getItem(LANG_STORE_KEY));
+      if (saved) return saved;
+    } catch {
+      /* 存储不可用时回退默认语言 */
+    }
+    return "zh";
+  }
+
+  let currentLang = detectInitialLang();
+
+  function t(key, vars) {
+    const dict = I18N[currentLang] || I18N.zh;
+    let str = dict[key] !== undefined ? dict[key] : I18N.zh[key] || key;
+    if (vars) {
+      for (const k of Object.keys(vars)) {
+        str = str.replaceAll(`{${k}}`, String(vars[k]));
+      }
+    }
+    return str;
+  }
+
+  function statusLabel(status) {
+    if (status === "queued") return t("status.queued");
+    if (status === "batched") return t("status.batched");
+    if (status === "broadcast") {
+      return service.mode === "mock" ? t("status.broadcastMock") : t("status.broadcastReal");
+    }
+    if (status === "confirmed") {
+      return service.mode === "mock" ? t("status.confirmedMock") : t("status.confirmedReal");
+    }
+    if (status === "failed") return t("status.failed");
+    return status;
+  }
+
   const TERMINAL = new Set(["confirmed", "failed"]);
 
   const service = {
@@ -32,8 +310,9 @@
     explorer: "https://testnet.explorer.nervos.org",
     assets: ["ckb", "cwbtc"],
     ready: false,
+    configError: false,
   };
-  const cwbtcUnavailableNote = "当前仅开放 CKB 领取，cWBTC 暂未开放。";
+  let healthOk = true;
 
   const $ = (sel) => document.querySelector(sel);
   const tabs = [...document.querySelectorAll('[role="tab"]')];
@@ -56,6 +335,7 @@
   const configRetryBtn = $("#config-retry");
   const navExplorer = $("#nav-explorer");
   const mobileNavExplorer = $("#mobile-nav-explorer");
+  const langButtons = [...document.querySelectorAll("[data-lang]")];
 
   let currentAsset = "ckb";
   let pollTimer = null;
@@ -63,6 +343,7 @@
   let pollGen = 0; // 查询代际：只有最新一代可更新 UI 并安排下一轮
   let inflight = false; // 提交防重入
   let lastRendered = null; // 最近一次渲染输入，供迟到的服务模式配置补齐链接
+  let lastError = null; // 最近一次错误文案键，供语言切换重绘
   let activeClaimId = null;
   const recentStatusCache = new Map(); // claimId -> { status, batch_status }
 
@@ -96,38 +377,36 @@
 
   function applyServiceConfig() {
     service.ready = true;
+    service.configError = false;
     if (modeBanner) modeBanner.classList.remove("is-error");
     if (configRetryBtn) configRetryBtn.hidden = true;
 
     if (service.mode === "mock") {
       // 仅测试专用 local-mock 构建会返回该模式。
-      document.title = "CKB 测试网水龙头 · 本地演示";
-      STATUS_LABELS.confirmed = "已上链（本地模拟）";
-      STATUS_LABELS.broadcast = "已广播";
+      document.title = t("title.mock");
       service.explorer = null;
       updateExplorerLinks();
       const tagline = $(".tagline");
-      if (tagline) tagline.textContent = "本地模拟环境 · 在同一页面体验 CKB 与 cWBTC 领取流程";
+      if (tagline) tagline.textContent = t("masthead.taglineMock");
       if (modeBanner && modeBannerText) {
-        modeBannerText.textContent = "本地模拟环境：交易哈希为确定性模拟结果，不会广播至链上，也不提供区块浏览器链接。";
+        modeBannerText.textContent = t("banner.mock");
         modeBanner.hidden = false;
       }
-      setModePill("local-mock", "本地模拟", "");
+      setModePill("local-mock", t("mode.mockLabel"), "");
       setBusy(inflight);
       if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
       return;
     }
 
-    STATUS_LABELS.confirmed = "已上链";
-    STATUS_LABELS.broadcast = "已广播（Pudge 交易池）";
+    document.title = t("title.real");
     const hasCwbtc = service.assets.includes("cwbtc");
     updateExplorerLinks();
 
     const tagline = $(".tagline");
     if (tagline) {
       tagline.textContent = hasCwbtc
-        ? "为 Pudge 测试网地址发放 CKB 与 cWBTC，通常 1 分钟内确认上链。"
-        : "为 Pudge 测试网地址发放 CKB，通常 1 分钟内确认上链。";
+        ? t("masthead.taglineDual")
+        : t("masthead.taglineCkbOnly");
     }
     if (modeBanner) {
       modeBanner.hidden = true;
@@ -135,7 +414,7 @@
     const cwbtcTab = $("#tab-cwbtc");
     if (cwbtcTab) {
       cwbtcTab.setAttribute("aria-disabled", String(!hasCwbtc));
-      cwbtcTab.title = hasCwbtc ? "" : cwbtcUnavailableNote;
+      cwbtcTab.title = hasCwbtc ? "" : t("cwbtc.unavailable");
       if (!hasCwbtc) cwbtcTab.tabIndex = 0;
     }
     const disabledBadge = $("#cwbtc-disabled-badge");
@@ -143,11 +422,87 @@
     const unavailableHint = $("#cwbtc-unavailable");
     if (unavailableHint) unavailableHint.hidden = hasCwbtc;
 
-    setModePill("pudge-real", "Pudge Testnet", "（Pudge 实模式）");
+    setModePill("pudge-real", "Pudge Testnet", t("mode.pudgeSr"));
     setBusy(inflight);
     // 若申请先于 /api/config 返回，补齐实模式文案与区块浏览器链接。
     if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
   }
+
+  function renderHealthStatus() {
+    const el = $("#health-status");
+    const label = $("#health-label");
+    if (el) {
+      if (healthOk) delete el.dataset.health;
+      else el.dataset.health = "error";
+    }
+    if (label) label.textContent = healthOk ? t("footer.healthOk") : t("footer.healthError");
+  }
+
+  function applyStaticTranslations() {
+    document.documentElement.lang = currentLang === "en" ? "en" : "zh-CN";
+    document.title = service.mode === "mock" ? t("title.mock") : t("title.real");
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      el.textContent = t(el.dataset.i18n);
+    });
+    document.querySelectorAll("[data-i18n-html]").forEach((el) => {
+      el.innerHTML = t(el.dataset.i18nHtml);
+    });
+    document.querySelectorAll("[data-i18n-aria]").forEach((el) => {
+      el.setAttribute("aria-label", t(el.dataset.i18nAria));
+    });
+    document.querySelectorAll("[data-i18n-label]").forEach((el) => {
+      el.setAttribute("data-label", t(el.dataset.i18nLabel));
+    });
+    for (const btn of langButtons) {
+      const active = btn.dataset.lang === currentLang;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+  }
+
+  function applyLanguage(lang, persist) {
+    const next = normalizeLang(lang) || "zh";
+    currentLang = next;
+    if (persist) {
+      try {
+        localStorage.setItem(LANG_STORE_KEY, next);
+      } catch {
+        /* 存储不可用时仅在当前页生效 */
+      }
+      const params = new URLSearchParams(location.search);
+      if (params.has("lang")) {
+        params.set("lang", next);
+        history.replaceState(null, "", `/?${params.toString()}${location.hash}`);
+      }
+    }
+    applyStaticTranslations();
+    renderHealthStatus();
+    if (service.ready) {
+      applyServiceConfig();
+    } else {
+      const tagline = $(".tagline");
+      if (tagline) tagline.textContent = t("masthead.taglineDual");
+      setModePill("pudge-real", "Pudge Testnet", t("mode.pudgeSr"));
+      if (service.configError && modeBannerText) {
+        modeBannerText.textContent = t("banner.configError");
+      }
+      setBusy(inflight);
+      if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
+    }
+    updateAddressFeedback();
+    if (lastError) showError(lastError.key, lastError.vars);
+  }
+
+  langButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.lang;
+      const details = btn.closest("details");
+      if (details) details.open = false;
+      if (target && target !== currentLang) {
+        applyLanguage(target, true);
+      }
+    });
+  });
 
   function loadServiceConfig() {
     if (configRetryBtn) configRetryBtn.disabled = true;
@@ -166,8 +521,9 @@
       })
       .catch(() => {
         // 配置读取失败时保持禁用提交，绝不回退为本地模拟文案。
+        service.configError = true;
         if (modeBanner && modeBannerText) {
-          modeBannerText.textContent = "无法连接水龙头服务（/api/config），已暂停领取。";
+          modeBannerText.textContent = t("banner.configError");
           modeBanner.classList.add("is-error");
           modeBanner.hidden = false;
         }
@@ -190,10 +546,8 @@
       if (!res.ok) throw new Error("unhealthy");
     })
     .catch(() => {
-      const el = $("#health-status");
-      const label = $("#health-label");
-      if (el) el.dataset.health = "error";
-      if (label) label.textContent = "异常";
+      healthOk = false;
+      renderHealthStatus();
     });
 
   /* ---------- storage ---------- */
@@ -315,21 +669,21 @@
       return;
     }
     if (val.length > 120) {
-      addressFeedback.textContent = "地址过长，请检查是否粘贴了多余内容";
+      addressFeedback.textContent = t("addr.tooLong");
       addressFeedback.className = "field-feedback is-invalid";
       addressFeedback.hidden = false;
       addressInput.setAttribute("aria-invalid", "true");
       return;
     }
     if (!val.startsWith("ckt1")) {
-      addressFeedback.textContent = "这不是测试网地址（应以 ckt1 开头）";
+      addressFeedback.textContent = t("addr.notTestnet");
       addressFeedback.className = "field-feedback is-invalid";
       addressFeedback.hidden = false;
       addressInput.setAttribute("aria-invalid", "true");
       return;
     }
     if (!/^ckt1[02-9ac-hj-np-z]+$/.test(val)) {
-      addressFeedback.textContent = "地址包含无效字符，请使用小写 bech32/bech32m 地址";
+      addressFeedback.textContent = t("addr.invalidChars");
       addressFeedback.className = "field-feedback is-invalid";
       addressFeedback.hidden = false;
       addressInput.setAttribute("aria-invalid", "true");
@@ -341,7 +695,7 @@
       addressInput.removeAttribute("aria-invalid");
       return;
     }
-    addressFeedback.textContent = "✓ 测试网地址格式有效";
+    addressFeedback.textContent = t("addr.valid");
     addressFeedback.className = "field-feedback is-valid";
     addressFeedback.hidden = false;
     addressInput.removeAttribute("aria-invalid");
@@ -356,14 +710,14 @@
 
   function formatSubmitLabel() {
     const p = currentParams();
-    if (p.asset === "cwbtc") return "领取 100 cWBTC";
-    return `领取 ${Number(p.amount).toLocaleString("en-US")} CKB`;
+    if (p.asset === "cwbtc") return t("submit.cwbtc");
+    return t("submit.ckb", { amount: Number(p.amount).toLocaleString("en-US") });
   }
 
   function setBusy(busy) {
     submitBtn.disabled = busy || !isAssetAvailable(currentAsset);
     if (busy) {
-      submitBtn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>提交中…</span>';
+      submitBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t("submit.busy"))}</span>`;
     } else {
       submitBtn.textContent = formatSubmitLabel();
     }
@@ -390,8 +744,12 @@
     amountCwbtc.hidden = asset !== "cwbtc";
     setBusy(inflight);
     if (updateUrl) {
-      // 更新查询参数时保留 #claim= 哈希，刷新恢复不丢申请 ID
-      const base = asset === "ckb" ? "/" : "/?asset=cwbtc";
+      // 更新查询参数时保留既有参数（如 ?lang=）与 #claim= 哈希，刷新恢复不丢申请 ID
+      const params = new URLSearchParams(location.search);
+      if (asset === "ckb") params.delete("asset");
+      else params.set("asset", asset);
+      const qs = params.toString();
+      const base = qs ? `/?${qs}` : "/";
       history.replaceState(null, "", base + location.hash);
     }
   }
@@ -424,12 +782,15 @@
     '<path d="M8 4.8v3.8M8 11.1v.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
     "</svg>";
 
-  function showError(message) {
+  function showError(key, vars) {
+    lastError = { key, vars };
+    const message = t(key, vars);
     errorBox.innerHTML = `${ERROR_SVG}<span>${escapeHtml(message)}</span>`;
     errorBox.hidden = false;
   }
 
   function clearError() {
+    lastError = null;
     errorBox.hidden = true;
     errorBox.textContent = "";
   }
@@ -453,10 +814,10 @@
   function formatElapsed(epochSec) {
     if (typeof epochSec !== "number" || !Number.isFinite(epochSec)) return "";
     const sec = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
-    if (sec < 60) return `已用时 ${sec}s`;
+    if (sec < 60) return t("elapsed.sec", { s: sec });
     const m = Math.floor(sec / 60);
     const s = sec % 60;
-    return `已用时 ${m}m ${s}s`;
+    return t("elapsed.minSec", { m, s });
   }
 
   function stopElapsedTimer() {
@@ -473,7 +834,7 @@
 
   // 四段竖向时间线：已受理 → 已组批 → 已广播 → 已上链。
   const PROGRESS_STEPS = ["queued", "batched", "broadcast", "confirmed"];
-  const PROGRESS_NAMES = ["已受理", "已组批", "已广播", "已上链"];
+  const PROGRESS_KEYS = ["step.queued", "step.batched", "step.broadcast", "step.confirmed"];
 
   function renderSteps(stateKey, hasStatus, createdAt) {
     const failed = stateKey === "failed" || stateKey === "rejected";
@@ -483,7 +844,8 @@
 
     // 公共接口把 batched/broadcast 阶段的拒绝统一记为 claims.status='failed'，
     // 不暴露具体失败阶段；失败态只标整体失败，不误指某一阶段。
-    const items = PROGRESS_NAMES.map((name, i) => {
+    const items = PROGRESS_KEYS.map((key, i) => {
+      const name = t(key);
       let cls = "";
       if (failed) {
         cls = "is-muted";
@@ -504,12 +866,18 @@
       return (
         `<li class="claim-step${cls ? " " + cls : ""}">` +
         `<span class="step-node" aria-hidden="true">${icon}</span>` +
-        `<span class="step-label">${name}</span>` +
+        `<span class="step-label">${escapeHtml(name)}</span>` +
         meta +
         `</li>`
       );
     }).join("");
-    return `<ol class="claim-steps${failed ? " has-failed" : ""}" aria-label="发放进度">${items}</ol>`;
+    return `<ol class="claim-steps${failed ? " has-failed" : ""}" aria-label="${escapeHtml(t("steps.aria"))}">${items}</ol>`;
+  }
+
+  function resolveNote(extraNote) {
+    if (!extraNote) return "";
+    if (typeof extraNote === "string") return extraNote;
+    return t(extraNote.key, extraNote.vars);
   }
 
   function renderClaim(data, extraNote) {
@@ -521,42 +889,48 @@
     const stateKey = rejected ? "rejected" : data.status;
     const hasStatus = Boolean(data.status);
     const label = !hasStatus
-      ? "查询中"
+      ? t("status.checking")
       : rejected
-        ? STATUS_LABELS.failed
-        : STATUS_LABELS[data.status] || data.status;
+        ? statusLabel("failed")
+        : statusLabel(data.status);
 
     if (hasStatus) {
       recentStatusCache.set(data.id, { status: data.status, batch_status: data.batch_status });
     }
 
     const assetLabel = data.asset === "ckb" ? "CKB" : "cWBTC";
-    let html = `<div class="status-top"><h2>申请 #${data.id}</h2>` +
+    let html = `<div class="status-top"><h2>${escapeHtml(t("claim.heading", { id: data.id }))}</h2>` +
       `<span class="state" data-state="${escapeHtml(hasStatus ? stateKey : "pending")}">${escapeHtml(label)}</span></div>`;
     html += renderSteps(stateKey, hasStatus, data.created_at);
     html += `<dl>`;
-    html += `<dt>资产</dt><dd>${assetLabel}</dd>`;
-    html += `<dt>金额</dt><dd>${Number(data.amount).toLocaleString("en-US")} ${assetLabel}</dd>`;
-    html += `<dt>收款地址</dt><dd class="mono">${escapeHtml(data.address)}</dd>`;
+    html += `<dt>${escapeHtml(t("claim.asset"))}</dt><dd>${assetLabel}</dd>`;
+    html += `<dt>${escapeHtml(t("claim.amount"))}</dt><dd>${Number(data.amount).toLocaleString("en-US")} ${assetLabel}</dd>`;
+    html += `<dt>${escapeHtml(t("claim.address"))}</dt><dd class="mono">${escapeHtml(data.address)}</dd>`;
     if (data.tx_hash) {
       const link = service.explorer
         ? `${service.explorer}/transaction/${encodeURIComponent(data.tx_hash)}`
         : null;
-      html += `<dt>交易哈希</dt><dd><div class="hash-row">` +
+      const hashHint = link
+        ? t("claim.hashHintReal")
+        : service.mode === "mock"
+          ? t("claim.hashHintMock")
+          : t("claim.hashHintNoConfig");
+      html += `<dt>${escapeHtml(t("claim.txHash"))}</dt><dd><div class="hash-row">` +
         `<span class="mono">${escapeHtml(data.tx_hash)}</span>` +
-        `<button type="button" class="secondary" data-copy="${escapeHtml(data.tx_hash)}">复制</button>` +
-        (link ? `<a class="secondary" href="${escapeHtml(link)}" target="_blank" rel="noopener">区块浏览器 ↗</a>` : "") +
-        `</div><p class="hint">${link ? "Pudge（ckb_testnet）链上交易，可在区块浏览器核对。" : service.mode === "mock" ? "本地模拟哈希，仅可复制核对，无链上链接。" : "交易哈希已记录，服务配置恢复后可查看链上链接。"}</p></dd>`;
+        `<button type="button" class="secondary" data-copy="${escapeHtml(data.tx_hash)}">${escapeHtml(t("claim.copy"))}</button>` +
+        (link ? `<a class="secondary" href="${escapeHtml(link)}" target="_blank" rel="noopener">${escapeHtml(t("claim.explorer"))}</a>` : "") +
+        `</div><p class="hint">${escapeHtml(hashHint)}</p></dd>`;
     }
     if (rejected && data.rejection_reason) {
-      html += `<dt>原因</dt><dd class="reason">${escapeHtml(data.rejection_reason)}</dd>`;
+      html += `<dt>${escapeHtml(t("claim.reason"))}</dt><dd class="reason">${escapeHtml(data.rejection_reason)}</dd>`;
     }
     html += "</dl>";
 
     if (rejected || data.status === "failed") {
-      html += `<div class="retry-action"><button type="button" class="secondary" id="retry-claim-btn">重新提交</button></div>`;
+      html += `<div class="retry-action"><button type="button" class="secondary" id="retry-claim-btn">${escapeHtml(t("claim.retry"))}</button></div>`;
     }
-    if (extraNote) html += `<p class="hint status-note">${escapeHtml(extraNote)}</p>`;
+    const noteText = resolveNote(extraNote);
+    if (noteText) html += `<p class="hint status-note">${escapeHtml(noteText)}</p>`;
 
     statusBox.innerHTML = html;
     if (emptyState) emptyState.hidden = true;
@@ -581,11 +955,11 @@
         const text = copyBtn.dataset.copy;
         try {
           await navigator.clipboard.writeText(text);
-          copyBtn.textContent = "✓ 已复制";
+          copyBtn.textContent = t("claim.copied");
           copyBtn.classList.add("is-copied");
         } catch {
           // 剪贴板不可用时选中哈希全文，便于手动复制
-          copyBtn.textContent = "复制失败";
+          copyBtn.textContent = t("claim.copyFailed");
           const hashEl = statusBox.querySelector(".hash-row .mono");
           if (hashEl) {
             const range = document.createRange();
@@ -596,7 +970,7 @@
           }
         }
         setTimeout(() => {
-          copyBtn.textContent = "复制";
+          copyBtn.textContent = t("claim.copy");
           copyBtn.classList.remove("is-copied");
         }, 1500);
       });
@@ -660,7 +1034,7 @@
         ? (cached.batch_status === "rejected" ? "rejected" : cached.status)
         : "";
       const stLabel = cached
-        ? (cached.batch_status === "rejected" ? STATUS_LABELS.failed : STATUS_LABELS[cached.status] || cached.status)
+        ? (cached.batch_status === "rejected" ? statusLabel("failed") : statusLabel(cached.status))
         : "";
       const activeCls = item.id === activeClaimId ? " is-active" : "";
       return (
@@ -703,17 +1077,17 @@
       res = await fetch(`/api/claims/${id}`, { headers: { accept: "application/json" } });
     } catch {
       if (gen !== pollGen) return;
-      renderClaimNote(id, "网络暂时不可用，自动重试中…");
+      renderClaimNote(id, { key: "note.networkRetry" });
       schedulePoll(id, gen);
       return;
     }
     if (gen !== pollGen) return;
     if (res.status === 404) {
-      renderClaimNote(id, "未找到该申请记录。");
+      renderClaimNote(id, { key: "note.notFound" });
       return;
     }
     if (!res.ok) {
-      renderClaimNote(id, `查询暂时失败（HTTP ${res.status}），自动重试中…`);
+      renderClaimNote(id, { key: "note.httpRetry", vars: { status: res.status } });
       schedulePoll(id, gen);
       return;
     }
@@ -746,7 +1120,7 @@
   function startPolling(id) {
     pollGen += 1; // 使旧申请的迟到响应失效
     const gen = pollGen;
-    renderClaimNote(id, "正在查询申请状态…");
+    renderClaimNote(id, { key: "note.checking" });
     poll(id, gen);
   }
 
@@ -754,10 +1128,10 @@
 
   // 基本输入检查（服务端校验为准）：非空、Pudge 前缀、bech32 字符集。
   function basicAddressCheck(address) {
-    if (!address) return "请输入收款地址。";
-    if (address.length > 120) return "地址过长，请检查输入。";
+    if (!address) return "err.emptyAddress";
+    if (address.length > 120) return "err.tooLongAddress";
     if (!/^ckt1[02-9ac-hj-np-z]+$/.test(address)) {
-      return "地址格式不正确：需要 Pudge 测试网地址（以 ckt1 开头的小写 bech32/bech32m）。";
+      return "err.invalidAddress";
     }
     return null;
   }
@@ -765,13 +1139,13 @@
   async function submit() {
     clearError();
     if (!isAssetAvailable(currentAsset)) {
-      showError(cwbtcUnavailableNote);
+      showError("cwbtc.unavailable");
       return;
     }
     const address = addressInput.value.trim();
-    const problem = basicAddressCheck(address);
-    if (problem) {
-      showError(problem);
+    const problemKey = basicAddressCheck(address);
+    if (problemKey) {
+      showError(problemKey);
       addressInput.focus();
       return;
     }
@@ -807,19 +1181,19 @@
           else if (body && body.error) detail = body.error;
         } catch { /* 保留 HTTP 状态说明 */ }
         if (res.status === 429) {
-          showError(`已达到领取上限：${detail}。额度会按规则自动恢复（429）。`);
+          showError("err.rateLimit", { detail });
         } else if (res.status === 409) {
-          showError(`申请与之前记录冲突：${detail}。修改地址或数量后可重新提交（409）。`);
+          showError("err.conflict", { detail });
         } else if (res.status === 400) {
-          showError(`请求无效：${detail}（400）。`);
+          showError("err.badRequest", { detail });
         } else {
-          showError(`服务暂时不可用，请稍后再试（HTTP ${res.status}）。`);
+          showError("err.serverError", { status: res.status });
         }
         return;
       }
       const data = await res.json().catch(() => null);
       if (!data || typeof data.id !== "number") {
-        showError("服务响应无法解析，请稍后重试。");
+        showError("err.badResponse");
         return;
       }
       // 受理成功：把申请 ID 记到提交快照的参数名下，刷新后可经 URL hash
@@ -837,7 +1211,7 @@
         }
       }
     } catch {
-      showError("网络中断，无法确认是否已提交。直接重试即可，不会重复领取。");
+      showError("err.network");
     } finally {
       inflight = false;
       setBusy(false);
@@ -849,7 +1223,11 @@
     submit();
   });
 
-  /* ---------- init: deep link + restore ---------- */
+  /* ---------- init: language + deep link + restore ---------- */
+
+  if (currentLang !== "zh") {
+    applyLanguage(currentLang, false);
+  }
 
   const queryAsset = new URLSearchParams(location.search).get("asset");
   const deepLinked = queryAsset === "cwbtc" || queryAsset === "ckb";
@@ -875,7 +1253,7 @@
   })();
 
   if (restoreId !== null) {
-    renderClaimNote(restoreId, "已恢复上次提交的申请，继续查询状态…");
+    renderClaimNote(restoreId, { key: "note.restored" });
     // 捕获恢复代际：与 startPolling/poll 同一代际约束。此后任何新提交
     // 都会自增 pollGen，本恢复的迟到响应一律不得回填表单、覆盖 UI 或
     // 为旧 ID 续排轮询。

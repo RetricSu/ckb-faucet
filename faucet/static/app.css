@@ -235,6 +235,51 @@ code, .mono {
   color: var(--text-3);
 }
 
+.nav-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.lang-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.lang-btn:hover {
+  color: var(--text);
+}
+
+.lang-btn.is-active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
 /* mobile nav dropdown */
 .mobile-nav {
   display: none;
@@ -284,6 +329,27 @@ code, .mono {
 
 .mobile-nav-panel a:hover {
   background: var(--surface-2);
+}
+
+.mobile-lang-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.mobile-lang-row .lang-btn {
+  padding: 6px 8px;
+  text-align: center;
+  border: 1px solid transparent;
+}
+
+.mobile-lang-row .lang-btn.is-active {
+  border-color: var(--border);
+  background: var(--surface-2);
+  box-shadow: none;
 }
 
 /* ---- mode banner (mock / config error only) ---- */
@@ -1606,6 +1672,7 @@ fieldset.field {
   #address,
   .paste-btn,
   .nav-link,
+  .lang-btn,
   .recent-item,
   .faq-item summary::after {
     transition: background-color 140ms var(--ease),

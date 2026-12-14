@@ -433,6 +433,55 @@ const ok = (name, cond, extra = "") => {
     await cfgCtx.close();
   }
 
+  // 11f. 中英文多语言切换：桌面切换、状态区同步重绘、刷新持久化、?lang=en 深链与 320px 窄屏无溢出
+  {
+    const i18nCtx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+    const i18nPage = await i18nCtx.newPage();
+    await i18nPage.route("**/api/claims/11", (route) => route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: 11, asset: "ckb", address: ADDR, amount: 10000, amount_base: 10000,
+        status: "confirmed", batch_status: "confirmed", batch_id: 1,
+        tx_hash: FULL_TX_HASH, request_id: "i18n-11", created_at: 1796887042, rejection_reason: null,
+      }),
+    }));
+    await i18nPage.goto(`${BASE}/#claim=11`);
+    await i18nPage.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
+    await i18nPage.click('.topbar-nav [data-lang="en"]');
+    ok("i18n: switch to EN updates html lang, title, h1, CTA, and status",
+      (await i18nPage.evaluate(() => document.documentElement.lang)) === "en"
+        && (await i18nPage.locator("h1").textContent()) === "CKB Testnet Faucet"
+        && (await i18nPage.locator("#submit").textContent()) === "Claim 10,000 CKB"
+        && (await i18nPage.locator("#status .state").textContent()).includes("Confirmed"));
+    await i18nPage.reload();
+    await i18nPage.waitForSelector("#claim-form");
+    ok("i18n: EN persists across reload",
+      (await i18nPage.evaluate(() => document.documentElement.lang)) === "en"
+        && (await i18nPage.locator("h1").textContent()) === "CKB Testnet Faucet");
+    await i18nPage.click('.topbar-nav [data-lang="zh"]');
+    ok("i18n: switch back to ZH restores Chinese UI",
+      (await i18nPage.evaluate(() => document.documentElement.lang)) === "zh-CN"
+        && (await i18nPage.locator("h1").textContent()) === "CKB 测试网水龙头");
+    await i18nCtx.close();
+
+    // ?lang=en 深链 + 320px 窄屏无横向溢出 + 移动端菜单切换语言
+    const enMobileCtx = await browser.newContext({ viewport: { width: 320, height: 800 } });
+    const enMobilePage = await enMobileCtx.newPage();
+    await enMobilePage.goto(`${BASE}/?lang=en`);
+    await enMobilePage.waitForSelector("#claim-form");
+    const enScrollW = await enMobilePage.evaluate(() => document.documentElement.scrollWidth);
+    ok("i18n: ?lang=en loads English and fits @320 without overflow",
+      (await enMobilePage.locator("h1").textContent()) === "CKB Testnet Faucet" && enScrollW <= 320,
+      `scrollWidth=${enScrollW}`);
+    await enMobilePage.click("#tab-cwbtc");
+    ok("i18n: tab switch preserves ?lang=en", enMobilePage.url().includes("lang=en") && enMobilePage.url().includes("asset=cwbtc"));
+    await enMobilePage.click(".mobile-nav-btn");
+    await enMobilePage.click('.mobile-nav-panel [data-lang="zh"]');
+    ok("i18n: mobile menu switches back to ZH",
+      (await enMobilePage.locator("h1").textContent()) === "CKB 测试网水龙头");
+    await enMobileCtx.close();
+  }
+
   // 12. 宽屏截图（?asset=cwbtc 深链不被恢复逻辑覆盖）
   await page.setViewportSize({ width: 1100, height: 900 });
   await page.goto(BASE + "/?asset=cwbtc");
