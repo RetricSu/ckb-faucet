@@ -70,7 +70,7 @@ bash faucet/scripts/publish-ghcr.sh --version v0.1.1
 - 运行 `verify-release-image.sh`（含 loopback `pudge_stub` 实模式启动冒烟；无 Rust 工具链的最小环境可显式加 `--skip-startup-smoke` 仅做 OCI + 缺密钥拒绝启动检查）。
 - 传入 `--push`、`--force-retag` 或 `--no-latest` 会以退出码 2 直接拒绝。
 
-离线自测首发门禁（无需 GHCR 凭据、不访问外网）：
+离线自测首发门禁（无需 GHCR 凭据、不访问外网）。完整的 workflow 结构断言需要在运行脚本的 Python 环境安装 PyYAML，缺失时脚本会提示仅执行基础文本检查。
 
 ```sh
 bash faucet/scripts/test-release-gate.sh

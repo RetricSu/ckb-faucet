@@ -622,7 +622,9 @@ except ImportError:
     assert not re.search(r"^\s+workflow_dispatch:", text, re.M)
     assert '"v0.1.1"' in text and "cancel-in-progress: false" in text
     assert not re.search(r"type=raw,value=latest", text)
-print("Workflow static invariants OK")
+    print("SKIP: full workflow YAML assertions require PyYAML; basic text checks passed", file=sys.stderr)
+else:
+    print("Workflow static invariants OK")
 EOF
 ok "workflow enforces tag-only v0.1.1, least-privilege per-job packages permissions, remote tag-object fetch + --tag-ref, no workflow_dispatch/latest, gate+verify before push"
 
