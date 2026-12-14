@@ -2,9 +2,9 @@
 
 CKB Pudge 测试网水龙头，支持原生 CKB 和 cWBTC。一个 Rust/Axum 服务同时提供领取页面、静态资源和申请 API，使用 SQLite 保存申请队列及发放状态。服务结构见[架构说明](docs/architecture.md)。
 
-![Pudge 实模式领取页，包含 CKB 和 cWBTC 标签、领取表单、申请状态及额度规则](docs/images/faucet-pudge-real.png)
+![Pudge 测试网水龙头领取页，包含顶栏网络状态、CKB 与 cWBTC 资产切换、地址实时校验、竖向进度时间线、额度规则与常见问题](docs/images/faucet-pudge-real.png)
 
-截图取自连接 Pudge 测试网的本地实模式实例，运行时只接单。
+截图展示 Pudge 测试网双资产领取页与已确认申请的进度时间线。
 
 ## 1. 从 GHCR 部署和运维
 
@@ -51,10 +51,10 @@ cargo run --locked --manifest-path faucet/Cargo.toml --bin faucet -- \
 curl -fsS http://127.0.0.1:3000/api/config
 ```
 
-双资产实模式应返回 `mode=pudge-real`、`network=ckb_testnet` 和 `assets=["ckb","cwbtc"]`，页面右上角显示「Pudge 实模式」。
+双资产实模式应返回 `mode=pudge-real`、`network=ckb_testnet` 和 `assets=["ckb","cwbtc"]`，页面顶栏显示「Pudge Testnet」。
 
 - **看到「本地模拟」或 `mode=mock`**。检查访问的端口是否还在指向旧进程，例如用 `lsof -nP -iTCP:3000 -sTCP:LISTEN` 查看。停掉旧的模拟进程，再用上面的完整 `cargo run` 命令和单独的 SQLite 路径启动。显式启用 `--features local-mock` 会使默认模式变为模拟。
-- **看到「Pudge 实模式」，但申请一直排队**。上面的 `--no-sender` 只接单。联调链上发放时，先确认钱包有对应资产和足够的 CKB 容量与手续费，再去掉 `--no-sender`，并检查终端没有设置 `FAUCET_NO_SENDER=true`。
+- **看到「Pudge Testnet」，但申请一直排队**。上面的 `--no-sender` 只接单。联调链上发放时，先确认钱包有对应资产和足够的 CKB 容量与手续费，再去掉 `--no-sender`，并检查终端没有设置 `FAUCET_NO_SENDER=true`。
 - **钱包地址与私钥不匹配**。若钱包由仓库根目录的 `keygen` 工具生成，它打印的地址编码可能与 faucet 要求的格式不同。把钱包 JSON 的 `address` 设为 `""`，由 faucet 从私钥派生。
 - **节点被拒绝**。自定义端点可传 `--pudge-rpc` 与 `--pudge-indexer`。RPC 必须是 Pudge 测试网，`ckb_dev` 会被拒绝。
 

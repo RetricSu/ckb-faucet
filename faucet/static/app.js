@@ -1,6 +1,6 @@
 /* CKB 测试网水龙头 · Pudge 领取页
  *
- * 同源调用 POST /api/claims 与 GET /api/claims/{id}（faucet/README.md）。
+ * 同源调用 POST /api/claims、GET /api/claims/{id}、GET /api/config、GET /healthz。
  * 浏览器只做基本输入检查，地址/额度以服务端校验为准。
  *
  * 幂等语义：同一逻辑申请 = 资产 + 地址 + 金额。相同参数的连续点击、
@@ -33,49 +33,104 @@
     assets: ["ckb", "cwbtc"],
     ready: false,
   };
-  const cwbtcUnavailableNote = "当前实模式仅开放 CKB 真实发放，cWBTC 暂未开放。";
+  const cwbtcUnavailableNote = "当前仅开放 CKB 领取，cWBTC 暂未开放。";
+
+  const $ = (sel) => document.querySelector(sel);
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const panel = $("#claim-panel");
+  const form = $("#claim-form");
+  const addressInput = $("#address");
+  const addressFeedback = $("#address-feedback");
+  const inputWrap = addressInput ? addressInput.closest(".input-wrap") : null;
+  const pasteBtn = $("#paste-btn");
+  const amountCkb = $("#amount-ckb");
+  const amountCwbtc = $("#amount-cwbtc");
+  const submitBtn = $("#submit");
+  const errorBox = $("#error");
+  const statusBox = $("#status");
+  const emptyState = $("#status-empty");
+  const recentSection = $("#recent-claims");
+  const recentList = $("#recent-list");
+  const modeBanner = $("#mode-banner");
+  const modeBannerText = $("#mode-banner-text");
+  const configRetryBtn = $("#config-retry");
+  const navExplorer = $("#nav-explorer");
+  const mobileNavExplorer = $("#mobile-nav-explorer");
+
+  let currentAsset = "ckb";
+  let pollTimer = null;
+  let elapsedTimer = null;
+  let pollGen = 0; // 查询代际：只有最新一代可更新 UI 并安排下一轮
+  let inflight = false; // 提交防重入
+  let lastRendered = null; // 最近一次渲染输入，供迟到的服务模式配置补齐链接
+  let activeClaimId = null;
+  const recentStatusCache = new Map(); // claimId -> { status, batch_status }
 
   function isAssetAvailable(asset) {
     return service.ready && (service.mode !== "pudge-real" || service.assets.includes(asset));
   }
 
+  function updateExplorerLinks() {
+    const url = service.explorer || null;
+    for (const el of [navExplorer, mobileNavExplorer]) {
+      if (!el) continue;
+      if (url) {
+        el.href = url;
+        el.hidden = false;
+      } else {
+        el.hidden = true;
+      }
+    }
+  }
+
+  function setModePill(mode, label, srText) {
+    const modePill = $("#mode-pill");
+    if (!modePill) return;
+    modePill.dataset.mode = mode;
+    const textEl = modePill.querySelector(".mode-label");
+    if (textEl) textEl.textContent = label;
+    else modePill.textContent = label;
+    const srEl = $("#mode-sr");
+    if (srEl) srEl.textContent = srText || "";
+  }
+
   function applyServiceConfig() {
     service.ready = true;
-    const banner = $("#mode-banner");
-    if (banner) banner.classList.remove("is-error");
+    if (modeBanner) modeBanner.classList.remove("is-error");
+    if (configRetryBtn) configRetryBtn.hidden = true;
+
     if (service.mode === "mock") {
       // 仅测试专用 local-mock 构建会返回该模式。
       document.title = "CKB 测试网水龙头 · 本地演示";
       STATUS_LABELS.confirmed = "已上链（本地模拟）";
       STATUS_LABELS.broadcast = "已广播";
       service.explorer = null;
+      updateExplorerLinks();
       const tagline = $(".tagline");
-      if (tagline) tagline.textContent = "同一页面领取 CKB 与 cWBTC · 面向开发者的本地演示环境";
-      if (banner) {
-        banner.textContent = "当前为本地模拟：交易哈希由确定性的 mock RPC 生成，可复制核对，但不会广播上链，也不提供链上链接。";
+      if (tagline) tagline.textContent = "本地模拟环境 · 在同一页面体验 CKB 与 cWBTC 领取流程";
+      if (modeBanner && modeBannerText) {
+        modeBannerText.textContent = "本地模拟环境：交易哈希为确定性模拟结果，不会广播至链上，也不提供区块浏览器链接。";
+        modeBanner.hidden = false;
       }
-      const modePill = $("#mode-pill");
-      if (modePill) {
-        modePill.textContent = "本地模拟";
-        modePill.dataset.mode = "local-mock";
-      }
+      setModePill("local-mock", "本地模拟", "");
       setBusy(inflight);
       if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
       return;
     }
+
     STATUS_LABELS.confirmed = "已上链";
     STATUS_LABELS.broadcast = "已广播（Pudge 交易池）";
     const hasCwbtc = service.assets.includes("cwbtc");
+    updateExplorerLinks();
+
     const tagline = $(".tagline");
     if (tagline) {
       tagline.textContent = hasCwbtc
-        ? "Pudge 测试网 · 当前支持 CKB 与 cWBTC 真实发放"
-        : "Pudge 测试网 · 当前支持 CKB 真实发放";
+        ? "为 Pudge 测试网地址发放 CKB 与 cWBTC，通常 1 分钟内确认上链。"
+        : "为 Pudge 测试网地址发放 CKB，通常 1 分钟内确认上链。";
     }
-    if (banner) {
-      banner.textContent = hasCwbtc
-        ? "当前为 Pudge 测试网真实发放模式（ckb_testnet）：CKB 与 cWBTC 均为真实链上交易，确认后可通过交易哈希在区块浏览器核对。"
-        : "当前为 Pudge 测试网真实发放模式（ckb_testnet）：交易为真实链上交易，确认后可通过交易哈希在区块浏览器核对。";
+    if (modeBanner) {
+      modeBanner.hidden = true;
     }
     const cwbtcTab = $("#tab-cwbtc");
     if (cwbtcTab) {
@@ -83,59 +138,63 @@
       cwbtcTab.title = hasCwbtc ? "" : cwbtcUnavailableNote;
       if (!hasCwbtc) cwbtcTab.tabIndex = 0;
     }
+    const disabledBadge = $("#cwbtc-disabled-badge");
+    if (disabledBadge) disabledBadge.hidden = hasCwbtc;
     const unavailableHint = $("#cwbtc-unavailable");
     if (unavailableHint) unavailableHint.hidden = hasCwbtc;
-    const modePill = $("#mode-pill");
-    if (modePill) {
-      modePill.textContent = "Pudge 实模式";
-      modePill.dataset.mode = "pudge-real";
-    }
-    if (currentAsset === "cwbtc" && !hasCwbtc) setBusy(inflight);
+
+    setModePill("pudge-real", "Pudge Testnet", "（Pudge 实模式）");
     setBusy(inflight);
     // 若申请先于 /api/config 返回，补齐实模式文案与区块浏览器链接。
     if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
   }
 
-  fetch("/api/config")
-    .then((res) => (res.ok ? res.json() : null))
-    .then((cfg) => {
-      if (cfg && typeof cfg.mode === "string") {
-        service.mode = cfg.mode;
-        service.network = cfg.network || cfg.mode;
-        service.explorer = cfg.explorer || null;
-        service.assets = Array.isArray(cfg.assets) ? cfg.assets : ["ckb", "cwbtc"];
-        applyServiceConfig();
-      } else {
-        throw new Error("invalid /api/config");
-      }
+  function loadServiceConfig() {
+    if (configRetryBtn) configRetryBtn.disabled = true;
+    fetch("/api/config")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((cfg) => {
+        if (cfg && typeof cfg.mode === "string") {
+          service.mode = cfg.mode;
+          service.network = cfg.network || cfg.mode;
+          service.explorer = cfg.explorer || null;
+          service.assets = Array.isArray(cfg.assets) ? cfg.assets : ["ckb", "cwbtc"];
+          applyServiceConfig();
+        } else {
+          throw new Error("invalid /api/config");
+        }
+      })
+      .catch(() => {
+        // 配置读取失败时保持禁用提交，绝不回退为本地模拟文案。
+        if (modeBanner && modeBannerText) {
+          modeBannerText.textContent = "无法连接水龙头服务（/api/config），已暂停领取。";
+          modeBanner.classList.add("is-error");
+          modeBanner.hidden = false;
+        }
+        if (configRetryBtn) {
+          configRetryBtn.hidden = false;
+          configRetryBtn.disabled = false;
+        }
+        setBusy(inflight);
+      });
+  }
+
+  if (configRetryBtn) {
+    configRetryBtn.addEventListener("click", () => loadServiceConfig());
+  }
+  loadServiceConfig();
+
+  // 页脚服务健康度（一次性探测，不阻塞主流程）
+  fetch("/healthz")
+    .then((res) => {
+      if (!res.ok) throw new Error("unhealthy");
     })
     .catch(() => {
-      // 配置读取失败时保持禁用提交，绝不回退为本地模拟文案。
-      const banner = $("#mode-banner");
-      if (banner) {
-        banner.textContent = "无法读取服务配置（/api/config），已暂停提交；请刷新页面重试。";
-        banner.classList.add("is-error");
-      }
-      setBusy(inflight);
+      const el = $("#health-status");
+      const label = $("#health-label");
+      if (el) el.dataset.health = "error";
+      if (label) label.textContent = "异常";
     });
-
-  const $ = (sel) => document.querySelector(sel);
-  const tabs = [...document.querySelectorAll('[role="tab"]')];
-  const panel = $("#claim-panel");
-  const form = $("#claim-form");
-  const addressInput = $("#address");
-  const amountCkb = $("#amount-ckb");
-  const amountCwbtc = $("#amount-cwbtc");
-  const submitBtn = $("#submit");
-  const errorBox = $("#error");
-  const statusBox = $("#status");
-  const emptyState = $("#status-empty");
-
-  let currentAsset = "ckb";
-  let pollTimer = null;
-  let pollGen = 0; // 查询代际：只有最新一代可更新 UI 并安排下一轮
-  let inflight = false; // 提交防重入
-  let lastRendered = null; // 最近一次渲染输入，供迟到的服务模式配置补齐链接
 
   /* ---------- storage ---------- */
 
@@ -193,10 +252,8 @@
   }
 
   function currentParams() {
-    const amount =
-      currentAsset === "ckb"
-        ? Number(form.querySelector('input[name="amount"]:checked').value)
-        : 100;
+    const checked = form.querySelector('input[name="amount"]:checked');
+    const amount = currentAsset === "ckb" ? Number(checked ? checked.value : 10000) : 100;
     return { asset: currentAsset, address: addressInput.value.trim(), amount };
   }
 
@@ -227,11 +284,99 @@
     writeApps(apps);
   }
 
-  /* ---------- tabs ---------- */
+  /* ---------- paste & live address validation ---------- */
+
+  if (pasteBtn && navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+    pasteBtn.hidden = false;
+    if (inputWrap) inputWrap.classList.add("has-paste");
+    pasteBtn.addEventListener("click", async () => {
+      try {
+        const text = (await navigator.clipboard.readText()).trim();
+        if (text) {
+          addressInput.value = text;
+          updateAddressFeedback();
+          clearError();
+          addressInput.focus();
+        }
+      } catch {
+        addressInput.focus();
+      }
+    });
+  }
+
+  function updateAddressFeedback() {
+    if (!addressFeedback) return;
+    const val = addressInput.value.trim();
+    if (!val) {
+      addressFeedback.hidden = true;
+      addressFeedback.textContent = "";
+      addressFeedback.className = "field-feedback";
+      addressInput.removeAttribute("aria-invalid");
+      return;
+    }
+    if (val.length > 120) {
+      addressFeedback.textContent = "地址过长，请检查是否粘贴了多余内容";
+      addressFeedback.className = "field-feedback is-invalid";
+      addressFeedback.hidden = false;
+      addressInput.setAttribute("aria-invalid", "true");
+      return;
+    }
+    if (!val.startsWith("ckt1")) {
+      addressFeedback.textContent = "这不是测试网地址（应以 ckt1 开头）";
+      addressFeedback.className = "field-feedback is-invalid";
+      addressFeedback.hidden = false;
+      addressInput.setAttribute("aria-invalid", "true");
+      return;
+    }
+    if (!/^ckt1[02-9ac-hj-np-z]+$/.test(val)) {
+      addressFeedback.textContent = "地址包含无效字符，请使用小写 bech32/bech32m 地址";
+      addressFeedback.className = "field-feedback is-invalid";
+      addressFeedback.hidden = false;
+      addressInput.setAttribute("aria-invalid", "true");
+      return;
+    }
+    if (val.length < 40) {
+      addressFeedback.hidden = true;
+      addressFeedback.textContent = "";
+      addressInput.removeAttribute("aria-invalid");
+      return;
+    }
+    addressFeedback.textContent = "✓ 测试网地址格式有效";
+    addressFeedback.className = "field-feedback is-valid";
+    addressFeedback.hidden = false;
+    addressInput.removeAttribute("aria-invalid");
+  }
+
+  addressInput.addEventListener("input", () => {
+    updateAddressFeedback();
+    clearError();
+  });
+
+  /* ---------- tabs & dynamic CTA ---------- */
+
+  function formatSubmitLabel() {
+    const p = currentParams();
+    if (p.asset === "cwbtc") return "领取 100 cWBTC";
+    return `领取 ${Number(p.amount).toLocaleString("en-US")} CKB`;
+  }
+
+  function setBusy(busy) {
+    submitBtn.disabled = busy || !isAssetAvailable(currentAsset);
+    if (busy) {
+      submitBtn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>提交中…</span>';
+    } else {
+      submitBtn.textContent = formatSubmitLabel();
+    }
+  }
+
+  form.querySelectorAll('input[name="amount"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      if (!inflight) setBusy(false);
+    });
+  });
 
   function setAsset(asset, updateUrl) {
     currentAsset = asset;
-    const tabs = [...document.querySelectorAll('[role="tab"]')];
     // 未开放的资产 Tab 保持可聚焦（aria-disabled=true），键盘用户仍能
     // 移到该 Tab 并读到「暂未开放」提示；可用 Tab 维持漫游 tabindex。
     for (const tab of tabs) {
@@ -273,8 +418,14 @@
 
   /* ---------- errors ---------- */
 
+  const ERROR_SVG =
+    '<svg class="error-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">' +
+    '<circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.4"/>' +
+    '<path d="M8 4.8v3.8M8 11.1v.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+    "</svg>";
+
   function showError(message) {
-    errorBox.textContent = message;
+    errorBox.innerHTML = `${ERROR_SVG}<span>${escapeHtml(message)}</span>`;
     errorBox.hidden = false;
   }
 
@@ -291,18 +442,45 @@
     }[c]));
   }
 
-  function setBusy(busy) {
-    submitBtn.disabled = busy || !isAssetAvailable(currentAsset);
-    submitBtn.textContent = busy ? "提交中…" : "领取";
+  function formatLocalTime(epochSec) {
+    if (typeof epochSec !== "number" || !Number.isFinite(epochSec)) return "";
+    const d = new Date(epochSec * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
-  // 紧凑四段进度：受理 → 组批 → 广播 → 确认（不拆多步提交）。
-  const PROGRESS_STEPS = ["queued", "batched", "broadcast", "confirmed"];
-  const PROGRESS_NAMES = ["受理", "组批", "广播", "确认"];
+  function formatElapsed(epochSec) {
+    if (typeof epochSec !== "number" || !Number.isFinite(epochSec)) return "";
+    const sec = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
+    if (sec < 60) return `已用时 ${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `已用时 ${m}m ${s}s`;
+  }
 
-  function renderSteps(stateKey, hasStatus) {
+  function stopElapsedTimer() {
+    if (elapsedTimer !== null) {
+      clearInterval(elapsedTimer);
+      elapsedTimer = null;
+    }
+  }
+
+  const CHECK_SVG =
+    '<svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">' +
+    '<path d="M2.5 6.2 4.9 8.6 9.5 3.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+    "</svg>";
+
+  // 四段竖向时间线：已受理 → 已组批 → 已广播 → 已上链。
+  const PROGRESS_STEPS = ["queued", "batched", "broadcast", "confirmed"];
+  const PROGRESS_NAMES = ["已受理", "已组批", "已广播", "已上链"];
+
+  function renderSteps(stateKey, hasStatus, createdAt) {
     const failed = stateKey === "failed" || stateKey === "rejected";
     const activeIdx = PROGRESS_STEPS.indexOf(stateKey);
+    const createdStr = formatLocalTime(createdAt);
+    const isTerminal = failed || stateKey === "confirmed";
+
     // 公共接口把 batched/broadcast 阶段的拒绝统一记为 claims.status='failed'，
     // 不暴露具体失败阶段；失败态只标整体失败，不误指某一阶段。
     const items = PROGRESS_NAMES.map((name, i) => {
@@ -316,13 +494,29 @@
       } else if (i === activeIdx) {
         cls = "is-current";
       }
-      return `<li class="claim-step${cls ? " " + cls : ""}"><span class="step-index">${i + 1}</span>${name}</li>`;
+      const icon = cls === "is-done" ? CHECK_SVG : "";
+      let meta = "";
+      if (i === 0 && createdStr && !failed) {
+        meta = `<span class="step-meta">${escapeHtml(createdStr)}</span>`;
+      } else if (cls === "is-current" && !isTerminal && typeof createdAt === "number") {
+        meta = `<span class="step-meta" data-elapsed="${createdAt}">${escapeHtml(formatElapsed(createdAt))}</span>`;
+      }
+      return (
+        `<li class="claim-step${cls ? " " + cls : ""}">` +
+        `<span class="step-node" aria-hidden="true">${icon}</span>` +
+        `<span class="step-label">${name}</span>` +
+        meta +
+        `</li>`
+      );
     }).join("");
     return `<ol class="claim-steps${failed ? " has-failed" : ""}" aria-label="发放进度">${items}</ol>`;
   }
 
   function renderClaim(data, extraNote) {
     lastRendered = { data, extraNote };
+    activeClaimId = data.id;
+    stopElapsedTimer();
+
     const rejected = data.batch_status === "rejected";
     const stateKey = rejected ? "rejected" : data.status;
     const hasStatus = Boolean(data.status);
@@ -332,10 +526,14 @@
         ? STATUS_LABELS.failed
         : STATUS_LABELS[data.status] || data.status;
 
+    if (hasStatus) {
+      recentStatusCache.set(data.id, { status: data.status, batch_status: data.batch_status });
+    }
+
     const assetLabel = data.asset === "ckb" ? "CKB" : "cWBTC";
     let html = `<div class="status-top"><h2>申请 #${data.id}</h2>` +
       `<span class="state" data-state="${escapeHtml(hasStatus ? stateKey : "pending")}">${escapeHtml(label)}</span></div>`;
-    html += renderSteps(stateKey, hasStatus);
+    html += renderSteps(stateKey, hasStatus, data.created_at);
     html += `<dl>`;
     html += `<dt>资产</dt><dd>${assetLabel}</dd>`;
     html += `<dt>金额</dt><dd>${Number(data.amount).toLocaleString("en-US")} ${assetLabel}</dd>`;
@@ -347,17 +545,35 @@
       html += `<dt>交易哈希</dt><dd><div class="hash-row">` +
         `<span class="mono">${escapeHtml(data.tx_hash)}</span>` +
         `<button type="button" class="secondary" data-copy="${escapeHtml(data.tx_hash)}">复制</button>` +
-        (link ? `<a class="secondary" href="${escapeHtml(link)}" target="_blank" rel="noopener">区块浏览器</a>` : "") +
-        `</div><p class="hint">${link ? "Pudge（ckb_testnet）链上交易，可在区块浏览器核对。" : service.mode === "mock" ? "本地模拟哈希，仅可复制核对，无链上链接。" : "交易哈希已记录；待服务配置恢复后可核对链上链接。"}</p></dd>`;
+        (link ? `<a class="secondary" href="${escapeHtml(link)}" target="_blank" rel="noopener">区块浏览器 ↗</a>` : "") +
+        `</div><p class="hint">${link ? "Pudge（ckb_testnet）链上交易，可在区块浏览器核对。" : service.mode === "mock" ? "本地模拟哈希，仅可复制核对，无链上链接。" : "交易哈希已记录，服务配置恢复后可查看链上链接。"}</p></dd>`;
     }
     if (rejected && data.rejection_reason) {
       html += `<dt>原因</dt><dd class="reason">${escapeHtml(data.rejection_reason)}</dd>`;
     }
     html += "</dl>";
+
+    if (rejected || data.status === "failed") {
+      html += `<div class="retry-action"><button type="button" class="secondary" id="retry-claim-btn">重新提交</button></div>`;
+    }
     if (extraNote) html += `<p class="hint status-note">${escapeHtml(extraNote)}</p>`;
+
     statusBox.innerHTML = html;
     if (emptyState) emptyState.hidden = true;
     statusBox.hidden = false;
+
+    // 实时用时刷新
+    const elapsedEl = statusBox.querySelector("[data-elapsed]");
+    if (elapsedEl) {
+      const ts = Number(elapsedEl.dataset.elapsed);
+      elapsedTimer = setInterval(() => {
+        if (!document.contains(elapsedEl)) {
+          stopElapsedTimer();
+          return;
+        }
+        elapsedEl.textContent = formatElapsed(ts);
+      }, 1000);
+    }
 
     const copyBtn = statusBox.querySelector("[data-copy]");
     if (copyBtn) {
@@ -365,7 +581,8 @@
         const text = copyBtn.dataset.copy;
         try {
           await navigator.clipboard.writeText(text);
-          copyBtn.textContent = "已复制";
+          copyBtn.textContent = "✓ 已复制";
+          copyBtn.classList.add("is-copied");
         } catch {
           // 剪贴板不可用时选中哈希全文，便于手动复制
           copyBtn.textContent = "复制失败";
@@ -378,9 +595,91 @@
             sel.addRange(range);
           }
         }
-        setTimeout(() => { copyBtn.textContent = "复制"; }, 1500);
+        setTimeout(() => {
+          copyBtn.textContent = "复制";
+          copyBtn.classList.remove("is-copied");
+        }, 1500);
       });
     }
+
+    const retryBtn = statusBox.querySelector("#retry-claim-btn");
+    if (retryBtn) {
+      retryBtn.addEventListener("click", () => {
+        if (data.asset === "ckb" || data.asset === "cwbtc") setAsset(data.asset, true);
+        if (data.address && data.address !== "—") {
+          addressInput.value = data.address;
+          updateAddressFeedback();
+        }
+        if (data.asset === "ckb") {
+          const radio = form.querySelector(`input[name="amount"][value="${data.amount}"]`);
+          if (radio) radio.checked = true;
+          setBusy(inflight);
+        }
+        addressInput.focus();
+      });
+    }
+
+    renderRecentClaims();
+  }
+
+  /* ---------- recent claims ---------- */
+
+  function recentItemsFromStorage() {
+    const apps = readApps();
+    const list = [];
+    for (const key of Object.keys(apps)) {
+      const rec = apps[key];
+      if (!rec || typeof rec.claimId !== "number") continue;
+      const parts = key.split("|");
+      if (parts.length < 3) continue;
+      list.push({
+        id: rec.claimId,
+        asset: parts[0],
+        address: parts[1],
+        amount: Number(parts[2]),
+      });
+    }
+    list.sort((a, b) => b.id - a.id);
+    return list.slice(0, 5);
+  }
+
+  function renderRecentClaims() {
+    if (!recentSection || !recentList) return;
+    const items = recentItemsFromStorage();
+    // 只有至少 2 条记录时才展示历史列表，避免与当前展示的唯一申请重复
+    if (items.length < 2) {
+      recentSection.hidden = true;
+      return;
+    }
+    recentSection.hidden = false;
+    recentList.innerHTML = items.map((item) => {
+      const assetLabel = item.asset === "ckb" ? "CKB" : "cWBTC";
+      const amt = `${Number(item.amount).toLocaleString("en-US")} ${assetLabel}`;
+      const cached = recentStatusCache.get(item.id);
+      const stateKey = cached
+        ? (cached.batch_status === "rejected" ? "rejected" : cached.status)
+        : "";
+      const stLabel = cached
+        ? (cached.batch_status === "rejected" ? STATUS_LABELS.failed : STATUS_LABELS[cached.status] || cached.status)
+        : "";
+      const activeCls = item.id === activeClaimId ? " is-active" : "";
+      return (
+        `<li><button type="button" class="recent-item${activeCls}" data-recent-id="${item.id}">` +
+        `<span class="recent-left"><span class="recent-id">#${item.id}</span>` +
+        `<span class="recent-amount">${escapeHtml(amt)}</span></span>` +
+        (stLabel ? `<span class="recent-status" data-state="${escapeHtml(stateKey)}">${escapeHtml(stLabel)}</span>` : "") +
+        `</button></li>`
+      );
+    }).join("");
+
+    recentList.querySelectorAll("[data-recent-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = Number(btn.dataset.recentId);
+        if (!Number.isFinite(id) || id === activeClaimId) return;
+        history.replaceState(null, "", `${location.search}#claim=${id}`);
+        startPolling(id);
+      });
+    });
   }
 
   /* ---------- polling ----------
@@ -410,7 +709,7 @@
     }
     if (gen !== pollGen) return;
     if (res.status === 404) {
-      renderClaimNote(id, "未找到该申请，可能来自另一个数据库文件。");
+      renderClaimNote(id, "未找到该申请记录。");
       return;
     }
     if (!res.ok) {
@@ -456,9 +755,9 @@
   // 基本输入检查（服务端校验为准）：非空、Pudge 前缀、bech32 字符集。
   function basicAddressCheck(address) {
     if (!address) return "请输入收款地址。";
-    if (address.length > 120) return "地址过长。";
+    if (address.length > 120) return "地址过长，请检查输入。";
     if (!/^ckt1[02-9ac-hj-np-z]+$/.test(address)) {
-      return "地址格式不正确：需要 Pudge 测试网地址（ckt1 开头的小写 bech32/bech32m）。";
+      return "地址格式不正确：需要 Pudge 测试网地址（以 ckt1 开头的小写 bech32/bech32m）。";
     }
     return null;
   }
@@ -508,13 +807,13 @@
           else if (body && body.error) detail = body.error;
         } catch { /* 保留 HTTP 状态说明 */ }
         if (res.status === 429) {
-          showError(`额度暂时不可用（429）：${detail}`);
+          showError(`已达到领取上限：${detail}。额度会按规则自动恢复（429）。`);
         } else if (res.status === 409) {
-          showError(`申请冲突（409）：${detail}。修改任一参数即会开启新申请。`);
+          showError(`申请与之前记录冲突：${detail}。修改地址或数量后可重新提交（409）。`);
         } else if (res.status === 400) {
-          showError(`请求无效（400）：${detail}`);
+          showError(`请求无效：${detail}（400）。`);
         } else {
-          showError(`服务暂时不可用（HTTP ${res.status}）：${detail}。可稍后重试。`);
+          showError(`服务暂时不可用，请稍后再试（HTTP ${res.status}）。`);
         }
         return;
       }
@@ -528,8 +827,17 @@
       recordClaimId(snapshot, data.id);
       history.replaceState(null, "", `${location.search}#claim=${data.id}`);
       startPolling(data.id);
+
+      // 窄屏下自动滚动到状态区，尊重 reduced-motion
+      if (window.matchMedia("(max-width: 1023px)").matches) {
+        const rail = $(".status-rail");
+        if (rail && typeof rail.scrollIntoView === "function") {
+          const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+          rail.scrollIntoView({ block: "start", behavior: reduced ? "auto" : "smooth" });
+        }
+      }
     } catch {
-      showError("网络暂时不可用，本次未确认是否受理。请重试：相同参数会复用原 request_id，不会重复占额度。");
+      showError("网络中断，无法确认是否已提交。直接重试即可，不会重复领取。");
     } finally {
       inflight = false;
       setBusy(false);
@@ -547,6 +855,8 @@
   const deepLinked = queryAsset === "cwbtc" || queryAsset === "ckb";
   if (deepLinked) {
     setAsset(queryAsset, false);
+  } else {
+    setBusy(false);
   }
 
   // 刷新后恢复：以“最近实际受理的申请 ID”为准（本机记录中最大的
@@ -587,12 +897,14 @@
         // 优先：只展示状态，不改动用户选定的资产 Tab。
         if (!deepLinked) {
           addressInput.value = data.address;
+          updateAddressFeedback();
           if (data.asset === "ckb" || data.asset === "cwbtc") {
             setAsset(data.asset, false);
           }
           if (data.asset === "ckb") {
             const radio = form.querySelector(`input[name="amount"][value="${data.amount}"]`);
             if (radio) radio.checked = true;
+            setBusy(inflight);
           }
         }
         renderClaim(data);
