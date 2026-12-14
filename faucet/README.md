@@ -1,8 +1,6 @@
-# faucet — Pudge 双资产水龙头正式运行手册
+# faucet — GHCR 部署与运维手册
 
-对应 [docs/architecture.md](../docs/architecture.md) 第 3–7 节的正式服务实现：同源双资产领取页、申请 API、SQLite 额度占用与队列，以及真实 Pudge 批量发送器（原生 CKB + cWBTC）。默认 release 构建与容器镜像**只提供真实 Pudge 运行路径**，不包含本地模拟发送器；本地模拟、压测和 stub harness 见 [docs/development-and-testing.md](../docs/development-and-testing.md)。
-
-> **当前状态：部署准备（deployment preparation）。** 真实 CKB 与 cWBTC 试发已完成（[CKB 证据](../evidence/task-b3e1e94651-real-ckb-batch.json)、[cWBTC 证据](../evidence/task-56da5fadf6-real-cwbtc-batch.json)、[验证报告](../docs/verification-faucet-cwbtc.md)），但生产部署、域名切流和线上热钱包操作尚未执行，需由部署方按本文档填写参数并另行授权。
+GHCR 镜像提供真实 Pudge 领取页面、申请 API 和批量发送器。本地开发请从[原生启动说明](../README.md#2-本地开发原生启动)开始。已记录的链上试发见[双资产验证报告](../docs/verification-faucet-cwbtc.md)。
 
 ## 1. 运行模式与启动 / 停发
 
@@ -16,19 +14,9 @@
 
 **启动即失败（fail-closed）**：缺少显式 `--db` / `FAUCET_DB`、缺少密钥文件路径、密钥权限非 0600、地址与私钥推导不符、两个热钱包 lock 相同、节点非 Pudge 或创世哈希不符、数据库为旧 mock 库或外来非空库时，进程打印明确错误并以退出码 `1` 退出，绝不回退启动 mock，也不会把真实发放接到未核实的库上。
 
-## 2. Docker Compose 快速启动（部署方填写项）
+## 2. 拉取 GHCR 镜像并启动
 
-前置：Docker Engine / Docker Desktop（BuildKit + Compose v2）、两个不同的 Pudge 热钱包 0600 JSON 密钥文件、可用的 Pudge RPC/索引器（默认公网 `https://testnet.ckb.dev`）。拉取 GHCR 正式镜像需该版本已按 [GHCR 接入指南](../docs/pudge-release-ghcr.md) 发布；镜像尚未推送前请直接使用下方的源码构建方式。
-
-```sh
-cd faucet
-cp .env.example .env
-docker compose pull                     # 拉取默认正式镜像 ghcr.io/retricsu/ckb-faucet:v0.1.1
-```
-
-若需从本地源码构建，显式叠加 `compose.build.yaml`：`docker compose -f compose.yaml -f compose.build.yaml build`（双资产再加 `-f compose.dual-asset.yaml`）。
-
-首发打包、多架构推送 GHCR、包可见性设置与部署回滚详见 **[Pudge 正式镜像发布与 GHCR 接入指南](../docs/pudge-release-ghcr.md)**。
+在 `faucet/` 目录运行 Compose。部署机需安装 Docker Engine / Docker Desktop（含 Compose v2），能访问 Pudge RPC 和索引器，并持有对应资产的热钱包文件。从 `.env.example` 创建 `.env`，完成下表配置后再拉取。现有部署沿用原有 `.env`。私有包登录、镜像发布和 digest 获取见 [GHCR 发布与接入指南](../docs/pudge-release-ghcr.md)。
 
 **部署方必须填写 / 核对的值**（`.env` 已 gitignore，绝不放私钥明文）：
 
@@ -42,26 +30,27 @@ docker compose pull                     # 拉取默认正式镜像 ghcr.io/retri
 | `FAUCET_NO_SENDER` | 否（默认 `false`） | `true` 切换为真实只接单/停发模式 |
 | `FAUCET_PUDGE_RPC` / `FAUCET_PUDGE_INDEXER` | 否 | 默认 `https://testnet.ckb.dev` 与 `/indexer`；启动与每次广播前均校验 `chain=ckb_testnet` 与钉死创世哈希 |
 | `FAUCET_PORT` / `FAUCET_VOLUME_NAME` | 否 | 默认 `127.0.0.1:3000` 与命名卷 `pudge-faucet-data` |
-| `FAUCET_RUN_USER` | 否（默认 `10001:10001`） | 原生 Linux 下需将两个 0600 密钥文件 `chown 10001:10001`，使非 root 容器用户可读（不要放宽为 0644） |
+| `FAUCET_RUN_USER` | 否（默认 `10001:10001`） | 原生 Linux 上，将已挂载的 0600 密钥文件所有权设为容器运行 UID/GID（默认 `10001:10001`） |
 
-密钥文件格式（两个文件各自独立，权限 `0600`）：
+启用发放前，确认 CKB 钱包有可用 CKB，cWBTC 钱包有可用代币及用于输出容量和手续费的 CKB。双资产模式使用两个独立的钱包文件，权限均为 `0600`。文件格式如下。
 
 ```json
 {"private_key": "0x<64-hex>", "address": "ckt1<对应地址>"}
 ```
 
 ```sh
-docker compose up -d --no-build          # 使用拉取的 GHCR 镜像；源码构建双资产用 docker compose -f compose.yaml -f compose.build.yaml -f compose.dual-asset.yaml up --build -d
-docker compose logs -f faucet            # 确认输出 REAL Pudge CKB + cWBTC sender enabled 与两个公开地址
+docker compose pull && docker compose up -d --no-build
+docker compose logs --tail=50 faucet
 curl -fsS http://127.0.0.1:3000/healthz
 curl -fsS http://127.0.0.1:3000/api/config
 ```
 
-**仅 CKB + 只接单/停发（不配置 cWBTC 密钥）**：将 `.env` 中 `COMPOSE_FILE` 改为 `compose.yaml`（或保持 `FAUCET_REAL_CWBTC` 未设置/注释掉），然后：
+**仅 CKB + 只接单/停发**：可在 `.env` 中持久设置 `COMPOSE_FILE=compose.yaml`、`FAUCET_REAL_CWBTC=false` 和 `FAUCET_NO_SENDER=true` 后执行上述拉取与启动，也可以在当前命令显式指定。
 
 ```sh
 cd faucet
-FAUCET_REAL_CWBTC=false FAUCET_NO_SENDER=true docker compose -f compose.yaml up -d --no-build
+docker compose -f compose.yaml pull && \
+  FAUCET_REAL_CWBTC=false FAUCET_NO_SENDER=true docker compose -f compose.yaml up -d --no-build
 curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["ckb"],...}
 ```
 
@@ -70,26 +59,12 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 双资产 overlay（`compose.yaml` + `compose.dual-asset.yaml`）在未设置 `FAUCET_CWBTC_SECRET_FILE` 时会在 Compose 插值阶段直接报错退出；仅 CKB 基础文件只挂载 `/run/secrets/ckb-hot.json`。
 
 **停发与停止**：
-- 暂停发币但继续接单：`FAUCET_NO_SENDER=true docker compose up -d`（同一专用库重启即识别为实模式，不会误判为外来库）。
+- 暂停发币但继续接单：在 `.env` 中设置 `FAUCET_NO_SENDER=true`，按当前资产模式的 Compose 文件组合执行 `docker compose up -d --no-build`。恢复发放时改回 `false` 并重新执行。
 - 停止服务：`docker compose stop faucet`（默认 `stop_grace_period: 30s`；命名卷保留）。**不要执行 `docker compose down -v`**，除非已确认不再需要该卷内的申请、在途批次与输入占用记录。
 
-## 3. 本地二进制启动（宿主机直跑）
+## 3. 升级与回滚
 
-```sh
-cd faucet
-# 双资产真实发放
-cargo run --release --locked -- \
-  --real-cwbtc --db /var/lib/faucet/pudge-dual.db --addr 127.0.0.1:3000 \
-  --pudge-secrets /secure/path/ckb-hot.json \
-  --pudge-cwbtc-secrets /secure/path/cwbtc-hot.json
-
-# 仅 CKB 真实发放 / 真实只接单（去掉 --real-cwbtc 或加 --no-sender）
-cargo run --release --locked -- --no-sender \
-  --db /var/lib/faucet/pudge-ckb.db --addr 127.0.0.1:3000 \
-  --pudge-secrets /secure/path/ckb-hot.json
-```
-
-宿主机直跑要求密钥文件 `chmod 600`（组/其他位必须为 0）。`./faucet --help` 只列出正式实模式参数。
+升级时记录当前镜像 digest，备份 SQLite 并核对迁移兼容性，再更新 `.env` 里的 `FAUCET_IMAGE`。沿用原项目、资产配置和命名卷，执行 `docker compose pull && docker compose up -d --no-build`，然后复查健康、配置和日志。回滚前确认旧镜像与现有库兼容。备份与恢复步骤见 [GHCR 升级与回滚](../docs/pudge-release-ghcr.md#6-升级与回滚)。
 
 ## 4. 持久 SQLite 卷、迁移先行与单发送器约束
 
