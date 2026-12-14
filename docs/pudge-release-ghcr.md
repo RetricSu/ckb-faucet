@@ -27,6 +27,8 @@
 
 ## 2. 唯一发布路径：GitHub Actions 标签触发
 
+要复用发布构建缓存，合并后先在 `main` 对应提交的 `faucet-test` 运行中，确认 amd64 和 arm64 的 `Release image` job 都完成了 GitHub Actions 缓存导出，再推送发布标签。PR 的缓存只在 PR 内可用，正式发布遇到缓存未命中时会重新编译。
+
 合并发布 PR 后，在 `main` 分支的发布提交上打**附注标签（annotated tag）**并推送：
 
 ```sh
