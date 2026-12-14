@@ -27,6 +27,8 @@
 
 ## 2. 唯一发布路径：GitHub Actions 标签触发
 
+要复用发布构建缓存，合并后先在 `main` 对应提交的 `faucet-test` 运行中，确认 amd64 和 arm64 的 `Release image` job 都完成了 GitHub Actions 缓存导出，再推送发布标签。PR 的缓存只在 PR 内可用，正式发布遇到缓存未命中时会重新编译。
+
 合并发布 PR 后，在 `main` 分支的发布提交上打**附注标签（annotated tag）**并推送：
 
 ```sh
@@ -68,7 +70,7 @@ bash faucet/scripts/publish-ghcr.sh --version v0.1.1
 - 运行 `verify-release-image.sh`（含 loopback `pudge_stub` 实模式启动冒烟；无 Rust 工具链的最小环境可显式加 `--skip-startup-smoke` 仅做 OCI + 缺密钥拒绝启动检查）。
 - 传入 `--push`、`--force-retag` 或 `--no-latest` 会以退出码 2 直接拒绝。
 
-离线自测首发门禁（无需 GHCR 凭据、不访问外网）：
+离线自测首发门禁（无需 GHCR 凭据、不访问外网）。完整的 workflow 结构断言需要在运行脚本的 Python 环境安装 PyYAML，缺失时脚本会提示仅执行基础文本检查。
 
 ```sh
 bash faucet/scripts/test-release-gate.sh

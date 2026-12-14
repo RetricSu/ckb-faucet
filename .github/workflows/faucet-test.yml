@@ -29,3 +29,99 @@ jobs:
 
       - name: Run faucet tests with explicit local-mock test feature
         run: cargo test --locked --manifest-path faucet/Cargo.toml --features local-mock
+
+  release-image:
+    name: Release image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # A push to main seeds the cache that release tags can read. PR cache
+      # writes are isolated to the PR merge ref by GitHub Actions.
+      - name: Build release image and export cache
+        uses: docker/build-push-action@v6
+        with:
+          context: faucet
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: faucet-release-check:local
+          cache-from: type=gha,scope=faucet-release-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=faucet-release-${{ matrix.arch }},ignore-error=true
+
+      - name: Smoke test the runtime image
+        shell: bash
+        run: |
+          help_output="$(docker run --rm faucet-release-check:local --help)"
+          grep -qi 'real Pudge' <<< "$help_output"
+          if grep -qi 'mock' <<< "$help_output"; then
+            echo 'The release image exposes a mock mode' >&2
+            exit 1
+          fi
+
+  release-image-dry-run:
+    name: Release image digest dry run
+    if: github.event_name == 'pull_request'
+    needs: release-image
+    runs-on: ubuntu-latest
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000/tcp
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx with access to the local registry
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: network=host
+
+      - name: Build multi-arch image and stage by digest in the local registry
+        id: stage
+        uses: docker/build-push-action@v6
+        with:
+          context: faucet
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            FAUCET_REVISION=${{ github.sha }}
+            FAUCET_SOURCE=${{ github.server_url }}/${{ github.repository }}
+          provenance: true
+          sbom: true
+          cache-from: |
+            type=gha,scope=faucet-release-amd64
+            type=gha,scope=faucet-release-arm64
+          outputs: type=image,name=localhost:${{ job.services.registry.ports['5000'] }}/faucet,push=true,push-by-digest=true
+
+      - name: Verify the staged platforms and their attestations
+        shell: bash
+        env:
+          IMAGE: localhost:${{ job.services.registry.ports['5000'] }}/faucet
+          DIGEST: ${{ steps.stage.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" |
+            jq -e '
+              [.manifests[] | select(.platform.os == "linux")] as $images |
+              ($images | map(.platform.architecture) | sort) == ["amd64", "arm64"] and
+              ([.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") |
+                .annotations["vnd.docker.reference.digest"]] | sort) == ($images | map(.digest) | sort)
+            '

@@ -591,9 +591,14 @@ try:
     runtime_idx = find_idx("Verify runtime of the exact staged")
     promote_idx = find_idx("Promote verified immutable digest")
     assert stage_idx < verify_stage_idx < runtime_idx < promote_idx, names
-    build_run = publish_steps[stage_idx]["run"]
-    assert "push-by-digest=true" in build_run, build_run
-    assert "${IMAGE}:v0.1.1" not in build_run and "-t " not in build_run, build_run
+    build_step = publish_steps[stage_idx]
+    assert build_step["uses"].startswith("docker/build-push-action@"), build_step
+    build_inputs = build_step["with"]
+    expected_output = "type=image,name=${{ needs.gate.outputs.image }},push=true,push-by-digest=true"
+    assert build_inputs["outputs"] == expected_output, build_inputs
+    assert "tags" not in build_inputs and not build_inputs.get("push"), build_inputs
+    assert build_inputs["platforms"] == "linux/amd64,linux/arm64", build_inputs
+    assert build_inputs["provenance"] is True and build_inputs["sbom"] is True, build_inputs
     gate_steps = jobs["gate"]["steps"]
     gate_fetch = next(s for s in gate_steps if "Fetch latest default branch" in s["name"])
     assert "+refs/tags/${RELEASE_TAG}:refs/faucet-release-gate/tags/${RELEASE_TAG}" in gate_fetch["run"], gate_fetch["run"]
@@ -611,14 +616,17 @@ try:
     login_idx = next(i for i, s in enumerate(publish_steps) if s.get("uses", "").startswith("docker/login-action"))
     assert "--check-remote" in publish_steps[reval_idx]["run"], publish_steps[reval_idx]["run"]
     assert login_idx < reval_idx < stage_idx, "GHCR login must precede remote tag re-validation and staging"
-    assert not any(s.get("uses", "").startswith("docker/build-push-action") for s in publish_steps)
+    build_steps = [s for s in publish_steps if s.get("uses", "").startswith("docker/build-push-action@")]
+    assert build_steps == [build_step], build_steps
 except ImportError:
     assert not re.search(r"^\s+workflow_dispatch:", text, re.M)
     assert '"v0.1.1"' in text and "cancel-in-progress: false" in text
     assert not re.search(r"type=raw,value=latest", text)
-print("Workflow static invariants OK")
+    print("SKIP: full workflow YAML assertions require PyYAML; basic text checks passed", file=sys.stderr)
+else:
+    print("Workflow static invariants OK")
 EOF
-ok "workflow enforces tag-only v0.1.1, least-privilege per-job packages permissions, remote tag-object fetch + --tag-ref, no workflow_dispatch/latest, gate+verify before push"
+ok "workflow static checks completed (full YAML assertions require PyYAML)"
 
 echo
 echo "ALL $PASS_COUNT synthetic release-gate checks PASSED"

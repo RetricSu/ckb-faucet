@@ -32,18 +32,23 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY Cargo.toml Cargo.lock ./
+
+# Compile dependencies into an exportable layer before copying application
+# source. Remove the placeholder crate so the real sources always rebuild.
+RUN mkdir src \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && touch src/lib.rs \
+    && cargo build --release --locked --bin faucet \
+    && cargo clean --release --package faucet \
+    && rm -r src
+
 COPY migrations ./migrations
 COPY static ./static
 COPY src ./src
 
-# BuildKit cache mounts keep crates/target across rebuilds without shipping
-# them in the image. --locked enforces faucet/Cargo.lock (matches CI).
 # Default features are empty (real Pudge only): assert `--help` exposes no
 # local-mock entry points and bare startup without config fails closed.
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/build/target,sharing=locked \
-    cargo build --release --locked --bin faucet \
+RUN cargo build --release --locked --bin faucet \
     && cp /build/target/release/faucet /usr/local/bin/faucet \
     && /usr/local/bin/faucet --help | grep -qi "real Pudge" \
     && ! /usr/local/bin/faucet --help | grep -qi "mock" \
