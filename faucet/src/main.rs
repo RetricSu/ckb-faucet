@@ -35,7 +35,7 @@ use faucet::config::{usage, FaucetConfig};
 use faucet::mock_engine::{seed_mock_inputs, MockEngine};
 use faucet::pudge::PudgeNode;
 use faucet::pudge_cwbtc::PudgeRealEngine;
-use faucet::routes::router;
+use faucet::routes::router_with_proxy_hops;
 #[cfg(feature = "local-mock")]
 use faucet::sender::LocalNode;
 use faucet::sender::Sender;
@@ -169,7 +169,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             mode.as_str()
         );
     }
-    let app = router(state);
+    let app = router_with_proxy_hops(state, resolved.trusted_proxy_hops);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("faucet intake listening on http://{addr} (db: {db})");
     axum::serve(

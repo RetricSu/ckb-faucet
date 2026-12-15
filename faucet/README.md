@@ -78,6 +78,7 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 | 环境变量 | 对应 CLI 参数 | 默认 / 说明 |
 | --- | --- | --- |
 | `FAUCET_DB` | `--db` | `faucet.db`，但**实模式必须显式指定专用库** |
+| `FAUCET_TRUSTED_PROXY_HOPS` | `--trusted-proxy-hops` | 默认 `0`，按 TCP 对端计额。仅在固定代理链中启用，见下文 |
 | `FAUCET_ADDR` | `--addr` | `127.0.0.1:3000`；容器内设为 `0.0.0.0:3000` |
 | `FAUCET_NO_SENDER` | `--no-sender` | `false`；`true`/`1` 为真实只接单/停发 |
 | `FAUCET_REAL_CKB` | `--real-ckb` | 正式构建恒为真实模式；`true` 仅作兼容，`false` 会报错退出 |
@@ -90,6 +91,14 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 | `FAUCET_SENDER_POLL_MS` | `--sender-poll-ms` | 未显式设置时实模式默认 `10000` ms（10 秒） |
 
 优先级：**CLI 参数 > 环境变量 > 默认值**（`src/config.rs`）。
+
+### 固定反向代理链下的 IP 额度
+
+默认 `FAUCET_TRUSTED_PROXY_HOPS=0`。启用前，必须保证所有领取请求都经过相同数量的可信代理，每层将其直接对端 IP 追加到 `X-Forwarded-For`。层数本身无法验证代理身份。若存在更短的访问路径，客户端可能伪造计额 IP。
+
+例如用户 → Cloudflare → ALB → Faucet，先验证 Cloudflare 回源身份，禁止绕过 Cloudflare 直连 ALB，并限制 Faucet 仅接受来自 ALB 的业务流量。确认 ALB 使用 `append` 后，可配置 `FAUCET_TRUSTED_PROXY_HOPS=2`。对于 `X-Forwarded-For: 203.0.113.9, 192.0.2.10`，程序从右数第二项，按 `203.0.113.9` 计额。更左侧的内容不参与计额。单层代理追加客户端地址时设为 `1`。
+
+仅 `POST /api/claims` 解析该头。启用后，缺失、重复、层数不足或所需地址格式错误均返回 HTTP 400，且不写入申请。支持 IPv4、IPv6 以及带端口的 `IPv4:port` 和 `[IPv6]:port`。切换策略不会重写历史申请的 IP。
 
 ## 6. 健康检查、验证与运维入口
 
@@ -107,7 +116,7 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 
 ## 7. 已知边界与人工处置
 
-- **安全边界**：容器默认仅绑定 loopback，未内置 TLS、访问鉴权或限流 WAF；对外发布须在 ingress/反向代理层终止 TLS 并配置访问控制。不信任 `X-Forwarded-For` 等转发头，额度按连接对端 IP 计算。
+- **安全边界**：容器默认仅绑定 loopback，未内置 TLS、访问鉴权或限流 WAF；对外发布须在 ingress/反向代理层终止 TLS 并配置访问控制。默认忽略转发头，按连接对端 IP 计额。
 - **终态拒绝批次的输入占用**：被节点明确拒绝/输入冲突的批次保留 `rejected_at`、原因、原哈希、原字节与 `input_occupancies`，成员标记 `failed` 且绝不重新组批。**不能**仅凭单个节点查无就删除占用；本仓库不提供自动释放 SQL。只有在人工完成以下全部核查后，才可由运维在受控会话中个案释放（释放前先把核查证据写入批次 `last_rpc_outcome`）：
   1. 不止一个独立节点/浏览器按哈希查无，且交易已过合理重组窗口；
   2. 该批每个输入 `get_live_cell` 仍返回 `live` 且仍属本热钱包（未被任何交易花掉）；

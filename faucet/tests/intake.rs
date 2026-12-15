@@ -612,3 +612,36 @@ async fn survives_restart_new_pool() {
     assert_eq!(pending[0].id, id);
     std::fs::remove_file(&db).ok();
 }
+
+#[tokio::test]
+async fn forwarded_clients_share_a_peer_but_not_an_ip_quota() {
+    let db = temp_db("proxy-quota");
+    let quotas = QuotaConfig {
+        ckb_ip_24h: 10_000,
+        ..QuotaConfig::default()
+    };
+    let state = test_state(&db, T_DEC_FIRST_SEC, quotas).await;
+    let app = faucet::routes::router_with_proxy_hops(state.clone(), 2);
+    let peer: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    for (id, chain, expected) in [
+        ("short-chain", "192.0.2.2", StatusCode::BAD_REQUEST),
+        ("first-client", "203.0.113.1, 192.0.2.2", StatusCode::OK),
+        ("second-client", "203.0.113.2, 192.0.2.2", StatusCode::OK),
+        ("same-client", "198.51.100.1, 203.0.113.1, 192.0.2.2", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/claims")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", chain)
+            .extension(ConnectInfo(peer))
+            .body(Body::from(ckb_req(id, ADDR_A, 10_000).to_string()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected, "{id}");
+    }
+    let ips: Vec<String> = sqlx::query_scalar("SELECT source_ip FROM claims ORDER BY id")
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(ips, ["203.0.113.1", "203.0.113.2"]);
+}
