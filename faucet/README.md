@@ -134,6 +134,7 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 | --- | --- |
 | `POST /api/claims` | 提交 `{asset, address, amount, request_id}`；成功返回 `{id, status:"queued", deduped}` |
 | `GET /api/claims/{id}` | 查询申请，返回资产、地址、金额（`amount` 为提交单位精确整数，`amount_base` 为库存单位）、状态、`request_id`、`created_at`；已分批时附 `batch_id`、`tx_hash`、`batch_status`（同批成员共享同一哈希）；终态拒绝为 `batch_status:"rejected"` + `rejection_reason` |
+| `GET /api/claims/history` | 全局领取历史（`?limit=20&before=<id>&asset=ckb\|cwbtc`，默认 20 上限 50，按 `id` 倒序游标分页）；返回 `{items, next_before}`，不含 `source_ip`、`request_id` |
 | `GET /api/config` | 返回 `mode`、`network`、`explorer`、`assets` |
 | `GET /healthz` | 进程在线探针：固定 `200 {"status":"ok"}`，不访问数据库或节点 |
 
