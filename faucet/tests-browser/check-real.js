@@ -171,7 +171,7 @@ async function main() {
   try {
     const page = await browser.newPage();
     await page.goto(base + "/");
-    await page.waitForFunction(() => document.querySelector(".tagline")?.textContent.includes("真实发放"));
+    await page.waitForSelector("#submit:enabled");
     ok("pill is Pudge 实模式", (await page.locator("#mode-pill").textContent()).includes("Pudge 实模式"));
     ok("no mock wording on initial real page", !(await page.locator("body").textContent()).includes("本地模拟"));
 

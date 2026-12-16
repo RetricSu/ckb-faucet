@@ -898,6 +898,17 @@ fieldset.field {
   padding-top: 24px;
 }
 
+#retry-submission {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  padding: 7px 10px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
 .primary {
   display: inline-flex;
   align-items: center;

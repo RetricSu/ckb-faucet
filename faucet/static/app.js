@@ -3,9 +3,8 @@
  * 同源调用 POST /api/claims、GET /api/claims/{id}、GET /api/config、GET /healthz。
  * 浏览器只做基本输入检查，地址/额度以服务端校验为准。
  *
- * 幂等语义：同一逻辑申请 = 资产 + 地址 + 金额。相同参数的连续点击、
- * 网络未知或重试复用同一个 request_id（服务端按 request_id 去重，不
- * 重复占额度）；修改任一参数才生成新的 request_id，开启新申请。
+ * 每次主动发起的领取生成新的 request_id。只有重试一次结果未知的提交
+ * 才复用该次提交的参数和 request_id。
  */
 (() => {
   "use strict";
@@ -15,8 +14,9 @@
   const HISTORY_REFRESH_MS = 20000;
   const ARCHIVE_AFTER_SEC = 600; // 已完结申请超过 10 分钟后下次访问自动归档到顶部记录
   const STORE_KEY = "faucet.claimPage.v1";
+  const PENDING_STORE_KEY = "faucet.pendingSubmissions.v1";
   const LANG_STORE_KEY = "faucet.lang.v1";
-  const MAX_TRACKED_APPS = 8; // 每个逻辑申请一条记录（参数 → request_id/claim_id）
+  const MAX_TRACKED_APPS = 8; // 每组参数保留最近一次受理的申请
 
   const I18N = {
     zh: {
@@ -57,6 +57,8 @@
       "cwbtc.unavailable": "当前仅开放 CKB 领取，cWBTC 暂未开放。",
       "submit.cwbtc": "领取 100 cWBTC",
       "submit.ckb": "领取 {amount} CKB",
+      "submit.again": "再次领取 {amount} {asset}",
+      "submit.retry": "重试上次提交（{amount} {asset} → {address}）",
       "submit.busy": "提交中…",
       "addr.tooLong": "地址过长，请检查是否粘贴了多余内容",
       "addr.notTestnet": "这不是测试网地址（应以 ckt1 开头）",
@@ -105,6 +107,7 @@
       "recent.aria": "本浏览器领取记录",
       "note.checking": "正在查询申请状态…",
       "note.restored": "已恢复上次提交的申请，继续查询状态…",
+      "note.deduped": "已恢复申请 #{id}，本次未创建新申请。",
       "note.networkRetry": "网络暂时不可用，自动重试中…",
       "note.notFound": "未找到该申请记录。",
       "note.httpRetry": "查询暂时失败（HTTP {status}），自动重试中…",
@@ -115,8 +118,8 @@
       "err.conflict": "申请与之前记录冲突：{detail}。修改地址或数量后可重新提交（409）。",
       "err.badRequest": "请求无效：{detail}（400）。",
       "err.serverError": "服务暂时不可用，请稍后再试（HTTP {status}）。",
-      "err.badResponse": "服务响应无法解析，请稍后重试。",
-      "err.network": "网络中断，无法确认是否已提交。直接重试即可，不会重复领取。",
+      "err.badResponse": "无法确认提交结果，可重试上次提交。",
+      "err.network": "网络中断，无法确认提交结果，可重试上次提交。",
       "history.title": "领取记录",
       "history.hint": "全站",
       "history.filterAria": "按资产筛选",
@@ -151,8 +154,8 @@
       "faq.title": "常见问题",
       "faq.q1": "提交后多久能到账？",
       "faq.a1": "水龙头会按批次打包并广播交易，正常情况下约 30 秒至 1 分钟内即可在 Pudge 测试网确认上链。",
-      "faq.q2": "重复点击提交会多扣额度吗？",
-      "faq.a2": "不会。相同的资产、地址与数量会被自动识别为同一次申请，不会重复占用你的领取额度；修改任一参数才会发起新申请。",
+      "faq.q2": "再次领取和重试有什么区别？",
+      "faq.a2": "每次领取都会提交新的申请，受理后占用额度。如果提交结果未知，点击「重试上次提交」可恢复原申请，不会重复扣除额度。",
       "faq.q3": "支持哪些格式的收款地址？",
       "faq.a3": "仅支持 Pudge 测试网地址（以 <code>ckt1</code> 开头）。同一私钥对应的旧版短地址与 CKB2021 全地址会被视为同一收款人共享额度；cWBTC 仅支持标准 secp256k1 锁地址。",
       "faq.q4": "cWBTC 是什么，如何使用？",
@@ -202,6 +205,8 @@
       "cwbtc.unavailable": "Only CKB claims are currently enabled; cWBTC is temporarily unavailable.",
       "submit.cwbtc": "Claim 100 cWBTC",
       "submit.ckb": "Claim {amount} CKB",
+      "submit.again": "Claim {amount} {asset} again",
+      "submit.retry": "Retry previous submission ({amount} {asset} → {address})",
       "submit.busy": "Submitting…",
       "addr.tooLong": "Address is too long. Check for extra pasted text.",
       "addr.notTestnet": "Not a testnet address (must start with ckt1)",
@@ -250,6 +255,7 @@
       "recent.aria": "Claims from this browser",
       "note.checking": "Checking claim status…",
       "note.restored": "Restored your previous claim. Checking status…",
+      "note.deduped": "Restored claim #{id}. No new claim was created.",
       "note.networkRetry": "Network unavailable. Retrying automatically…",
       "note.notFound": "Claim record not found.",
       "note.httpRetry": "Status check failed (HTTP {status}). Retrying…",
@@ -260,8 +266,8 @@
       "err.conflict": "Request conflicts with an existing claim: {detail}. Change address or amount to retry (409).",
       "err.badRequest": "Invalid request: {detail} (400).",
       "err.serverError": "Service temporarily unavailable. Please try again later (HTTP {status}).",
-      "err.badResponse": "Unable to parse server response. Please try again later.",
-      "err.network": "Network error — submission status is uncertain. Retrying is safe and will not duplicate your claim.",
+      "err.badResponse": "Submission status is uncertain. You can retry the previous submission.",
+      "err.network": "Network error. Submission status is uncertain. You can retry the previous submission.",
       "history.title": "Claim History",
       "history.hint": "Global",
       "history.filterAria": "Filter by asset",
@@ -296,8 +302,8 @@
       "faq.title": "FAQ",
       "faq.q1": "How long does confirmation take?",
       "faq.a1": "The faucet batches and broadcasts transactions automatically. Confirmation on Pudge Testnet typically takes 30 seconds to 1 minute.",
-      "faq.q2": "Will clicking Submit multiple times deduct extra quota?",
-      "faq.a2": "No. Identical asset, address, and amount parameters are deduplicated as the same request and will not consume extra quota. Changing any parameter starts a new claim.",
+      "faq.q2": "What is the difference between claiming again and retrying?",
+      "faq.a2": "Each new claim reserves quota when accepted. If the submission result is unknown, use Retry previous submission to recover the original claim without using quota twice.",
       "faq.q3": "Which address formats are supported?",
       "faq.a3": "Only Pudge Testnet addresses (starting with <code>ckt1</code>) are supported. Legacy short and CKB2021 full addresses derived from the same lock share a quota; cWBTC requires a standard secp256k1 lock address.",
       "faq.q4": "What is cWBTC and how do I use it?",
@@ -389,6 +395,7 @@
   const amountCkb = $("#amount-ckb");
   const amountCwbtc = $("#amount-cwbtc");
   const submitBtn = $("#submit");
+  const retrySubmissionBtn = $("#retry-submission");
   const errorBox = $("#error");
   const statusBox = $("#status");
   const emptyState = $("#status-empty");
@@ -431,6 +438,14 @@
   let activeClaimId = null;
   let activeViewMode = "current"; // "current" | "detail"
   let latestSessionClaimId = null;
+  let pendingSubmissions = [];
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(PENDING_STORE_KEY) || "[]");
+    if (Array.isArray(saved)) pendingSubmissions = saved;
+  } catch {
+    /* 存储不可用时保留当前页面的重试入口 */
+  }
+  let restoredSubmissionPoll = null;
   const recentSyncAttempted = new Set();
   const recentStatusCache = new Map(); // claimId -> { status, batch_status, created_at, tx_hash }
   const recentDataCache = new Map(); // claimId -> full claim payload
@@ -650,8 +665,7 @@
 
   /* ---------- storage ---------- */
 
-  // 内存缓存兜底：localStorage 不可用时，request_id 复用与申请 ID 记录
-  // 仍在本页面生命周期内有效（刷新后无法恢复，属预期退化）。
+  // localStorage 不可用时，在当前页面保留领取记录。
   const cache = { apps: {}, history: [] };
 
   function readStore() {
@@ -692,8 +706,7 @@
 
   /* ---------- request_id ---------- */
 
-  // 逻辑申请的键：资产 + 地址 + 金额。相同键复用原 request_id（服务端按
-  // request_id 幂等去重，不重复占额度）；键变化才生成新 ID 开启新申请。
+  // 按资产、地址和金额找到这组参数最近一次提交。
   function appKey(p) {
     return `${p.asset}|${p.address}|${p.amount}`;
   }
@@ -728,32 +741,13 @@
     return { asset: currentAsset, address: addressInput.value.trim(), amount };
   }
 
-  // 同一逻辑申请（资产+地址+金额）且未失败、未归档时复用原 request_id；
-  // 若已失败/被拒或已过归档窗口，则重新生成新 request_id，避免永久粘连旧结果。
-  function requestIdForParams(p) {
-    const key = appKey(p);
-    const store = readStore();
-    const apps = store.apps;
-    const prev = apps[key];
-    if (
-      prev &&
-      prev.requestId &&
-      prev.status !== "failed" &&
-      prev.batchStatus !== "rejected" &&
-      !isClaimArchived(prev.status, prev.batchStatus, prev.createdAt)
-    ) {
-      return prev.requestId;
+  function storePendingSubmissions(submissions) {
+    pendingSubmissions = submissions;
+    try {
+      sessionStorage.setItem(PENDING_STORE_KEY, JSON.stringify(submissions));
+    } catch {
+      /* 仍可在当前页面重试 */
     }
-    const requestId = uuid();
-    const next = Object.assign({}, apps);
-    const keys = Object.keys(next);
-    if (!next[key] && keys.length >= MAX_TRACKED_APPS) {
-      const evictKey = keys.find((k) => typeof next[k]?.claimId !== "number") || keys[0];
-      delete next[evictKey];
-    }
-    next[key] = { requestId, claimId: null };
-    writeStore(next, store.history);
-    return requestId;
   }
 
   // 受理成功：把申请 ID 记到提交快照的参数名下（不是当前表单值），并写入 history，
@@ -762,8 +756,13 @@
     const store = readStore();
     const apps = Object.assign({}, store.apps);
     const key = appKey(params);
-    const prev = apps[key] || {};
-    apps[key] = Object.assign({}, prev, { claimId });
+    const keys = Object.keys(apps);
+    if (!apps[key] && keys.length >= MAX_TRACKED_APPS) {
+      const evictKey = keys.find((k) => typeof apps[k]?.claimId !== "number") || keys[0];
+      delete apps[evictKey];
+    }
+    const prev = apps[key];
+    if (!prev?.claimId || prev.claimId < claimId) apps[key] = { claimId };
     const history = upsertHistoryRecord(store.history, {
       id: claimId,
       asset: params.asset,
@@ -818,6 +817,7 @@
   }
 
   function updateAddressFeedback() {
+    if (!inflight) setBusy(false);
     if (!addressFeedback) return;
     const val = addressInput.value.trim();
     if (!val) {
@@ -869,8 +869,12 @@
 
   function formatSubmitLabel() {
     const p = currentParams();
+    const amount = p.amount.toLocaleString("en-US");
+    if (readApps()[appKey(p)]?.status === "confirmed") {
+      return t("submit.again", { amount, asset: p.asset === "ckb" ? "CKB" : "cWBTC" });
+    }
     if (p.asset === "cwbtc") return t("submit.cwbtc");
-    return t("submit.ckb", { amount: Number(p.amount).toLocaleString("en-US") });
+    return t("submit.ckb", { amount });
   }
 
   function setBusy(busy) {
@@ -879,6 +883,16 @@
       submitBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t("submit.busy"))}</span>`;
     } else {
       submitBtn.textContent = formatSubmitLabel();
+    }
+    const pending = pendingSubmissions.at(-1);
+    retrySubmissionBtn.hidden = busy || !pending;
+    retrySubmissionBtn.disabled = busy || !pending || !isAssetAvailable(pending.asset);
+    if (pending) {
+      retrySubmissionBtn.textContent = t("submit.retry", {
+        amount: pending.amount.toLocaleString("en-US"),
+        asset: pending.asset === "ckb" ? "CKB" : "cWBTC",
+        address: pending.address,
+      });
     }
   }
 
@@ -1079,6 +1093,7 @@
       createdAt,
     });
     writeStore(nextApps, nextHistory);
+    if (!inflight && key === appKey(currentParams())) setBusy(false);
   }
 
   function isClaimArchived(status, batchStatus, createdAt) {
@@ -1178,6 +1193,9 @@
     }
     const noteText = resolveNote(extraNote);
     if (noteText) html += `<p class="hint status-note">${escapeHtml(noteText)}</p>`;
+    if (restoredSubmissionPoll === pollGen) {
+      html += `<p class="hint status-note">${escapeHtml(t("note.deduped", { id: data.id }))}</p>`;
+    }
 
     statusBox.innerHTML = html;
     if (emptyState) emptyState.hidden = true;
@@ -1241,17 +1259,6 @@
           if (radio) radio.checked = true;
           setBusy(inflight);
         }
-        const retryKey = appKey({
-          asset: data.asset,
-          address: data.address,
-          amount: Number(data.amount),
-        });
-        const store = readStore();
-        if (store.apps[retryKey]) {
-          const nextApps = Object.assign({}, store.apps);
-          delete nextApps[retryKey];
-          writeStore(nextApps, store.history);
-        }
         if (isAssetAvailable(currentAsset) && !inflight) {
           submit();
         } else {
@@ -1270,7 +1277,7 @@
     '<path d="M4.5 2.5 8 6 4.5 9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
     "</svg>";
 
-  function recentItemsFromStorage() {
+  function recentItemsFromStorage(limit = 5) {
     const store = readStore();
     const byId = new Map();
     for (const key of Object.keys(store.apps)) {
@@ -1316,7 +1323,7 @@
     }
     const list = [...byId.values()];
     list.sort((a, b) => b.id - a.id);
-    return list.slice(0, 5);
+    return list.slice(0, limit);
   }
 
   function collapseDetail() {
@@ -1514,10 +1521,8 @@
   }
 
   function renderClaimNote(id, note) {
-    const key = findAppByClaimId(id);
-    const fallback = key
-      ? { asset: key.split("|")[0], address: key.split("|")[1], amount: Number(key.split("|")[2]) }
-      : { asset: "ckb", address: "", amount: 0 };
+    const fallback = recentItemsFromStorage(Infinity).find((item) => item.id === id)
+      || { asset: "ckb", address: "", amount: 0 };
     renderClaim({
       id,
       asset: fallback.asset,
@@ -1530,11 +1535,12 @@
     }, note);
   }
 
-  function startPolling(id, mode = "current") {
+  function startPolling(id, mode = "current", deduped = false) {
     activeViewMode = mode;
     recentSyncAttempted.add(id);
     pollGen += 1; // 使旧申请的迟到响应失效
     const gen = pollGen;
+    restoredSubmissionPoll = deduped ? gen : null;
     renderClaimNote(id, { key: "note.checking" });
     poll(id, gen);
   }
@@ -1551,25 +1557,28 @@
     return null;
   }
 
-  async function submit() {
+  async function submit(retry) {
     clearError();
-    if (!isAssetAvailable(currentAsset)) {
+    if (inflight) return;
+    if (!isAssetAvailable(retry ? retry.asset : currentAsset)) {
       showError("cwbtc.unavailable");
       return;
     }
-    const address = addressInput.value.trim();
-    const problemKey = basicAddressCheck(address);
-    if (problemKey) {
-      showError(problemKey);
-      addressInput.focus();
-      return;
+    const snapshot = retry || currentParams();
+    if (!retry) {
+      const problemKey = basicAddressCheck(snapshot.address);
+      if (problemKey) {
+        showError(problemKey);
+        addressInput.focus();
+        return;
+      }
+      snapshot.request_id = uuid();
+      storePendingSubmissions([...pendingSubmissions, snapshot]);
     }
-    if (inflight) return; // in-flight 防重入：连续点击/重复提交只发一次 POST
 
-    // 提交快照：本次 POST 的归属凭据。等待响应期间用户切 Tab、改地址或
-    // 改金额，都不影响受理结果记到这组参数名下。
-    const snapshot = currentParams();
-    const requestId = requestIdForParams(snapshot);
+    const resolveSubmission = () => {
+      storePendingSubmissions(pendingSubmissions.filter((p) => p.request_id !== snapshot.request_id));
+    };
     // 受理成功前的整个窗口都不可重入：inflight 覆盖响应体解析与受理
     // 记录，慢响应体（headers 已返回、body 未读完）期间同样挡住重复提交。
     inflight = true;
@@ -1581,12 +1590,7 @@
           "content-type": "application/json",
           accept: "application/json",
         },
-        body: JSON.stringify({
-          asset: snapshot.asset,
-          address: snapshot.address,
-          amount: snapshot.amount,
-          request_id: requestId,
-        }),
+        body: JSON.stringify(snapshot),
       });
       if (!res.ok) {
         let detail = `HTTP ${res.status}`;
@@ -1595,6 +1599,7 @@
           if (body && body.detail) detail = body.detail;
           else if (body && body.error) detail = body.error;
         } catch { /* 保留 HTTP 状态说明 */ }
+        if ([400, 409, 429].includes(res.status)) resolveSubmission();
         if (res.status === 429) {
           showError("err.rateLimit", { detail });
         } else if (res.status === 409) {
@@ -1617,8 +1622,9 @@
       recentSyncAttempted.add(data.id);
       activeViewMode = "current";
       recordClaimId(snapshot, data.id);
+      resolveSubmission();
       history.replaceState(null, "", `${location.pathname}${location.search}#claim=${data.id}`);
-      startPolling(data.id, "current");
+      startPolling(data.id, "current", data.deduped === true);
       refreshHistoryFirstPage();
 
       // 窄屏下自动滚动到状态区，尊重 reduced-motion
@@ -1640,6 +1646,10 @@
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     submit();
+  });
+  retrySubmissionBtn.addEventListener("click", () => {
+    const pending = pendingSubmissions.at(-1);
+    if (pending) submit(pending);
   });
 
   /* ---------- global claim history ---------- */

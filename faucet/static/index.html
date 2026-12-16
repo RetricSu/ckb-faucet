@@ -168,6 +168,7 @@
           </fieldset>
 
           <div class="error" id="error" role="alert" hidden></div>
+          <button type="button" id="retry-submission" class="secondary" hidden></button>
 
           <div class="submit-block">
             <button type="submit" id="submit" class="primary">领取 10,000 CKB</button>
@@ -275,8 +276,8 @@
           <p data-i18n="faq.a1">水龙头会按批次打包并广播交易，正常情况下约 30 秒至 1 分钟内即可在 Pudge 测试网确认上链。</p>
         </details>
         <details class="faq-item">
-          <summary data-i18n="faq.q2">重复点击提交会多扣额度吗？</summary>
-          <p data-i18n="faq.a2">不会。相同的资产、地址与数量会被自动识别为同一次申请，不会重复占用你的领取额度；修改任一参数才会发起新申请。</p>
+          <summary data-i18n="faq.q2">再次领取和重试有什么区别？</summary>
+          <p data-i18n="faq.a2">每次领取都会提交新的申请，受理后占用额度。如果提交结果未知，点击「重试上次提交」可恢复原申请，不会重复扣除额度。</p>
         </details>
         <details class="faq-item">
           <summary data-i18n="faq.q3">支持哪些格式的收款地址？</summary>

@@ -4,7 +4,7 @@
  * 基本检查、CKB 提交到 mock confirmed、模拟哈希可复制且无链上链接、429 展示、
  * 桌面双栏工作台与空闲态切换、四段进度完成、1024px/1023px 临界断点、
  * Tab 键盘操作（方向键 / End / Home、焦点与 aria-selected 一致）、切换保留地址、
- * URL 更新、刷新经 hash 恢复、同参数复用申请 ID、改参数开新申请、
+ * URL 更新、刷新经 hash 恢复、同参数再次领取生成新申请、
  * 窄屏 375px 无横向滚动、768px 单列堆叠、终态拒绝渲染、延迟 /api/config 重渲染、
  * 320px/414px 下长 Pudge 地址与完整交易哈希的显示/复制/逐元素无横向溢出/键盘焦点可见回归。
  *
@@ -214,12 +214,27 @@ const ok = (name, cond, extra = "") => {
   ok("refresh restores claim", (await page.locator("#status .state").getAttribute("data-state")) === "confirmed");
   ok("address restored", (await page.inputValue("#address")) === ADDR);
 
-  // 9. 幂等：相同参数再点提交 → 复用同一 ID
+  // 9. 同参数再次领取生成新申请，即使本地旧记录还显示 queued。
   const idBefore = (await page.locator("#status h2").textContent()).match(/#(\d+)/)[1];
+  ok("confirmed claim offers a new claim", (await page.locator("#submit").textContent()) === "再次领取 10,000 CKB");
+  const previousRequest = await (await page.request.get(`${BASE}/api/claims/${idBefore}`)).json();
+  await page.evaluate((address) => {
+    const storeKey = "faucet.claimPage.v1";
+    const store = JSON.parse(localStorage.getItem(storeKey));
+    store.apps[`ckb|${address}|10000`].status = "queued";
+    localStorage.setItem(storeKey, JSON.stringify(store));
+  }, ADDR);
+  const repeated = page.waitForResponse((res) =>
+    res.url() === `${BASE}/api/claims` && res.request().method() === "POST");
   await page.click("#submit");
-  await page.waitForSelector("#status .state");
-  const idAfter = (await page.locator("#status h2").textContent()).match(/#(\d+)/)[1];
-  ok("same params reuses claim id", idBefore === idAfter, `id ${idBefore}`);
+  const repeatedResponse = await repeated;
+  const nextRequest = repeatedResponse.request().postDataJSON();
+  const nextClaim = await repeatedResponse.json();
+  ok("new click uses a fresh UUID for the same parameters", nextRequest.request_id !== previousRequest.request_id);
+  ok("same parameters create a new claim", repeatedResponse.ok() && nextClaim.deduped === false && String(nextClaim.id) !== idBefore);
+  await page.waitForFunction((id) => document.querySelector("#status .state")?.dataset.state === "confirmed"
+    && document.querySelector("#status h2")?.textContent.includes(`#${id}`), nextClaim.id, { timeout: 8000 });
+  ok("previous claim stays in history", await page.locator(`[data-recent-id="${idBefore}"]`).isVisible());
 
   // 10. 修改参数 → 新申请
   const prevH2 = await page.locator("#status h2").textContent();
