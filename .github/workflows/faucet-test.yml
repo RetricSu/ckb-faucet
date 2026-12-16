@@ -31,16 +31,8 @@ jobs:
         run: cargo test --locked --manifest-path faucet/Cargo.toml --features local-mock
 
   release-image:
-    name: Release image (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+    name: Release image (amd64)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,11 +48,11 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: faucet
-          platforms: linux/${{ matrix.arch }}
+          platforms: linux/amd64
           load: true
           tags: faucet-release-check:local
-          cache-from: type=gha,scope=faucet-release-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=faucet-release-${{ matrix.arch }},ignore-error=true
+          cache-from: type=gha,scope=faucet-release-amd64
+          cache-to: type=gha,mode=max,scope=faucet-release-amd64,ignore-error=true
 
       - name: Smoke test the runtime image
         shell: bash
@@ -88,31 +80,26 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
       - name: Set up Docker Buildx with access to the local registry
         uses: docker/setup-buildx-action@v3
         with:
           driver-opts: network=host
 
-      - name: Build multi-arch image and stage by digest in the local registry
+      - name: Build linux/amd64 image and stage by digest in the local registry
         id: stage
         uses: docker/build-push-action@v6
         with:
           context: faucet
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           build-args: |
             FAUCET_REVISION=${{ github.sha }}
             FAUCET_SOURCE=${{ github.server_url }}/${{ github.repository }}
           provenance: true
           sbom: true
-          cache-from: |
-            type=gha,scope=faucet-release-amd64
-            type=gha,scope=faucet-release-arm64
+          cache-from: type=gha,scope=faucet-release-amd64
           outputs: type=image,name=localhost:${{ job.services.registry.ports['5000'] }}/faucet,push=true,push-by-digest=true
 
-      - name: Verify the staged platforms and their attestations
+      - name: Verify the staged linux/amd64 image and its attestations
         shell: bash
         env:
           IMAGE: localhost:${{ job.services.registry.ports['5000'] }}/faucet
@@ -120,8 +107,18 @@ jobs:
         run: |
           docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" |
             jq -e '
-              [.manifests[] | select(.platform.os == "linux")] as $images |
-              ($images | map(.platform.architecture) | sort) == ["amd64", "arm64"] and
+              [.manifests[] | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest")] as $images |
+              ($images | map(.platform.os + "/" + .platform.architecture)) == ["linux/amd64"] and
               ([.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") |
                 .annotations["vnd.docker.reference.digest"]] | sort) == ($images | map(.digest) | sort)
             '
+
+      - name: Verify promotion preserves the staged index digest
+        shell: bash
+        env:
+          IMAGE: localhost:${{ job.services.registry.ports['5000'] }}/faucet
+          DIGEST: ${{ steps.stage.outputs.digest }}
+        run: |
+          docker buildx imagetools create -t "${IMAGE}:dry-run" "${IMAGE}@${DIGEST}"
+          PROMOTED_HASH="$(docker buildx imagetools inspect --raw "${IMAGE}:dry-run" | sha256sum)"
+          test "sha256:${PROMOTED_HASH%% *}" = "$DIGEST"

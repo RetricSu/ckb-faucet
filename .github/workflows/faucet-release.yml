@@ -1,7 +1,7 @@
 name: faucet-release
 
 # Publishes the official real-only Pudge v0.1.2 image to GitHub Container
-# Registry (ghcr.io/<owner>/ckb-faucet) for linux/amd64 + linux/arm64.
+# Registry (ghcr.io/<owner>/ckb-faucet) for linux/amd64.
 #
 # Release gate:
 #   * ONLY pushing the canonical annotated tag `v0.1.2` (matching
@@ -11,8 +11,8 @@ name: faucet-release
 #     peeled commit) and binds its dereferenced commit to github.sha and main.
 #   * No workflow_dispatch, no faucet-* tags, no :latest tag updates.
 #   * Existing remote tags (or any registry check failure) block the push.
-#   * The multi-arch image is pushed by immutable digest ONLY (no release
-#     tag); both platforms' manifest/config/layer digests and runtime checks
+#   * The image is pushed by immutable digest ONLY (no release
+#     tag); its manifest/config/layer digests and runtime checks
 #     are verified against that staged digest before v0.1.2 is promoted.
 # Runbook: docs/pudge-release-ghcr.md
 
@@ -185,9 +185,6 @@ jobs:
             echo "short_sha=$(git rev-parse --short=7 HEAD)"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Set up QEMU (multi-arch emulation)
-        uses: docker/setup-qemu-action@v3
-
       - name: Confirm official version tag is absent before staging artifact
         shell: bash
         env:
@@ -198,12 +195,12 @@ jobs:
         run: cargo build --locked --features local-mock --manifest-path faucet/Cargo.toml --example pudge_stub
 
       # The official version tag is only created after staged verification.
-      - name: Build multi-arch artifact and push by immutable digest only (no release tag)
+      - name: Build linux/amd64 artifact and push by immutable digest only (no release tag)
         id: stage_build
         uses: docker/build-push-action@v6
         with:
           context: faucet
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           build-args: |
             FAUCET_VERSION=v0.1.2
             FAUCET_REVISION=${{ github.sha }}
@@ -211,12 +208,10 @@ jobs:
             FAUCET_SOURCE=${{ steps.buildmeta.outputs.source }}
           provenance: true
           sbom: true
-          cache-from: |
-            type=gha,scope=faucet-release-amd64
-            type=gha,scope=faucet-release-arm64
+          cache-from: type=gha,scope=faucet-release-amd64
           outputs: type=image,name=${{ needs.gate.outputs.image }},push=true,push-by-digest=true
 
-      - name: Verify staged immutable multi-arch manifest before any official tag write
+      - name: Verify staged immutable linux/amd64 manifest before any official tag write
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
@@ -236,7 +231,7 @@ jobs:
             --source "$SOURCE_URL" \
             --evidence-out stage-evidence.json
 
-      - name: Verify runtime of the exact staged linux/amd64 and linux/arm64 digests
+      - name: Verify runtime of the exact staged linux/amd64 digest
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
@@ -244,23 +239,17 @@ jobs:
           SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
           CREATED: ${{ steps.buildmeta.outputs.created }}
         run: |
-          # Pull each exact staged platform manifest (no rebuild) and run the
-          # full OCI + RepoDigests + real-only + fail-closed + loopback
-          # real-mode startup smoke on both linux/amd64 and linux/arm64
-          # (arm64 executes under QEMU on the amd64 runner).
-          for PLAT in amd64 arm64; do
-            PLAT_DIGEST="$(python3 -c 'import json,sys; e=json.load(open("stage-evidence.json")); print([p["manifest_digest"] for p in e["platforms"] if p["platform"]=="linux/"+sys.argv[1]][0])' "$PLAT")"
-            PLAT_REF="${IMAGE}@${PLAT_DIGEST}"
-            docker pull --platform "linux/${PLAT}" "$PLAT_REF"
-            bash faucet/scripts/verify-release-image.sh \
-              --image "$PLAT_REF" \
-              --expected-repo-digest "$PLAT_REF" \
-              --version v0.1.2 \
-              --revision "$REVISION" \
-              --source "$SOURCE_URL" \
-              --created "$CREATED" \
-              --stub-bin faucet/target/debug/examples/pudge_stub
-          done
+          PLAT_DIGEST="$(jq -er '.platforms[] | select(.platform == "linux/amd64") | .manifest_digest' stage-evidence.json)"
+          PLAT_REF="${IMAGE}@${PLAT_DIGEST}"
+          docker pull --platform linux/amd64 "$PLAT_REF"
+          bash faucet/scripts/verify-release-image.sh \
+            --image "$PLAT_REF" \
+            --expected-repo-digest "$PLAT_REF" \
+            --version v0.1.2 \
+            --revision "$REVISION" \
+            --source "$SOURCE_URL" \
+            --created "$CREATED" \
+            --stub-bin faucet/target/debug/examples/pudge_stub
 
       - name: Promote verified immutable digest to v0.1.2 and bind publish digests
         shell: bash
@@ -307,6 +296,6 @@ jobs:
             echo "- Source commit: \`${REVISION}\`"
             echo "- Immutable digest: \`${IMAGE}@${DIGEST}\`"
             echo "- Production pull: \`docker pull ${IMAGE}@${DIGEST}\`"
-            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\` (with provenance + SBOM)"
+            echo "- Platform: \`linux/amd64\` (with provenance + SBOM)"
             echo "- Tags pushed: \`v0.1.2\`, \`sha-${SHORT_SHA}\` (\`:latest\` untouched)"
           } >> "$GITHUB_STEP_SUMMARY"

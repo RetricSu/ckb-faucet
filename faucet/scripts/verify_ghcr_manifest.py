@@ -3,8 +3,8 @@
 
 Phase ``stage`` (after digest-only push, before the v0.1.2 tag is written):
   * Verifies the registry index digest equals the build digest.
-  * Requires linux/amd64 and linux/arm64 image manifests.
-  * Fetches each platform's OCI config blob and asserts version/revision/
+  * Requires exactly one runnable image manifest for linux/amd64.
+  * Fetches its OCI config blob and asserts version/revision/
     source/created labels match the release coordinates.
   * Asserts the official release tag (v0.1.2) does NOT exist yet.
   * Records per-platform manifest, config and layer digests to --evidence-out.
@@ -183,7 +183,7 @@ def main() -> None:
     index = json.loads(raw_index)
     manifests = index.get("manifests") or []
 
-    platforms = {}
+    images = []
     attestations = []
     for entry in manifests:
         plat = entry.get("platform") or {}
@@ -191,54 +191,42 @@ def main() -> None:
         if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
             attestations.append({"platform": f"{plat.get('os')}/{plat.get('architecture')}", "digest": entry["digest"]})
             continue
-        key = f"{plat.get('os')}/{plat.get('architecture')}"
-        if key in ("linux/amd64", "linux/arm64"):
-            if key in platforms:
-                raise SystemExit(f"FAIL: duplicate manifest for {key}")
-            platforms[key] = entry["digest"]
+        images.append((f"{plat.get('os')}/{plat.get('architecture')}", entry["digest"]))
 
-    missing = [p for p in ("linux/amd64", "linux/arm64") if p not in platforms]
-    if missing:
-        raise SystemExit(f"FAIL: {args.phase} manifest is missing required platforms: {missing}")
+    platforms = [platform for platform, _ in images]
+    if platforms != ["linux/amd64"]:
+        raise SystemExit(f"FAIL: {args.phase} expected exactly one linux/amd64 image manifest, found {platforms}")
 
     token = registry_token(registry, repo)
-    platform_evidence = []
-    label_sets = []
-    for key in ("linux/amd64", "linux/arm64"):
-        plat_digest = platforms[key]
-        raw_manifest = json.loads(imagetools_raw(f"{args.image}@{plat_digest}"))
-        config_digest = (raw_manifest.get("config") or {}).get("digest")
-        if not config_digest or not SHA256_RE.match(config_digest):
-            raise SystemExit(f"FAIL: platform manifest {plat_digest} has an invalid config digest")
-        layers = [layer["digest"] for layer in (raw_manifest.get("layers") or [])]
-        labels = fetch_config_labels(registry, repo, config_digest, token)
-        check_labels(labels, args)
-        label_sets.append(labels)
-        platform_evidence.append({
-            "platform": key,
-            "manifest_digest": plat_digest,
-            "config_digest": config_digest,
-            "layer_digests": layers,
-            "labels": labels,
-        })
-
-    if label_sets[0] != label_sets[1]:
-        raise SystemExit(f"FAIL: {args.phase} OCI labels differ between linux/amd64 and linux/arm64")
+    platform, plat_digest = images[0]
+    raw_manifest = json.loads(imagetools_raw(f"{args.image}@{plat_digest}"))
+    config_digest = (raw_manifest.get("config") or {}).get("digest")
+    if not config_digest or not SHA256_RE.match(config_digest):
+        raise SystemExit(f"FAIL: platform manifest {plat_digest} has an invalid config digest")
+    layers = [layer["digest"] for layer in (raw_manifest.get("layers") or [])]
+    labels = fetch_config_labels(registry, repo, config_digest, token)
+    check_labels(labels, args)
+    platform_entry = {
+        "platform": platform,
+        "manifest_digest": plat_digest,
+        "config_digest": config_digest,
+        "layer_digests": layers,
+        "labels": labels,
+    }
 
     if args.phase == "publish" and args.stage_evidence:
         stage = json.load(open(args.stage_evidence, encoding="utf-8"))
         if stage.get("digest") != args.digest or stage.get("revision") != args.revision:
             raise SystemExit("FAIL: stage evidence digest/revision does not match publish coordinates")
-        stage_plats = {p["platform"]: p for p in stage.get("platforms", [])}
-        for plat in platform_evidence:
-            before = stage_plats.get(plat["platform"])
-            if before is None:
-                raise SystemExit(f"FAIL: platform {plat['platform']} missing from stage evidence")
-            for field in ("manifest_digest", "config_digest", "layer_digests"):
-                if before.get(field) != plat[field]:
-                    raise SystemExit(
-                        f"FAIL: {plat['platform']} {field} changed between stage ({before.get(field)}) and publish ({plat[field]})"
-                    )
+        stage_platforms = stage.get("platforms", [])
+        if [entry["platform"] for entry in stage_platforms] != [platform]:
+            raise SystemExit(f"FAIL: stage evidence must contain only {platform}")
+        before = stage_platforms[0]
+        for field in ("manifest_digest", "config_digest", "layer_digests"):
+            if before.get(field) != platform_entry[field]:
+                raise SystemExit(
+                    f"FAIL: {platform} {field} changed between stage ({before.get(field)}) and publish ({platform_entry[field]})"
+                )
 
     latest_digest = resolve_tag_digest(args.image, "latest")
     if latest_digest == args.digest:
@@ -252,12 +240,12 @@ def main() -> None:
         "immutable_ref": f"{args.image}@{args.digest}",
         "revision": args.revision,
         "source": args.source,
-        "platforms": platform_evidence,
+        "platforms": [platform_entry],
         "attestations": attestations,
         "latest_digest": latest_digest,
         "checks": [
             "index_digest_matches_build",
-            "linux_amd64_and_linux_arm64_present",
+            "only_linux_amd64_image_present",
             "per_platform_manifest_config_layer_digests_recorded",
             "oci_config_labels_match_release",
             ("official_tag_absent_before_promotion" if args.phase == "stage" else "tag_resolves_to_staged_digest"),
@@ -269,9 +257,8 @@ def main() -> None:
     with open(args.evidence_out, "w", encoding="utf-8") as fh:
         json.dump(evidence, fh, indent=2, sort_keys=True)
         fh.write("\n")
-    print(f"PASS [{args.phase}]: {evidence['immutable_ref']} verified for linux/amd64 + linux/arm64")
-    for plat in platform_evidence:
-        print(f"  {plat['platform']}: manifest={plat['manifest_digest']} config={plat['config_digest']}")
+    print(f"PASS [{args.phase}]: {evidence['immutable_ref']} verified for {platform}")
+    print(f"  {platform}: manifest={plat_digest} config={config_digest}")
     print(f"Evidence written to {args.evidence_out}")
 
 
