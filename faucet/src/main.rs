@@ -137,7 +137,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("state is not shared before startup")
                 .cwbtc_real = true;
         }
-        monitor_api::start(&resolved, &engine, state.pool.clone()).await?;
+        monitor_api::start(&resolved, state.pool.clone()).await?;
         if sender_on {
             let ckb_wallet = engine.ckb_wallet_address();
             let cwbtc_wallet = engine.cwbtc_wallet_address();

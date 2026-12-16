@@ -876,15 +876,6 @@ impl PudgeRealEngine {
         Ok(Self { ckb, cwbtc })
     }
 
-    /// Only public lock scripts and addresses are needed for inventory snapshots.
-    pub fn inventory_locks(&self) -> Vec<(Asset, Script, String)> {
-        let mut locks = vec![(Asset::Ckb, self.ckb.inventory_lock(), self.ckb_wallet_address())];
-        if let Some(cw) = &self.cwbtc {
-            locks.push((Asset::Cwbtc, cw.inner.lock.clone(), cw.wallet_address()));
-        }
-        locks
-    }
-
     pub fn ckb_wallet_address(&self) -> String {
         self.ckb.wallet_address()
     }

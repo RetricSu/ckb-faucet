@@ -791,10 +791,6 @@ impl PudgeEngine {
         lock_to_address(&self.inner.lock)
     }
 
-    pub(crate) fn inventory_lock(&self) -> Script {
-        self.inner.lock.clone()
-    }
-
     pub(crate) fn inner_rpc(&self) -> String {
         self.inner.rpc.clone()
     }
