@@ -11,6 +11,8 @@
   "use strict";
 
   const POLL_MS = 1500;
+  const HISTORY_PAGE_SIZE = 20;
+  const HISTORY_REFRESH_MS = 20000;
   const ARCHIVE_AFTER_SEC = 600; // 已完结申请超过 10 分钟后下次访问自动归档到顶部记录
   const STORE_KEY = "faucet.claimPage.v1";
   const LANG_STORE_KEY = "faucet.lang.v1";
@@ -115,6 +117,26 @@
       "err.serverError": "服务暂时不可用，请稍后再试（HTTP {status}）。",
       "err.badResponse": "服务响应无法解析，请稍后重试。",
       "err.network": "网络中断，无法确认是否已提交。直接重试即可，不会重复领取。",
+      "history.title": "领取记录",
+      "history.hint": "全站",
+      "history.filterAria": "按资产筛选",
+      "history.filterAll": "全部",
+      "history.empty": "暂无领取记录",
+      "history.more": "加载更多",
+      "history.loading": "加载中…",
+      "history.error": "无法加载领取记录，请稍后重试。",
+      "history.moreError": "加载更多失败，请重试。",
+      "history.colAmount": "资产 / 数量",
+      "history.colAddress": "收款地址",
+      "history.colStatus": "状态",
+      "history.colTime": "时间",
+      "history.colTx": "交易哈希",
+      "history.copyAddr": "点击复制完整地址",
+      "history.copiedAddr": "✓ 已复制",
+      "history.timeJustNow": "刚刚",
+      "history.timeSecAgo": "{n} 秒前",
+      "history.timeMinAgo": "{n} 分钟前",
+      "history.timeHourAgo": "{n} 小时前",
       "quota.title": "额度规则",
       "quota.colAsset": "资产",
       "quota.colPerClaim": "单次数量",
@@ -240,6 +262,26 @@
       "err.serverError": "Service temporarily unavailable. Please try again later (HTTP {status}).",
       "err.badResponse": "Unable to parse server response. Please try again later.",
       "err.network": "Network error — submission status is uncertain. Retrying is safe and will not duplicate your claim.",
+      "history.title": "Claim History",
+      "history.hint": "Global",
+      "history.filterAria": "Filter by asset",
+      "history.filterAll": "All",
+      "history.empty": "No claims yet",
+      "history.more": "Load more",
+      "history.loading": "Loading…",
+      "history.error": "Failed to load claim history. Please try again.",
+      "history.moreError": "Failed to load more records. Please try again.",
+      "history.colAmount": "Asset / Amount",
+      "history.colAddress": "Address",
+      "history.colStatus": "Status",
+      "history.colTime": "Time",
+      "history.colTx": "Tx Hash",
+      "history.copyAddr": "Click to copy full address",
+      "history.copiedAddr": "✓ Copied",
+      "history.timeJustNow": "Just now",
+      "history.timeSecAgo": "{n}s ago",
+      "history.timeMinAgo": "{n}m ago",
+      "history.timeHourAgo": "{n}h ago",
       "quota.title": "Quota Rules",
       "quota.colAsset": "Asset",
       "quota.colPerClaim": "Per Claim",
@@ -337,7 +379,7 @@
   let healthOk = true;
 
   const $ = (sel) => document.querySelector(sel);
-  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const tabs = [...document.querySelectorAll('.tabs [role="tab"]')];
   const panel = $("#claim-panel");
   const form = $("#claim-form");
   const addressInput = $("#address");
@@ -360,6 +402,24 @@
   const navExplorer = $("#nav-explorer");
   const mobileNavExplorer = $("#mobile-nav-explorer");
   const langButtons = [...document.querySelectorAll("[data-lang]")];
+  const historyFilterBtns = [...document.querySelectorAll("[data-history-asset]")];
+  const historyTableWrap = $("#history-table-wrap");
+  const historyList = $("#history-list");
+  const historyEmpty = $("#history-empty");
+  const historyErrorBox = $("#history-error");
+  const historyErrorText = $("#history-error-text");
+  const historyRetryBtn = $("#history-retry");
+  const historyFooter = $("#history-footer");
+  const historyMoreBtn = $("#history-more");
+  const historyMoreError = $("#history-more-error");
+
+  let historyItems = [];
+  let historyNextBefore = null;
+  let historyAsset = "";
+  let historyLoading = false;
+  let historyLoaded = false;
+  let historyErrorState = null; // null | "initial" | "more"
+  let historyGen = 0;
 
   let currentAsset = "ckb";
   let pollTimer = null;
@@ -423,6 +483,7 @@
       setModePill("local-mock", t("mode.mockLabel"), "");
       setBusy(inflight);
       if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
+      if (historyLoaded) renderHistory();
       return;
     }
 
@@ -454,6 +515,7 @@
     setBusy(inflight);
     // 若申请先于 /api/config 返回，补齐实模式文案与区块浏览器链接。
     if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
+    if (historyLoaded) renderHistory();
   }
 
   function renderHealthStatus() {
@@ -519,6 +581,7 @@
     }
     updateAddressFeedback();
     renderRecentClaims();
+    renderHistory();
     if (lastError) showError(lastError.key, lastError.vars);
   }
 
@@ -544,6 +607,9 @@
           service.explorer = cfg.explorer || null;
           service.assets = Array.isArray(cfg.assets) ? cfg.assets : ["ckb", "cwbtc"];
           applyServiceConfig();
+          if (!historyLoaded && !historyLoading) {
+            loadHistoryInitial();
+          }
         } else {
           throw new Error("invalid /api/config");
         }
@@ -561,6 +627,9 @@
           configRetryBtn.disabled = false;
         }
         setBusy(inflight);
+        if (!historyLoaded && !historyLoading) {
+          loadHistoryInitial();
+        }
       });
   }
 
@@ -1438,6 +1507,7 @@
       renderClaim(data);
     }
     if (data.batch_status === "rejected" || TERMINAL.has(data.status)) {
+      refreshHistoryFirstPage();
       return; // 终态：停止轮询
     }
     schedulePoll(id, gen);
@@ -1549,6 +1619,7 @@
       recordClaimId(snapshot, data.id);
       history.replaceState(null, "", `${location.pathname}${location.search}#claim=${data.id}`);
       startPolling(data.id, "current");
+      refreshHistoryFirstPage();
 
       // 窄屏下自动滚动到状态区，尊重 reduced-motion
       if (window.matchMedia("(max-width: 1023px)").matches) {
@@ -1570,6 +1641,286 @@
     e.preventDefault();
     submit();
   });
+
+  /* ---------- global claim history ---------- */
+
+  const CKB_MINI_SVG =
+    '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" aria-hidden="true">' +
+    '<path d="M6.5 17.5V6.5l5.5 5.5V6.5h2.2v11l-5.5-5.5v5.5H6.5Z" fill="currentColor"/>' +
+    '<circle cx="17" cy="15.5" r="2" fill="currentColor"/>' +
+    "</svg>";
+
+  const CWBTC_MINI_SVG =
+    '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" aria-hidden="true">' +
+    '<path d="M10.2 5.2v1.6m3.2-1.6v1.6m-3.2 10.4v1.6m3.2-1.6v1.6M8.2 7.2h5.1c1.6 0 2.7.9 2.7 2.2 0 1-.6 1.8-1.6 2.1 1.3.3 2.1 1.1 2.1 2.4 0 1.5-1.2 2.5-3 2.5H8.2V7.2Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<path d="M8.5 11.6h4.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>' +
+    "</svg>";
+
+  function truncateMiddle(str, head, tail) {
+    const s = String(str ?? "");
+    if (s.length <= head + tail + 1) return s;
+    return `${s.slice(0, head)}…${s.slice(-tail)}`;
+  }
+
+  function formatRelativeTime(epochSec) {
+    if (typeof epochSec !== "number" || !Number.isFinite(epochSec)) return "";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
+    if (diff < 10) return t("history.timeJustNow");
+    if (diff < 60) return t("history.timeSecAgo", { n: diff });
+    if (diff < 3600) return t("history.timeMinAgo", { n: Math.floor(diff / 60) });
+    if (diff < 86400) return t("history.timeHourAgo", { n: Math.floor(diff / 3600) });
+    return formatRecentTime(epochSec);
+  }
+
+  function formatFullDateTime(epochSec) {
+    if (typeof epochSec !== "number" || !Number.isFinite(epochSec)) return "";
+    const d = new Date(epochSec * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function buildHistoryUrl(before) {
+    const params = new URLSearchParams();
+    params.set("limit", String(HISTORY_PAGE_SIZE));
+    if (typeof before === "number" && Number.isFinite(before)) {
+      params.set("before", String(before));
+    }
+    if (historyAsset === "ckb" || historyAsset === "cwbtc") {
+      params.set("asset", historyAsset);
+    }
+    return `/api/claims/history?${params.toString()}`;
+  }
+
+  function mergeHistoryById(existing, incoming) {
+    const map = new Map();
+    for (const item of existing) {
+      if (item && typeof item.id === "number") map.set(item.id, item);
+    }
+    for (const item of incoming) {
+      if (item && typeof item.id === "number") map.set(item.id, item);
+    }
+    const merged = [...map.values()];
+    merged.sort((a, b) => b.id - a.id);
+    return merged;
+  }
+
+  function renderHistoryRow(item) {
+    const isCkb = item.asset === "ckb";
+    const assetLabel = isCkb ? "CKB" : "cWBTC";
+    const iconCls = isCkb ? "is-ckb" : "is-cwbtc";
+    const iconSvg = isCkb ? CKB_MINI_SVG : CWBTC_MINI_SVG;
+    const amountStr = `${Number(item.amount).toLocaleString("en-US")} ${assetLabel}`;
+
+    const fullAddr = String(item.address || "");
+    const shortAddr = truncateMiddle(fullAddr, 10, 8);
+
+    const rejected = item.batch_status === "rejected";
+    const stateKey = rejected ? "rejected" : (item.status || "queued");
+    const statusText = rejected ? shortStatusLabel("failed") : shortStatusLabel(item.status || "queued");
+
+    const relTime = formatRelativeTime(item.created_at);
+    const fullTime = formatFullDateTime(item.created_at);
+
+    let txHtml = '<span class="history-tx-empty">—</span>';
+    if (item.tx_hash) {
+      const shortHash = truncateMiddle(item.tx_hash, 8, 6);
+      const canLink = Boolean(service.explorer) && !rejected && item.status !== "failed";
+      if (canLink) {
+        const href = `${service.explorer}/transaction/${encodeURIComponent(item.tx_hash)}`;
+        txHtml = `<a class="history-tx-link" href="${escapeHtml(href)}" target="_blank" rel="noopener" title="${escapeHtml(item.tx_hash)}">${escapeHtml(shortHash)}<span aria-hidden="true">↗</span></a>`;
+      } else if (service.mode === "mock") {
+        const mockTitle = `${t("claim.hashHintMock")} (${item.tx_hash})`;
+        txHtml = `<span class="history-tx-mock" data-mock-tx="true" title="${escapeHtml(mockTitle)}">${escapeHtml(shortHash)}</span>`;
+      } else {
+        txHtml = `<span class="history-tx-plain" title="${escapeHtml(item.tx_hash)}">${escapeHtml(shortHash)}</span>`;
+      }
+    }
+
+    return (
+      `<li class="history-row" data-history-id="${item.id}">` +
+      `<div class="history-cell history-cell-amount"><span class="history-amount">` +
+      `<span class="history-asset-icon ${iconCls}">${iconSvg}</span>` +
+      `<span>${escapeHtml(amountStr)}</span>` +
+      `</span></div>` +
+      `<div class="history-cell history-cell-address">` +
+      `<button type="button" class="history-address-btn" data-copy-address="${escapeHtml(fullAddr)}" title="${escapeHtml(fullAddr)}" aria-label="${escapeHtml(t("history.copyAddr"))}: ${escapeHtml(fullAddr)}">${escapeHtml(shortAddr)}</button>` +
+      `</div>` +
+      `<div class="history-cell history-cell-status">` +
+      `<span class="history-status" data-state="${escapeHtml(stateKey)}">${escapeHtml(statusText)}</span>` +
+      `</div>` +
+      `<div class="history-cell history-cell-time">` +
+      `<time class="history-time" title="${escapeHtml(fullTime)}">${escapeHtml(relTime)}</time>` +
+      `</div>` +
+      `<div class="history-cell history-cell-tx"><span class="history-tx">${txHtml}</span></div>` +
+      `</li>`
+    );
+  }
+
+  function renderHistory() {
+    if (!historyList || !historyTableWrap || !historyEmpty || !historyErrorBox) return;
+
+    for (const btn of historyFilterBtns) {
+      const active = (btn.dataset.historyAsset || "") === historyAsset;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+
+    const showInitialError = historyErrorState === "initial" && historyItems.length === 0;
+    historyErrorBox.hidden = !showInitialError;
+    if (showInitialError && historyErrorText) {
+      historyErrorText.textContent = t("history.error");
+    }
+
+    if (historyItems.length > 0) {
+      historyTableWrap.hidden = false;
+      historyEmpty.hidden = true;
+      historyList.innerHTML = historyItems.map(renderHistoryRow).join("");
+    } else {
+      historyTableWrap.hidden = true;
+      historyList.innerHTML = "";
+      historyEmpty.hidden = showInitialError || !historyLoaded;
+    }
+
+    const hasMore = historyNextBefore !== null;
+    const showMoreError = historyErrorState === "more";
+    if (historyMoreBtn) {
+      historyMoreBtn.hidden = !hasMore;
+      historyMoreBtn.disabled = historyLoading;
+      historyMoreBtn.textContent = historyLoading && hasMore ? t("history.loading") : t("history.more");
+    }
+    if (historyMoreError) {
+      historyMoreError.hidden = !showMoreError;
+      historyMoreError.textContent = showMoreError ? t("history.moreError") : "";
+    }
+    if (historyFooter) {
+      historyFooter.hidden = !hasMore && !showMoreError;
+    }
+  }
+
+  async function loadHistoryInitial() {
+    const gen = ++historyGen;
+    historyLoading = true;
+    historyErrorState = null;
+    renderHistory();
+    try {
+      const res = await fetch(buildHistoryUrl(null), { headers: { accept: "application/json" } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (gen !== historyGen) return;
+      historyItems = Array.isArray(data.items) ? data.items : [];
+      historyNextBefore = typeof data.next_before === "number" ? data.next_before : null;
+      historyLoaded = true;
+      historyErrorState = null;
+    } catch {
+      if (gen !== historyGen) return;
+      historyLoaded = true;
+      historyErrorState = "initial";
+    } finally {
+      if (gen === historyGen) {
+        historyLoading = false;
+        renderHistory();
+      }
+    }
+  }
+
+  async function loadHistoryMore() {
+    if (historyLoading || historyNextBefore === null) return;
+    const gen = historyGen;
+    const cursor = historyNextBefore;
+    historyLoading = true;
+    historyErrorState = null;
+    renderHistory();
+    try {
+      const res = await fetch(buildHistoryUrl(cursor), { headers: { accept: "application/json" } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (gen !== historyGen) return;
+      const incoming = Array.isArray(data.items) ? data.items : [];
+      historyItems = mergeHistoryById(historyItems, incoming);
+      historyNextBefore = typeof data.next_before === "number" ? data.next_before : null;
+      historyErrorState = null;
+    } catch {
+      if (gen !== historyGen) return;
+      historyErrorState = "more";
+    } finally {
+      if (gen === historyGen) {
+        historyLoading = false;
+        renderHistory();
+      }
+    }
+  }
+
+  async function refreshHistoryFirstPage() {
+    if (historyLoading) return;
+    const gen = historyGen;
+    try {
+      const res = await fetch(buildHistoryUrl(null), { headers: { accept: "application/json" } });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (gen !== historyGen) return;
+      const incoming = Array.isArray(data.items) ? data.items : [];
+      const hadOnlyFirstPage = historyItems.length <= HISTORY_PAGE_SIZE;
+      historyItems = mergeHistoryById(historyItems, incoming);
+      if (hadOnlyFirstPage) {
+        historyNextBefore = typeof data.next_before === "number" ? data.next_before : null;
+      }
+      historyLoaded = true;
+      if (historyErrorState === "initial") historyErrorState = null;
+      renderHistory();
+    } catch {
+      /* 后台静默刷新失败不覆盖已有列表 */
+    }
+  }
+
+  historyFilterBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextAsset = btn.dataset.historyAsset || "";
+      if (nextAsset === historyAsset && historyLoaded && historyErrorState !== "initial") return;
+      historyAsset = nextAsset;
+      historyItems = [];
+      historyNextBefore = null;
+      historyLoaded = false;
+      loadHistoryInitial();
+    });
+  });
+
+  if (historyRetryBtn) {
+    historyRetryBtn.addEventListener("click", () => loadHistoryInitial());
+  }
+
+  if (historyMoreBtn) {
+    historyMoreBtn.addEventListener("click", () => loadHistoryMore());
+  }
+
+  if (historyList) {
+    historyList.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-copy-address]");
+      if (!btn) return;
+      const fullAddr = btn.dataset.copyAddress;
+      if (!fullAddr) return;
+      const origText = btn.textContent;
+      try {
+        await navigator.clipboard.writeText(fullAddr);
+        btn.textContent = t("history.copiedAddr");
+        btn.classList.add("is-copied");
+        setTimeout(() => {
+          if (document.contains(btn)) {
+            btn.textContent = origText;
+            btn.classList.remove("is-copied");
+          }
+        }, 1400);
+      } catch {
+        /* 剪贴板不可用时静默忽略 */
+      }
+    });
+  }
+
+  setInterval(() => {
+    if (document.visibilityState === "visible" && historyLoaded) {
+      refreshHistoryFirstPage();
+    }
+  }, HISTORY_REFRESH_MS);
 
   /* ---------- init: language + deep link + restore ---------- */
 

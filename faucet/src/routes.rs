@@ -4,7 +4,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -15,7 +16,10 @@ use serde_json::json;
 use tracing::{debug, error, info, warn};
 
 use crate::static_files;
-use crate::{get_claim, submit_claim, ClaimRow, FaucetState, NewClaim, SubmitError};
+use crate::{
+    get_claim, list_claim_history, submit_claim, Asset, ClaimRow, FaucetState, HistoryRow,
+    NewClaim, SubmitError,
+};
 
 /// Batch fields exposed by GET /api/claims/{id}: the shared mock tx hash, the
 /// stored status, and the terminal-rejection marker + preserved reason
@@ -31,6 +35,16 @@ pub struct ClaimRequest {
     pub request_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct HistoryQueryRaw {
+    limit: Option<String>,
+    before: Option<String>,
+    asset: Option<String>,
+}
+
+const HISTORY_DEFAULT_LIMIT: u32 = 20;
+const HISTORY_MAX_LIMIT: u32 = 50;
+
 #[derive(Clone, Copy)]
 struct ProxyHops(u8);
 
@@ -45,6 +59,7 @@ pub fn router_with_proxy_hops(state: Arc<FaucetState>, hops: u8) -> Router {
     Router::new()
         .route("/api/claims", post(submit_claim_handler))
         .route_layer(Extension(ProxyHops(hops)))
+        .route("/api/claims/history", get(list_claim_history_handler))
         .route("/api/claims/{id}", get(get_claim_handler))
         .route("/api/config", get(get_config_handler))
         .route("/healthz", get(healthz_handler))
@@ -334,19 +349,118 @@ async fn get_claim_handler(
     }
 }
 
+fn bad_request(detail: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "invalid_request", "detail": detail.into() })),
+    )
+        .into_response()
+}
+
+fn display_amount(asset: &str, amount_base: i64) -> i64 {
+    if asset == "cwbtc" {
+        amount_base / crate::CWBTC_BASE_UNIT
+    } else {
+        amount_base
+    }
+}
+
+fn display_batch_status(status: &str, rejected_at: Option<i64>) -> String {
+    if rejected_at.is_some() {
+        "rejected".to_string()
+    } else {
+        status.to_string()
+    }
+}
+
+async fn list_claim_history_handler(
+    State(state): State<Arc<FaucetState>>,
+    query: Result<Query<HistoryQueryRaw>, QueryRejection>,
+) -> Response {
+    let Query(params) = match query {
+        Ok(q) => q,
+        Err(e) => return bad_request(format!("invalid query string: {e}")),
+    };
+
+    let limit = match params.limit {
+        None => HISTORY_DEFAULT_LIMIT,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(n) if n >= 1 => n.min(u64::from(HISTORY_MAX_LIMIT)) as u32,
+            _ => return bad_request("limit must be a positive integer"),
+        },
+    };
+
+    let before = match params.before {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(id) => Some(id),
+            Err(_) => return bad_request("before must be an integer"),
+        },
+    };
+
+    let asset = match params.asset {
+        None => None,
+        Some(raw) => match Asset::parse(&raw) {
+            Ok(a) => Some(a),
+            Err(e) => return error_response(&e),
+        },
+    };
+
+    let mut rows = match list_claim_history(&state, asset, before, limit + 1).await {
+        Ok(rows) => rows,
+        Err(e) => return error_response(&e),
+    };
+
+    let has_more = rows.len() > limit as usize;
+    if has_more {
+        rows.truncate(limit as usize);
+    }
+    let next_before = if has_more {
+        rows.last().map(|r| r.id)
+    } else {
+        None
+    };
+
+    let items: Vec<serde_json::Value> = rows.iter().map(history_item_json).collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "items": items,
+            "next_before": next_before,
+        })),
+    )
+        .into_response()
+}
+
+fn history_item_json(row: &HistoryRow) -> serde_json::Value {
+    let amount = display_amount(&row.asset, row.amount_base);
+    let batch_status = row
+        .batch_status
+        .as_deref()
+        .map(|s| display_batch_status(s, row.rejected_at));
+    json!({
+        "id": row.id,
+        "asset": row.asset,
+        "address": row.address,
+        "amount": amount,
+        "amount_base": row.amount_base,
+        "status": row.status,
+        "batch_status": batch_status,
+        "tx_hash": row.tx_hash,
+        "created_at": row.created_at,
+        "confirmed_at": row.confirmed_at,
+    })
+}
+
 fn claim_json(row: &ClaimRow, batch: Option<&BatchInfo>) -> serde_json::Value {
     // amount is reported in API units (CKB units / whole cWBTC) as the exact
     // integer it was submitted in; amount_base holds the stored integer form.
-    let amount = if row.asset == "cwbtc" {
-        row.amount_base / crate::CWBTC_BASE_UNIT
-    } else {
-        row.amount_base
-    };
+    let amount = display_amount(&row.asset, row.amount_base);
     let (tx_hash, batch_status, rejection_reason) = match batch {
         Some((hash, status, rejected_at, reason)) => {
             // rejected_at IS NOT NULL marks a terminal definite rejection;
             // the stored status keeps its pre-rejection value as evidence.
-            let shown = if rejected_at.is_some() { "rejected".to_string() } else { status.clone() };
+            let shown = display_batch_status(status, *rejected_at);
             (Some(hash.clone()), Some(shown), reason.clone())
         }
         None => (None, None, None),
