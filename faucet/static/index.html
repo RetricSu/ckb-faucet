@@ -178,8 +178,12 @@
 
     <aside class="status-rail" aria-label="申请进度与结果" data-i18n-aria="rail.aria">
       <div class="rail-head">
-        <h2 data-i18n="rail.title">当前申请</h2>
-        <span class="rail-hint" id="rail-hint" data-i18n="rail.hint">实时追踪</span>
+        <h2 data-i18n="rail.title">我的领取</h2>
+        <span class="rail-hint" id="rail-hint" data-i18n="rail.hint">本浏览器</span>
+      </div>
+
+      <div class="recent-section" id="recent-claims" hidden>
+        <ul class="recent-list" id="recent-list" aria-label="本浏览器领取记录" data-i18n-aria="recent.aria"></ul>
       </div>
 
       <div class="status-empty" id="status-empty">
@@ -189,17 +193,10 @@
           <li><span class="empty-dot"></span><span data-i18n="step.broadcast">已广播</span></li>
           <li><span class="empty-dot"></span><span data-i18n="step.confirmed">已上链</span></li>
         </ol>
-        <p class="empty-desc" data-i18n="rail.emptyDesc">提交领取申请后，这里会实时展示交易从受理到确认上链的每一步。</p>
+        <p class="empty-desc" id="empty-desc" data-i18n="rail.emptyDesc">提交领取申请后，这里会实时展示交易从受理到确认上链的每一步。</p>
       </div>
 
       <section id="status" class="status" aria-live="polite" aria-label="申请状态" data-i18n-aria="status.aria" hidden></section>
-
-      <div class="recent-section" id="recent-claims" hidden>
-        <div class="recent-head">
-          <h3 data-i18n="recent.title">本浏览器最近申请</h3>
-        </div>
-        <ul class="recent-list" id="recent-list"></ul>
-      </div>
     </aside>
   </div>
 

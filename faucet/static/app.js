@@ -11,6 +11,7 @@
   "use strict";
 
   const POLL_MS = 1500;
+  const ARCHIVE_AFTER_SEC = 600; // 已完结申请超过 10 分钟后下次访问自动归档到顶部记录
   const STORE_KEY = "faucet.claimPage.v1";
   const LANG_STORE_KEY = "faucet.lang.v1";
   const MAX_TRACKED_APPS = 8; // 每个逻辑申请一条记录（参数 → request_id/claim_id）
@@ -60,9 +61,10 @@
       "addr.invalidChars": "地址包含无效字符，请使用小写 bech32/bech32m 地址",
       "addr.valid": "✓ 测试网地址格式有效",
       "rail.aria": "申请进度与结果",
-      "rail.title": "当前申请",
-      "rail.hint": "实时追踪",
+      "rail.title": "我的领取",
+      "rail.hint": "本浏览器",
       "rail.emptyDesc": "提交领取申请后，这里会实时展示交易从受理到确认上链的每一步。",
+      "rail.standbyDesc": "提交新申请后将在此实时追踪进度；点击上方记录可查看交易哈希与详情。",
       "step.queued": "已受理",
       "step.batched": "已组批",
       "step.broadcast": "已广播",
@@ -77,7 +79,11 @@
       "status.confirmedMock": "已上链（本地模拟）",
       "status.failed": "发放失败",
       "status.checking": "查询中",
-      "claim.heading": "申请 #{id}",
+      "claim.heading": "当前领取 #{id}",
+      "claim.currentHeading": "当前领取 #{id}",
+      "claim.detailHeading": "申请详情 #{id}",
+      "claim.collapse": "收起",
+      "claim.collapseAria": "收起申请详情",
       "claim.asset": "资产",
       "claim.amount": "金额",
       "claim.address": "收款地址",
@@ -87,13 +93,14 @@
       "claim.copied": "✓ 已复制",
       "claim.copyFailed": "复制失败",
       "claim.explorer": "区块浏览器 ↗",
-      "claim.hashHintReal": "Pudge（ckb_testnet）链上交易，可在区块浏览器核对。",
+      "claim.hashHintReal": "Pudge 链上交易，可在区块浏览器核对。",
+      "claim.hashHintBroadcast": "交易已广播至测试网交易池，等待打包确认。",
       "claim.hashHintMock": "本地模拟哈希，仅可复制核对，无链上链接。",
       "claim.hashHintNoConfig": "交易哈希已记录，服务配置恢复后可查看链上链接。",
       "claim.retry": "重新提交",
       "elapsed.sec": "已用时 {s}s",
       "elapsed.minSec": "已用时 {m}m {s}s",
-      "recent.title": "本浏览器最近申请",
+      "recent.aria": "本浏览器领取记录",
       "note.checking": "正在查询申请状态…",
       "note.restored": "已恢复上次提交的申请，继续查询状态…",
       "note.networkRetry": "网络暂时不可用，自动重试中…",
@@ -179,9 +186,10 @@
       "addr.invalidChars": "Invalid characters. Use a lowercase bech32/bech32m address.",
       "addr.valid": "✓ Valid testnet address format",
       "rail.aria": "Claim progress and status",
-      "rail.title": "Current Claim",
-      "rail.hint": "Live tracking",
+      "rail.title": "My Claims",
+      "rail.hint": "This Browser",
       "rail.emptyDesc": "Submit a claim to track every step from intake to on-chain confirmation in real time.",
+      "rail.standbyDesc": "Submit a new claim to track progress live, or select a record above to view details.",
       "step.queued": "Queued",
       "step.batched": "Batched",
       "step.broadcast": "Broadcast",
@@ -196,7 +204,11 @@
       "status.confirmedMock": "Confirmed (Local Mock)",
       "status.failed": "Failed",
       "status.checking": "Checking",
-      "claim.heading": "Claim #{id}",
+      "claim.heading": "Current Claim #{id}",
+      "claim.currentHeading": "Current Claim #{id}",
+      "claim.detailHeading": "Claim Details #{id}",
+      "claim.collapse": "Hide",
+      "claim.collapseAria": "Hide claim details",
       "claim.asset": "Asset",
       "claim.amount": "Amount",
       "claim.address": "Address",
@@ -206,13 +218,14 @@
       "claim.copied": "✓ Copied",
       "claim.copyFailed": "Copy failed",
       "claim.explorer": "Explorer ↗",
-      "claim.hashHintReal": "On-chain Pudge (ckb_testnet) transaction. Verify in the block explorer.",
-      "claim.hashHintMock": "Local mock hash for verification only; no on-chain explorer link.",
+      "claim.hashHintReal": "On-chain Pudge tx, verifiable in explorer.",
+      "claim.hashHintBroadcast": "Broadcast to Pudge mempool, awaiting confirmation.",
+      "claim.hashHintMock": "Local mock hash for verification only; no explorer link.",
       "claim.hashHintNoConfig": "Tx hash recorded. Explorer link will appear once service config is restored.",
       "claim.retry": "Submit Again",
       "elapsed.sec": "Elapsed {s}s",
       "elapsed.minSec": "Elapsed {m}m {s}s",
-      "recent.title": "Recent Claims (This Browser)",
+      "recent.aria": "Claims from this browser",
       "note.checking": "Checking claim status…",
       "note.restored": "Restored your previous claim. Checking status…",
       "note.networkRetry": "Network unavailable. Retrying automatically…",
@@ -302,6 +315,15 @@
     return status;
   }
 
+  function shortStatusLabel(status) {
+    if (status === "queued") return t("status.queued");
+    if (status === "batched") return t("step.batched");
+    if (status === "broadcast") return t("step.broadcast");
+    if (status === "confirmed") return t("step.confirmed");
+    if (status === "failed") return t("status.failed");
+    return status;
+  }
+
   const TERMINAL = new Set(["confirmed", "failed"]);
 
   const service = {
@@ -328,6 +350,8 @@
   const errorBox = $("#error");
   const statusBox = $("#status");
   const emptyState = $("#status-empty");
+  const emptyDesc = $("#empty-desc");
+  const railHint = $("#rail-hint");
   const recentSection = $("#recent-claims");
   const recentList = $("#recent-list");
   const modeBanner = $("#mode-banner");
@@ -345,7 +369,11 @@
   let lastRendered = null; // 最近一次渲染输入，供迟到的服务模式配置补齐链接
   let lastError = null; // 最近一次错误文案键，供语言切换重绘
   let activeClaimId = null;
-  const recentStatusCache = new Map(); // claimId -> { status, batch_status }
+  let activeViewMode = "current"; // "current" | "detail"
+  let latestSessionClaimId = null;
+  const recentSyncAttempted = new Set();
+  const recentStatusCache = new Map(); // claimId -> { status, batch_status, created_at, tx_hash }
+  const recentDataCache = new Map(); // claimId -> full claim payload
 
   function isAssetAvailable(asset) {
     return service.ready && (service.mode !== "pudge-real" || service.assets.includes(asset));
@@ -490,6 +518,7 @@
       if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
     }
     updateAddressFeedback();
+    renderRecentClaims();
     if (lastError) showError(lastError.key, lastError.vars);
   }
 
@@ -554,28 +583,42 @@
 
   // 内存缓存兜底：localStorage 不可用时，request_id 复用与申请 ID 记录
   // 仍在本页面生命周期内有效（刷新后无法恢复，属预期退化）。
-  const cache = { apps: {} };
+  const cache = { apps: {}, history: [] };
 
-  function readApps() {
+  function readStore() {
     try {
       const raw = localStorage.getItem(STORE_KEY);
       const parsed = raw ? JSON.parse(raw) : null;
-      if (parsed && parsed.apps && typeof parsed.apps === "object") {
-        cache.apps = parsed.apps;
+      if (parsed && typeof parsed === "object") {
+        if (parsed.apps && typeof parsed.apps === "object") {
+          cache.apps = parsed.apps;
+        }
+        if (Array.isArray(parsed.history)) {
+          cache.history = parsed.history;
+        }
       }
     } catch {
       /* 存储不可用时沿用内存缓存 */
     }
-    return cache.apps;
+    return cache;
   }
 
-  function writeApps(apps) {
+  function writeStore(apps, history) {
     cache.apps = apps;
+    cache.history = history;
     try {
-      localStorage.setItem(STORE_KEY, JSON.stringify({ apps }));
+      localStorage.setItem(STORE_KEY, JSON.stringify({ apps, history }));
     } catch {
       /* 仅内存生效 */
     }
+  }
+
+  function readApps() {
+    return readStore().apps;
+  }
+
+  function writeApps(apps) {
+    writeStore(apps, readStore().history);
   }
 
   /* ---------- request_id ---------- */
@@ -595,6 +638,11 @@
     return null;
   }
 
+  function hasStoredClaimId(id) {
+    if (findAppByClaimId(id)) return true;
+    return readStore().history.some((item) => item && item.id === id);
+  }
+
   function uuid() {
     if (crypto.randomUUID) return crypto.randomUUID();
     const buf = new Uint8Array(16);
@@ -611,31 +659,73 @@
     return { asset: currentAsset, address: addressInput.value.trim(), amount };
   }
 
-  // 同一逻辑申请（资产+地址+金额）复用原 request_id；修改任一参数才换新
-  // ID 开启新申请。各逻辑申请并存（如先 CKB 再 cWBTC 再回 CKB），互不覆盖。
+  // 同一逻辑申请（资产+地址+金额）且未失败、未归档时复用原 request_id；
+  // 若已失败/被拒或已过归档窗口，则重新生成新 request_id，避免永久粘连旧结果。
   function requestIdForParams(p) {
     const key = appKey(p);
-    const apps = readApps();
-    if (apps[key] && apps[key].requestId) {
-      return apps[key].requestId;
+    const store = readStore();
+    const apps = store.apps;
+    const prev = apps[key];
+    if (
+      prev &&
+      prev.requestId &&
+      prev.status !== "failed" &&
+      prev.batchStatus !== "rejected" &&
+      !isClaimArchived(prev.status, prev.batchStatus, prev.createdAt)
+    ) {
+      return prev.requestId;
     }
     const requestId = uuid();
     const next = Object.assign({}, apps);
     const keys = Object.keys(next);
-    if (keys.length >= MAX_TRACKED_APPS) delete next[keys[0]];
+    if (!next[key] && keys.length >= MAX_TRACKED_APPS) {
+      const evictKey = keys.find((k) => typeof next[k]?.claimId !== "number") || keys[0];
+      delete next[evictKey];
+    }
     next[key] = { requestId, claimId: null };
-    writeApps(next);
+    writeStore(next, store.history);
     return requestId;
   }
 
-  // 受理成功：把申请 ID 记到提交快照的参数名下（不是当前表单值），供
-  // 刷新后恢复查询。
+  // 受理成功：把申请 ID 记到提交快照的参数名下（不是当前表单值），并写入 history，
+  // 供刷新后恢复查询及跨轮次展示本浏览器记录。
   function recordClaimId(params, claimId) {
-    const apps = Object.assign({}, readApps());
+    const store = readStore();
+    const apps = Object.assign({}, store.apps);
     const key = appKey(params);
     const prev = apps[key] || {};
     apps[key] = Object.assign({}, prev, { claimId });
-    writeApps(apps);
+    const history = upsertHistoryRecord(store.history, {
+      id: claimId,
+      asset: params.asset,
+      address: params.address,
+      amount: Number(params.amount),
+      status: "",
+      batchStatus: null,
+      createdAt: null,
+    });
+    writeStore(apps, history);
+  }
+
+  function upsertHistoryRecord(history, entry) {
+    const list = Array.isArray(history) ? history.filter((item) => item && typeof item.id === "number") : [];
+    const idx = list.findIndex((item) => item.id === entry.id);
+    if (idx >= 0) {
+      const prev = list[idx];
+      list[idx] = {
+        id: entry.id,
+        asset: entry.asset || prev.asset,
+        address: entry.address || prev.address,
+        amount: Number.isFinite(entry.amount) && entry.amount > 0 ? entry.amount : prev.amount,
+        status: entry.status || prev.status || "",
+        batchStatus: entry.batchStatus ?? prev.batchStatus ?? null,
+        createdAt: typeof entry.createdAt === "number" ? entry.createdAt : (prev.createdAt ?? null),
+      };
+    } else {
+      list.push(entry);
+    }
+    list.sort((a, b) => b.id - a.id);
+    return list.slice(0, MAX_TRACKED_APPS);
   }
 
   /* ---------- paste & live address validation ---------- */
@@ -858,7 +948,7 @@
       }
       const icon = cls === "is-done" ? CHECK_SVG : "";
       let meta = "";
-      if (i === 0 && createdStr && !failed) {
+      if (i === 0 && createdStr) {
         meta = `<span class="step-meta">${escapeHtml(createdStr)}</span>`;
       } else if (cls === "is-current" && !isTerminal && typeof createdAt === "number") {
         meta = `<span class="step-meta" data-elapsed="${createdAt}">${escapeHtml(formatElapsed(createdAt))}</span>`;
@@ -880,6 +970,78 @@
     return t(extraNote.key, extraNote.vars);
   }
 
+  function updateStoredClaimMeta(claimId, data) {
+    if (!data || typeof claimId !== "number") return;
+    const status = data.status || "";
+    const batchStatus = data.batch_status ?? null;
+    const createdAt = typeof data.created_at === "number" && Number.isFinite(data.created_at)
+      ? data.created_at
+      : null;
+    recentStatusCache.set(claimId, {
+      status,
+      batch_status: batchStatus,
+      created_at: createdAt,
+      tx_hash: data.tx_hash || null,
+    });
+    if (status) {
+      recentDataCache.set(claimId, Object.assign({}, data));
+    }
+    const store = readStore();
+    const key = findAppByClaimId(claimId);
+    const inHistory = store.history.some((item) => item && item.id === claimId);
+    if (!key && !inHistory) return;
+
+    const nextApps = Object.assign({}, store.apps);
+    if (key) {
+      const prev = nextApps[key] || {};
+      nextApps[key] = Object.assign({}, prev, {
+        status: status || prev.status || "",
+        batchStatus: batchStatus ?? prev.batchStatus ?? null,
+        createdAt: createdAt ?? prev.createdAt ?? null,
+      });
+    }
+    const nextHistory = upsertHistoryRecord(store.history, {
+      id: claimId,
+      asset: data.asset,
+      address: data.address,
+      amount: Number(data.amount),
+      status,
+      batchStatus,
+      createdAt,
+    });
+    writeStore(nextApps, nextHistory);
+  }
+
+  function isClaimArchived(status, batchStatus, createdAt) {
+    const isTerm = batchStatus === "rejected" || TERMINAL.has(status);
+    if (!isTerm) return false;
+    if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) return false;
+    return Math.floor(Date.now() / 1000) - createdAt > ARCHIVE_AFTER_SEC;
+  }
+
+  function shouldArchiveOnInit(status, batchStatus, createdAt, hasClaimHash) {
+    const isTerm = batchStatus === "rejected" || TERMINAL.has(status);
+    if (!isTerm) return false;
+    if (!hasClaimHash) return true;
+    return isClaimArchived(status, batchStatus, createdAt);
+  }
+
+  function formatRecentTime(epochSec) {
+    if (typeof epochSec !== "number" || !Number.isFinite(epochSec)) return "";
+    const d = new Date(epochSec * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    if (
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate()
+    ) {
+      return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
   function renderClaim(data, extraNote) {
     lastRendered = { data, extraNote };
     activeClaimId = data.id;
@@ -888,6 +1050,7 @@
     const rejected = data.batch_status === "rejected";
     const stateKey = rejected ? "rejected" : data.status;
     const hasStatus = Boolean(data.status);
+    const isTerminal = rejected || TERMINAL.has(data.status);
     const label = !hasStatus
       ? t("status.checking")
       : rejected
@@ -895,34 +1058,49 @@
         : statusLabel(data.status);
 
     if (hasStatus) {
-      recentStatusCache.set(data.id, { status: data.status, batch_status: data.batch_status });
+      updateStoredClaimMeta(data.id, data);
     }
 
+    const useCurrentHeading =
+      !isTerminal ||
+      (activeViewMode === "current" && (latestSessionClaimId === null || data.id === latestSessionClaimId));
+    const headingKey = useCurrentHeading ? "claim.currentHeading" : "claim.detailHeading";
+    const headingHtml = escapeHtml(t(headingKey, { id: data.id }))
+      .replace(`#${data.id}`, `<span class="mono">#${data.id}</span>`);
+    const canCollapse = isTerminal && recentItemsFromStorage().length > 0;
+
     const assetLabel = data.asset === "ckb" ? "CKB" : "cWBTC";
-    let html = `<div class="status-top"><h2>${escapeHtml(t("claim.heading", { id: data.id }))}</h2>` +
-      `<span class="state" data-state="${escapeHtml(hasStatus ? stateKey : "pending")}">${escapeHtml(label)}</span></div>`;
+    let html = `<div class="status-top"><h2>${headingHtml}</h2>` +
+      `<div class="status-top-right">` +
+      `<span class="state" data-state="${escapeHtml(hasStatus ? stateKey : "pending")}">${escapeHtml(label)}</span>` +
+      (canCollapse
+        ? `<button type="button" class="status-close" id="close-status-btn" aria-label="${escapeHtml(t("claim.collapseAria"))}">${escapeHtml(t("claim.collapse"))}</button>`
+        : "") +
+      `</div></div>`;
     html += renderSteps(stateKey, hasStatus, data.created_at);
     html += `<dl>`;
-    html += `<dt>${escapeHtml(t("claim.asset"))}</dt><dd>${assetLabel}</dd>`;
-    html += `<dt>${escapeHtml(t("claim.amount"))}</dt><dd>${Number(data.amount).toLocaleString("en-US")} ${assetLabel}</dd>`;
-    html += `<dt>${escapeHtml(t("claim.address"))}</dt><dd class="mono">${escapeHtml(data.address)}</dd>`;
-    if (data.tx_hash) {
+    html += `<dt class="dl-inline">${escapeHtml(t("claim.asset"))}</dt><dd class="dl-inline">${assetLabel}</dd>`;
+    html += `<dt class="dl-inline">${escapeHtml(t("claim.amount"))}</dt><dd class="dl-inline">${Number(data.amount).toLocaleString("en-US")} ${assetLabel}</dd>`;
+    html += `<dt class="dl-full-label">${escapeHtml(t("claim.address"))}</dt><dd class="mono dl-full-val">${escapeHtml(data.address)}</dd>`;
+    if (data.tx_hash && !rejected && data.status !== "failed") {
       const link = service.explorer
         ? `${service.explorer}/transaction/${encodeURIComponent(data.tx_hash)}`
         : null;
       const hashHint = link
-        ? t("claim.hashHintReal")
+        ? (data.status === "confirmed" ? t("claim.hashHintReal") : t("claim.hashHintBroadcast"))
         : service.mode === "mock"
           ? t("claim.hashHintMock")
           : t("claim.hashHintNoConfig");
-      html += `<dt>${escapeHtml(t("claim.txHash"))}</dt><dd><div class="hash-row">` +
+      html += `<dt class="dl-full-label">${escapeHtml(t("claim.txHash"))}</dt><dd class="dl-full-val"><div class="hash-row">` +
         `<span class="mono">${escapeHtml(data.tx_hash)}</span>` +
+        `<div class="hash-actions">` +
         `<button type="button" class="secondary" data-copy="${escapeHtml(data.tx_hash)}">${escapeHtml(t("claim.copy"))}</button>` +
         (link ? `<a class="secondary" href="${escapeHtml(link)}" target="_blank" rel="noopener">${escapeHtml(t("claim.explorer"))}</a>` : "") +
-        `</div><p class="hint">${escapeHtml(hashHint)}</p></dd>`;
+        `<span class="hint hash-hint">${escapeHtml(hashHint)}</span>` +
+        `</div></div></dd>`;
     }
     if (rejected && data.rejection_reason) {
-      html += `<dt>${escapeHtml(t("claim.reason"))}</dt><dd class="reason">${escapeHtml(data.rejection_reason)}</dd>`;
+      html += `<dt class="dl-full-label">${escapeHtml(t("claim.reason"))}</dt><dd class="reason dl-full-val">${escapeHtml(data.rejection_reason)}</dd>`;
     }
     html += "</dl>";
 
@@ -935,6 +1113,11 @@
     statusBox.innerHTML = html;
     if (emptyState) emptyState.hidden = true;
     statusBox.hidden = false;
+
+    const closeBtn = statusBox.querySelector("#close-status-btn");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => collapseDetail());
+    }
 
     // 实时用时刷新
     const elapsedEl = statusBox.querySelector("[data-elapsed]");
@@ -989,7 +1172,22 @@
           if (radio) radio.checked = true;
           setBusy(inflight);
         }
-        addressInput.focus();
+        const retryKey = appKey({
+          asset: data.asset,
+          address: data.address,
+          amount: Number(data.amount),
+        });
+        const store = readStore();
+        if (store.apps[retryKey]) {
+          const nextApps = Object.assign({}, store.apps);
+          delete nextApps[retryKey];
+          writeStore(nextApps, store.history);
+        }
+        if (isAssetAvailable(currentAsset) && !inflight) {
+          submit();
+        } else {
+          addressInput.focus();
+        }
       });
     }
 
@@ -998,31 +1196,119 @@
 
   /* ---------- recent claims ---------- */
 
+  const CHEVRON_SVG =
+    '<svg class="recent-chevron" viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true">' +
+    '<path d="M4.5 2.5 8 6 4.5 9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+    "</svg>";
+
   function recentItemsFromStorage() {
-    const apps = readApps();
-    const list = [];
-    for (const key of Object.keys(apps)) {
-      const rec = apps[key];
+    const store = readStore();
+    const byId = new Map();
+    for (const key of Object.keys(store.apps)) {
+      const rec = store.apps[key];
       if (!rec || typeof rec.claimId !== "number") continue;
       const parts = key.split("|");
       if (parts.length < 3) continue;
-      list.push({
+      byId.set(rec.claimId, {
         id: rec.claimId,
         asset: parts[0],
         address: parts[1],
         amount: Number(parts[2]),
+        status: rec.status || "",
+        batchStatus: rec.batchStatus ?? null,
+        createdAt: typeof rec.createdAt === "number" ? rec.createdAt : null,
       });
     }
+    for (const item of store.history) {
+      if (!item || typeof item.id !== "number") continue;
+      const prev = byId.get(item.id);
+      byId.set(item.id, {
+        id: item.id,
+        asset: item.asset || (prev ? prev.asset : "ckb"),
+        address: item.address || (prev ? prev.address : ""),
+        amount: Number.isFinite(item.amount) && item.amount > 0 ? item.amount : (prev ? prev.amount : 0),
+        status: item.status || (prev ? prev.status : ""),
+        batchStatus: item.batchStatus ?? (prev ? prev.batchStatus : null),
+        createdAt: typeof item.createdAt === "number" ? item.createdAt : (prev ? prev.createdAt : null),
+      });
+    }
+    for (const [id, payload] of recentDataCache.entries()) {
+      const prev = byId.get(id);
+      if (!prev) continue;
+      byId.set(id, {
+        id,
+        asset: payload.asset || prev.asset,
+        address: payload.address || prev.address,
+        amount: Number.isFinite(Number(payload.amount)) && Number(payload.amount) > 0 ? Number(payload.amount) : prev.amount,
+        status: payload.status || prev.status,
+        batchStatus: payload.batch_status ?? prev.batchStatus,
+        createdAt: typeof payload.created_at === "number" ? payload.created_at : prev.createdAt,
+      });
+    }
+    const list = [...byId.values()];
     list.sort((a, b) => b.id - a.id);
     return list.slice(0, 5);
+  }
+
+  function collapseDetail() {
+    const prevId = activeClaimId;
+    const hadFocusInStatus = statusBox.contains(document.activeElement);
+    stopElapsedTimer();
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    pollGen += 1;
+    activeClaimId = null;
+    lastRendered = null;
+    activeViewMode = "current";
+    statusBox.hidden = true;
+    statusBox.innerHTML = "";
+    if (emptyState) emptyState.hidden = false;
+    if (location.hash.startsWith("#claim=")) {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+    renderRecentClaims();
+    if (hadFocusInStatus && prevId !== null) {
+      const btn = recentList ? recentList.querySelector(`[data-recent-id="${prevId}"]`) : null;
+      if (btn) btn.focus();
+    }
+  }
+
+  function openClaimFromRecent(id) {
+    const cachedData = recentDataCache.get(id);
+    const cachedMeta = recentStatusCache.get(id);
+    const stored = recentItemsFromStorage().find((it) => it.id === id);
+    const st = cachedData ? cachedData.status : (cachedMeta ? cachedMeta.status : (stored ? stored.status : ""));
+    const bst = cachedData ? cachedData.batch_status : (cachedMeta ? cachedMeta.batch_status : (stored ? stored.batchStatus : null));
+    const isTerm = bst === "rejected" || TERMINAL.has(st);
+    const mode = (!isTerm || id === latestSessionClaimId) ? "current" : "detail";
+    history.replaceState(null, "", `${location.pathname}${location.search}#claim=${id}`);
+    if (cachedData && isTerm) {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      pollGen += 1;
+      activeViewMode = mode;
+      renderClaim(cachedData);
+      return;
+    }
+    startPolling(id, mode);
   }
 
   function renderRecentClaims() {
     if (!recentSection || !recentList) return;
     const items = recentItemsFromStorage();
-    // 只有至少 2 条记录时才展示历史列表，避免与当前展示的唯一申请重复
-    if (items.length < 2) {
+    if (railHint) {
+      railHint.textContent = items.length > 0 ? `${t("rail.hint")} · ${items.length}` : t("rail.hint");
+    }
+    if (emptyDesc) {
+      emptyDesc.textContent = t(items.length > 0 ? "rail.standbyDesc" : "rail.emptyDesc");
+    }
+    if (items.length < 1) {
       recentSection.hidden = true;
+      recentList.innerHTML = "";
       return;
     }
     recentSection.hidden = false;
@@ -1030,30 +1316,70 @@
       const assetLabel = item.asset === "ckb" ? "CKB" : "cWBTC";
       const amt = `${Number(item.amount).toLocaleString("en-US")} ${assetLabel}`;
       const cached = recentStatusCache.get(item.id);
-      const stateKey = cached
-        ? (cached.batch_status === "rejected" ? "rejected" : cached.status)
+      const status = cached ? cached.status : item.status;
+      const batchStatus = cached ? cached.batch_status : item.batchStatus;
+      const createdAt = (cached && typeof cached.created_at === "number") ? cached.created_at : item.createdAt;
+      const isTerm = batchStatus === "rejected" || TERMINAL.has(status);
+      const stateKey = status
+        ? (batchStatus === "rejected" ? "rejected" : status)
         : "";
-      const stLabel = cached
-        ? (cached.batch_status === "rejected" ? statusLabel("failed") : statusLabel(cached.status))
+      const stLabel = status
+        ? (batchStatus === "rejected" ? shortStatusLabel("failed") : shortStatusLabel(status))
         : "";
-      const activeCls = item.id === activeClaimId ? " is-active" : "";
+      const timeStr = formatRecentTime(createdAt);
+      const isActive = item.id === activeClaimId && !statusBox.hidden;
+      const activeCls = isActive ? " is-active" : "";
+      const ariaState = isActive && !isTerm
+        ? ' aria-current="true"'
+        : ` aria-expanded="${isActive ? "true" : "false"}"`;
       return (
-        `<li><button type="button" class="recent-item${activeCls}" data-recent-id="${item.id}">` +
+        `<li><button type="button" class="recent-item${activeCls}" data-recent-id="${item.id}" aria-controls="status"${ariaState}>` +
         `<span class="recent-left"><span class="recent-id">#${item.id}</span>` +
         `<span class="recent-amount">${escapeHtml(amt)}</span></span>` +
+        `<span class="recent-right">` +
+        (timeStr ? `<span class="recent-time">${escapeHtml(timeStr)}</span>` : "") +
         (stLabel ? `<span class="recent-status" data-state="${escapeHtml(stateKey)}">${escapeHtml(stLabel)}</span>` : "") +
-        `</button></li>`
+        CHEVRON_SVG +
+        `</span></button></li>`
       );
     }).join("");
 
     recentList.querySelectorAll("[data-recent-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const id = Number(btn.dataset.recentId);
-        if (!Number.isFinite(id) || id === activeClaimId) return;
-        history.replaceState(null, "", `${location.search}#claim=${id}`);
-        startPolling(id);
+        if (!Number.isFinite(id)) return;
+        if (id === activeClaimId && !statusBox.hidden) {
+          const curData = lastRendered && lastRendered.data;
+          const isTerm = curData && (curData.batch_status === "rejected" || TERMINAL.has(curData.status));
+          if (isTerm) collapseDetail();
+          return;
+        }
+        openClaimFromRecent(id);
       });
     });
+  }
+
+  function syncRecentClaimsStatus(excludeId) {
+    if (typeof excludeId === "number") recentSyncAttempted.add(excludeId);
+    const items = recentItemsFromStorage();
+    for (const item of items) {
+      if (recentSyncAttempted.has(item.id)) continue;
+      const hasTerminal =
+        (item.batchStatus === "rejected" || TERMINAL.has(item.status)) &&
+        typeof item.createdAt === "number";
+      if (hasTerminal) continue;
+      recentSyncAttempted.add(item.id);
+      fetch(`/api/claims/${item.id}`, { headers: { accept: "application/json" } })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!data || typeof data.id !== "number") return;
+          updateStoredClaimMeta(item.id, data);
+          renderRecentClaims();
+        })
+        .catch(() => {
+          /* 后台静默同步失败不影响主流程 */
+        });
+    }
   }
 
   /* ---------- polling ----------
@@ -1092,8 +1418,25 @@
       return;
     }
     const data = await res.json();
-    if (gen !== pollGen) return;
-    renderClaim(data);
+    if (data && typeof data.id === "number" && data.status) {
+      updateStoredClaimMeta(data.id, data);
+    }
+    if (gen !== pollGen) {
+      renderRecentClaims();
+      return;
+    }
+    const unchanged =
+      !statusBox.hidden &&
+      activeClaimId === data.id &&
+      lastRendered &&
+      !lastRendered.extraNote &&
+      lastRendered.data.status === data.status &&
+      (lastRendered.data.batch_status ?? null) === (data.batch_status ?? null) &&
+      (lastRendered.data.tx_hash ?? null) === (data.tx_hash ?? null) &&
+      (lastRendered.data.rejection_reason ?? null) === (data.rejection_reason ?? null);
+    if (!unchanged) {
+      renderClaim(data);
+    }
     if (data.batch_status === "rejected" || TERMINAL.has(data.status)) {
       return; // 终态：停止轮询
     }
@@ -1117,7 +1460,9 @@
     }, note);
   }
 
-  function startPolling(id) {
+  function startPolling(id, mode = "current") {
+    activeViewMode = mode;
+    recentSyncAttempted.add(id);
     pollGen += 1; // 使旧申请的迟到响应失效
     const gen = pollGen;
     renderClaimNote(id, { key: "note.checking" });
@@ -1198,9 +1543,12 @@
       }
       // 受理成功：把申请 ID 记到提交快照的参数名下，刷新后可经 URL hash
       // 或本机存储恢复查询。保留当前查询参数（?asset= 深链）。
+      latestSessionClaimId = data.id;
+      recentSyncAttempted.add(data.id);
+      activeViewMode = "current";
       recordClaimId(snapshot, data.id);
-      history.replaceState(null, "", `${location.search}#claim=${data.id}`);
-      startPolling(data.id);
+      history.replaceState(null, "", `${location.pathname}${location.search}#claim=${data.id}`);
+      startPolling(data.id, "current");
 
       // 窄屏下自动滚动到状态区，尊重 reduced-motion
       if (window.matchMedia("(max-width: 1023px)").matches) {
@@ -1238,61 +1586,143 @@
   }
 
   // 刷新后恢复：以“最近实际受理的申请 ID”为准（本机记录中最大的
-  // claimId）；无记录（含存储不可用）时退回 URL hash。申请数据以服务端
-  // 为准回填表单，再开始轮询。
+  // claimId）；无记录（含存储不可用）或访问外部 #claim= 链接时按其 ID 恢复。
+  // 访问 / 或 /?asset=...（无 #claim=）或已完结超过 10 分钟时归档到顶部列表，
+  // 并始终帮用户预填上次收款地址。
+  renderRecentClaims();
+
   const hashMatch = location.hash.match(/^#claim=(\d+)$/);
-  const restoreId = (() => {
-    const apps = readApps();
-    let last = null;
-    for (const key of Object.keys(apps)) {
-      const id = apps[key].claimId;
-      if (typeof id === "number" && (last === null || id > last)) last = id;
-    }
-    if (last !== null) return last;
-    return hashMatch ? Number(hashMatch[1]) : null;
-  })();
+  const hashId = hashMatch ? Number(hashMatch[1]) : null;
+  const hasClaimHash = hashId !== null;
+  const storedList = recentItemsFromStorage();
+  const latestStored = storedList[0] || null;
+  const isExternalHash = hasClaimHash && !hasStoredClaimId(hashId);
+  const restoreId = isExternalHash ? hashId : (latestStored ? latestStored.id : hashId);
+
+  syncRecentClaimsStatus(restoreId);
 
   if (restoreId !== null) {
-    renderClaimNote(restoreId, { key: "note.restored" });
-    // 捕获恢复代际：与 startPolling/poll 同一代际约束。此后任何新提交
-    // 都会自增 pollGen，本恢复的迟到响应一律不得回填表单、覆盖 UI 或
-    // 为旧 ID 续排轮询。
-    const gen = pollGen;
-    (async () => {
-      let res;
-      try {
-        res = await fetch(`/api/claims/${restoreId}`);
-      } catch {
+    const fastArchived =
+      !isExternalHash &&
+      latestStored &&
+      latestStored.id === restoreId &&
+      shouldArchiveOnInit(latestStored.status, latestStored.batchStatus, latestStored.createdAt, hasClaimHash);
+
+    if (fastArchived) {
+      if (!addressInput.value.trim() && latestStored.address) {
+        addressInput.value = latestStored.address;
+        updateAddressFeedback();
+      }
+      if (hasClaimHash) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+      renderRecentClaims();
+    } else {
+      recentSyncAttempted.add(restoreId);
+      const showImmediateNote =
+        isExternalHash ||
+        !latestStored ||
+        (hasClaimHash &&
+          typeof latestStored.createdAt === "number" &&
+          !shouldArchiveOnInit(latestStored.status, latestStored.batchStatus, latestStored.createdAt, hasClaimHash));
+      if (showImmediateNote) {
+        renderClaimNote(restoreId, { key: "note.restored" });
+      }
+      // 捕获恢复代际：与 startPolling/poll 同一代际约束。此后任何新提交
+      // 都会自增 pollGen，本恢复的迟到响应一律不得回填表单、覆盖 UI 或
+      // 为旧 ID 续排轮询。
+      const gen = pollGen;
+      (async () => {
+        let res;
+        try {
+          res = await fetch(`/api/claims/${restoreId}`);
+        } catch {
+          if (gen !== pollGen) return;
+          poll(restoreId, gen); // 网络失败：沿用 poll 的重试语义
+          return;
+        }
         if (gen !== pollGen) return;
-        poll(restoreId, gen); // 网络失败：沿用 poll 的重试语义
-        return;
-      }
-      if (gen !== pollGen) return;
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        if (gen !== pollGen || !data) return;
-        // 以服务端记录回填表单：资产 Tab、地址、金额。显式 ?asset= 深链
-        // 优先：只展示状态，不改动用户选定的资产 Tab。
-        if (!deepLinked) {
-          addressInput.value = data.address;
-          updateAddressFeedback();
-          if (data.asset === "ckb" || data.asset === "cwbtc") {
-            setAsset(data.asset, false);
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data && typeof data.id === "number" && data.status) {
+            updateStoredClaimMeta(data.id, data);
           }
-          if (data.asset === "ckb") {
-            const radio = form.querySelector(`input[name="amount"][value="${data.amount}"]`);
-            if (radio) radio.checked = true;
-            setBusy(inflight);
+          if (gen !== pollGen || !data) {
+            renderRecentClaims();
+            return;
           }
+          const archived =
+            !isExternalHash &&
+            shouldArchiveOnInit(data.status, data.batch_status, data.created_at, hasClaimHash);
+          if (archived) {
+            activeClaimId = null;
+            lastRendered = null;
+            stopElapsedTimer();
+            statusBox.hidden = true;
+            statusBox.innerHTML = "";
+            if (emptyState) emptyState.hidden = false;
+            if (location.hash.startsWith("#claim=")) {
+              history.replaceState(null, "", location.pathname + location.search);
+            }
+            if (!addressInput.value.trim() && data.address) {
+              addressInput.value = data.address;
+              updateAddressFeedback();
+            }
+            renderRecentClaims();
+            return;
+          }
+          const isTerm = data.batch_status === "rejected" || TERMINAL.has(data.status);
+          activeViewMode = isExternalHash && isTerm ? "detail" : "current";
+          // 始终预填收款地址（空输入时）；显式 ?asset= 深链保留用户选定的资产 Tab。
+          if (!addressInput.value.trim() && data.address) {
+            addressInput.value = data.address;
+            updateAddressFeedback();
+          }
+          if (!deepLinked && !isExternalHash) {
+            addressInput.value = data.address;
+            updateAddressFeedback();
+            if (data.asset === "ckb" || data.asset === "cwbtc") {
+              setAsset(data.asset, false);
+            }
+            if (data.asset === "ckb") {
+              const radio = form.querySelector(`input[name="amount"][value="${data.amount}"]`);
+              if (radio) radio.checked = true;
+              setBusy(inflight);
+            }
+          }
+          renderClaim(data);
+          if (!isTerm) {
+            schedulePoll(restoreId, gen);
+          }
+          return;
         }
-        renderClaim(data);
-        if (data.batch_status !== "rejected" && !TERMINAL.has(data.status)) {
-          schedulePoll(restoreId, gen);
-        }
-        return;
-      }
-      // 非 2xx（404 / 暂时失败）：交给 poll 的既有分支处理
-      poll(restoreId, gen);
-    })();
+        // 非 2xx（404 / 暂时失败）：交给 poll 的既有分支处理
+        poll(restoreId, gen);
+      })();
+    }
   }
+
+  window.addEventListener("hashchange", () => {
+    const m = location.hash.match(/^#claim=(\d+)$/);
+    if (!m) return;
+    const id = Number(m[1]);
+    if (!Number.isFinite(id) || (id === activeClaimId && !statusBox.hidden)) return;
+    const cachedData = recentDataCache.get(id);
+    const cachedMeta = recentStatusCache.get(id);
+    const st = cachedData ? cachedData.status : (cachedMeta ? cachedMeta.status : "");
+    const bst = cachedData ? cachedData.batch_status : (cachedMeta ? cachedMeta.batch_status : null);
+    const isTerm = bst === "rejected" || TERMINAL.has(st);
+    const mode = (!isTerm || id === latestSessionClaimId) ? "current" : "detail";
+    if (cachedData && isTerm) {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      pollGen += 1;
+      activeViewMode = mode;
+      renderClaim(cachedData);
+      return;
+    }
+    startPolling(id, mode);
+  });
 })();
