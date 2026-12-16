@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pre-publication verification of the official Pudge release image.
 #
-# Runs against the pulled, digest-staged multi-arch artifact before the
+# Runs against the pulled, digest-staged artifact before the
 # official v0.1.2 tag is written (or against a local candidate build):
 #   0. Optional immutable binding (--expected-repo-digest <image>@sha256:...):
 #      local image .RepoDigests must contain the exact staged manifest digest.

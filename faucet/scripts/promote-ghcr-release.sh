@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Promote an already-verified immutable multi-arch GHCR manifest digest to
+# Promote an already-verified immutable GHCR image index digest to
 # the official v0.1.2 release tag (and sha-<short> tag).
 #
 # Refuses to write any official tag unless:
 #   * --stage-evidence exists and matches the fresh stage re-verification
 #     (index digest, revision, and per-platform manifest/config/layer digests);
 #   * the staged manifest at <image>@<digest> still passes stage verification
-#     (linux/amd64 + linux/arm64, OCI labels, per-platform manifest/config/
+#     (linux/amd64, OCI labels, manifest/config/
 #     layer digests) and the official tag is still absent;
 #   * after `imagetools create`, the official tag resolves to the exact same
 #     index digest and identical per-platform manifest/config/layer digests.

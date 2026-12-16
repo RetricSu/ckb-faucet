@@ -117,5 +117,5 @@ bash "$SCRIPT_DIR/verify-release-image.sh" "${VERIFY_ARGS[@]}"
 
 echo
 echo "Local candidate ready: ${IMAGE}:${VERSION} (sha-${SHORT_SHA}); :latest was not created or updated."
-echo "To publish multi-arch (linux/amd64 + linux/arm64) to GHCR, push the annotated tag on origin/main:"
+echo "To publish the linux/amd64 image to GHCR, push the annotated tag on origin/main:"
 echo "  git tag -a ${VERSION} -m \"Pudge dual-asset faucet ${VERSION}\" && git push origin ${VERSION}"

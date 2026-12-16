@@ -1,7 +1,7 @@
 # Reproducible container build for the Pudge dual-asset faucet service.
 # Build context: faucet/ (this directory).
 #   docker build -t ghcr.io/retricsu/ckb-faucet:v0.1.2 .
-# Multi-arch (e.g. amd64 for a Linux host, arm64 for Apple Silicon):
+# To target amd64 explicitly from a development machine:
 #   docker buildx build --platform linux/amd64 -t ghcr.io/retricsu/ckb-faucet:v0.1.2 --load .
 # Official release (publishes only via the annotated v0.1.2 tag workflow):
 #   bash faucet/scripts/publish-ghcr.sh --version v0.1.2   # local build + verify only
