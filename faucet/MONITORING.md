@@ -1,6 +1,6 @@
 # Optional queue statistics
 
-Set FAUCET_STATS_ENABLED=true on the Faucet process and restart it to register GET /api/stats on the existing HTTP listener (default port 3000). The default is false. With the flag off, the route is absent and no statistics task runs. The previous experimental FAUCET_STATS_ADDR setting is unused.
+Set `FAUCET_STATS_ENABLED=true` on the Faucet process and restart it to register `GET /api/stats` on the existing HTTP listener (default port 3000). For Compose deployments, set it in `faucet/.env` and run `docker compose up -d --no-build` to apply the change. The default is false. With the flag off, the route is absent and no statistics task runs. The previous experimental `FAUCET_STATS_ADDR` setting is unused.
 
 This route has no authentication. An ingress forwarding all paths will also forward /api/stats. To keep it private, deny the path at every public ingress including direct ALB access before enabling it. Scrape through the existing internal Service.
 

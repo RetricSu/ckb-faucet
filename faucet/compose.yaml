@@ -41,6 +41,7 @@ services:
       RUST_LOG: "${RUST_LOG:-faucet=info}"
       FAUCET_ADDR: "0.0.0.0:3000"
       FAUCET_TRUSTED_PROXY_HOPS: "${FAUCET_TRUSTED_PROXY_HOPS:-0}"
+      FAUCET_STATS_ENABLED: "${FAUCET_STATS_ENABLED:-false}"
       FAUCET_DB: "/var/lib/faucet/pudge-dual.db"
       FAUCET_REAL_CKB: "true"
       FAUCET_REAL_CWBTC: "${FAUCET_REAL_CWBTC:-false}"
