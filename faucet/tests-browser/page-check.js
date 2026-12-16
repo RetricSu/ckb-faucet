@@ -640,6 +640,116 @@ const ok = (name, cond, extra = "") => {
   const fiberHref = await page.locator("#amount-cwbtc a").getAttribute("href");
   ok("Fiber guide href unchanged", fiberHref === FIBER_GUIDE_URL, fiberHref || "");
 
+  // 12b. 全局领取历史：mock 模式展示记录且无 explorer 链接、分页加载更多、筛选/空态/失败重试、375/768/1280 位置与无溢出截图
+  {
+    const histCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const histPage = await histCtx.newPage();
+    await histPage.goto(BASE + "/");
+    await histPage.waitForSelector("#history .history-row");
+
+    const liveHist = await histPage.evaluate(() => {
+      const rows = [...document.querySelectorAll("#history .history-row")];
+      const links = document.querySelectorAll("#history a").length;
+      const hasAddrTitle = rows.some((r) => {
+        const btn = r.querySelector("[data-copy-address]");
+        return btn && btn.getAttribute("title") && btn.getAttribute("title").startsWith("ckt1");
+      });
+      return { count: rows.length, links, hasAddrTitle };
+    });
+    ok("history: live mock shows submitted claims with full address title and no explorer links",
+      liveHist.count >= 1 && liveHist.links === 0 && liveHist.hasAddrTitle,
+      `count=${liveHist.count} links=${liveHist.links}`);
+
+    // 验证 375 / 768 / 1280 三个宽度下：位于 .workbench 之下、#rules 之上且无横向溢出
+    for (const width of [375, 768, 1280]) {
+      await histPage.setViewportSize({ width, height: 900 });
+      await histPage.waitForTimeout(100);
+      const geom = await histPage.evaluate(() => {
+        const wb = document.querySelector(".workbench").getBoundingClientRect();
+        const hist = document.querySelector("#history").getBoundingClientRect();
+        const rules = document.querySelector("#rules").getBoundingClientRect();
+        const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
+        return {
+          belowWorkbench: hist.top >= wb.bottom - 1,
+          aboveRules: hist.bottom <= rules.top + 1,
+          overflow,
+        };
+      });
+      ok(`history layout at ${width}px: below workbench, above rules, no overflow`,
+        geom.belowWorkbench && geom.aboveRules && !geom.overflow,
+        JSON.stringify(geom));
+      await histPage.screenshot({ path: `/tmp/faucet-history-${width}.png`, fullPage: true });
+    }
+
+    // 模拟多页分页、资产筛选、空状态与失败重试
+    await histPage.setViewportSize({ width: 1280, height: 900 });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const fakeItems = Array.from({ length: 23 }, (_, i) => ({
+      id: 100 - i,
+      asset: i % 3 === 0 ? "cwbtc" : "ckb",
+      address: i % 2 === 0 ? LONG_ADDR : ADDR,
+      amount: i % 3 === 0 ? 100 : 10000,
+      amount_base: i % 3 === 0 ? 10000000000 : 10000,
+      status: "confirmed",
+      batch_status: "confirmed",
+      tx_hash: FULL_TX_HASH,
+      created_at: nowSec - i * 60,
+      confirmed_at: nowSec - i * 60 + 30,
+    }));
+    let failOnce = false;
+    await histPage.route("**/api/claims/history*", (route) => {
+      const u = new URL(route.request().url());
+      const asset = u.searchParams.get("asset");
+      const before = u.searchParams.get("before");
+      const limit = Math.min(Number(u.searchParams.get("limit") || 20), 50);
+      if (failOnce) {
+        failOnce = false;
+        return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "internal_error" }) });
+      }
+      if (asset === "cwbtc") {
+        // 模拟空状态
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [], next_before: null }) });
+      }
+      let list = fakeItems;
+      if (asset === "ckb") list = list.filter((it) => it.asset === "ckb");
+      if (before) list = list.filter((it) => it.id < Number(before));
+      const slice = list.slice(0, limit);
+      const nextBefore = list.length > limit ? slice[slice.length - 1].id : null;
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: slice, next_before: nextBefore }),
+      });
+    });
+
+    await histPage.goto(BASE + "/");
+    await histPage.waitForSelector("#history-more:not([hidden])");
+    const page1Count = await histPage.locator("#history .history-row").count();
+    ok("history: first page loads 20 rows and shows load-more button", page1Count === 20, `count=${page1Count}`);
+
+    await histPage.click("#history-more");
+    await histPage.waitForFunction(() => document.querySelectorAll("#history .history-row").length === 23);
+    const moreHiddenAfterLast = await histPage.locator("#history-more").isHidden();
+    ok("history: load-more appends remaining rows and hides on last page", moreHiddenAfterLast);
+
+    // 切到 cWBTC → 空状态
+    await histPage.click('[data-history-asset="cwbtc"]');
+    await histPage.waitForSelector("#history-empty:not([hidden])");
+    ok("history: empty state shown when filter returns 0 items", await histPage.locator("#history-empty").isVisible());
+
+    // 切到 CKB 并触发一次 500 → 展示错误 + 重试恢复
+    failOnce = true;
+    await histPage.click('[data-history-asset="ckb"]');
+    await histPage.waitForSelector("#history-error:not([hidden])");
+    ok("history: error box shown on API failure", await histPage.locator("#history-error").isVisible());
+    await histPage.click("#history-retry");
+    await histPage.waitForSelector("#history .history-row");
+    const ckbFilteredCount = await histPage.locator("#history .history-row").count();
+    ok("history: retry recovers and renders filtered CKB items", ckbFilteredCount === 15, `count=${ckbFilteredCount}`);
+
+    await histCtx.close();
+  }
+
   // 焦点可见性
   await page.locator("#address").focus();
   const outline = await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle);

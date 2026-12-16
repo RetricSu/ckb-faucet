@@ -123,6 +123,21 @@ pub struct ClaimRow {
     pub batch_id: Option<i64>,
 }
 
+/// A public claim history row joined with its batch metadata, if any.
+#[derive(Debug, Clone, FromRow)]
+pub struct HistoryRow {
+    pub id: i64,
+    pub asset: String,
+    pub address: String,
+    pub amount_base: i64,
+    pub status: String,
+    pub created_at: i64,
+    pub tx_hash: Option<String>,
+    pub batch_status: Option<String>,
+    pub rejected_at: Option<i64>,
+    pub confirmed_at: Option<i64>,
+}
+
 /// Validated submission parameters.
 pub struct NewClaim {
     pub asset: Asset,
@@ -644,6 +659,84 @@ pub async fn get_claim(state: &FaucetState, id: i64) -> SubmitResult<Option<Clai
     .bind(id)
     .fetch_optional(&state.pool)
     .await?)
+}
+
+/// Fixed SQL branch for global claim history keyset pagination so SQLite always
+/// chooses either the primary-key rowid range scan or `idx_claims_asset_id`.
+pub fn claim_history_sql(has_asset: bool, has_before: bool) -> &'static str {
+    match (has_asset, has_before) {
+        (false, false) => {
+            "SELECT c.id, c.asset, c.address, c.amount_base, c.status, c.created_at, \
+             b.tx_hash, b.status AS batch_status, b.rejected_at, b.confirmed_at \
+             FROM claims c \
+             LEFT JOIN batches b ON b.id = c.batch_id \
+             ORDER BY c.id DESC \
+             LIMIT ?"
+        }
+        (false, true) => {
+            "SELECT c.id, c.asset, c.address, c.amount_base, c.status, c.created_at, \
+             b.tx_hash, b.status AS batch_status, b.rejected_at, b.confirmed_at \
+             FROM claims c \
+             LEFT JOIN batches b ON b.id = c.batch_id \
+             WHERE c.id < ? \
+             ORDER BY c.id DESC \
+             LIMIT ?"
+        }
+        (true, false) => {
+            "SELECT c.id, c.asset, c.address, c.amount_base, c.status, c.created_at, \
+             b.tx_hash, b.status AS batch_status, b.rejected_at, b.confirmed_at \
+             FROM claims c \
+             LEFT JOIN batches b ON b.id = c.batch_id \
+             WHERE c.asset = ? \
+             ORDER BY c.id DESC \
+             LIMIT ?"
+        }
+        (true, true) => {
+            "SELECT c.id, c.asset, c.address, c.amount_base, c.status, c.created_at, \
+             b.tx_hash, b.status AS batch_status, b.rejected_at, b.confirmed_at \
+             FROM claims c \
+             LEFT JOIN batches b ON b.id = c.batch_id \
+             WHERE c.asset = ? AND c.id < ? \
+             ORDER BY c.id DESC \
+             LIMIT ?"
+        }
+    }
+}
+
+/// List global claim history in descending `id` order, optionally filtered by
+/// `asset` and bounded by `id < before`. Returns at most `limit` rows; callers
+/// doing keyset pagination pass `limit + 1` to detect whether another page exists.
+pub async fn list_claim_history(
+    state: &FaucetState,
+    asset: Option<Asset>,
+    before: Option<i64>,
+    limit: u32,
+) -> SubmitResult<Vec<HistoryRow>> {
+    let sql = claim_history_sql(asset.is_some(), before.is_some());
+    let limit = i64::from(limit);
+    let rows = match (asset, before) {
+        (None, None) => sqlx::query_as(sql)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?,
+        (None, Some(b)) => sqlx::query_as(sql)
+            .bind(b)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?,
+        (Some(a), None) => sqlx::query_as(sql)
+            .bind(a.as_str())
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?,
+        (Some(a), Some(b)) => sqlx::query_as(sql)
+            .bind(a.as_str())
+            .bind(b)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?,
+    };
+    Ok(rows)
 }
 
 /// Pending work for the sender task: queued claims, oldest first.

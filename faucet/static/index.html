@@ -200,6 +200,43 @@
     </aside>
   </div>
 
+  <section class="history-panel" id="history" aria-labelledby="history-title">
+    <div class="history-head">
+      <div class="history-title-group">
+        <h2 id="history-title" data-i18n="history.title">领取记录</h2>
+        <span class="rail-hint" data-i18n="history.hint">全站</span>
+      </div>
+      <div class="history-filter" role="group" aria-label="按资产筛选" data-i18n-aria="history.filterAria">
+        <button type="button" class="history-filter-btn is-active" data-history-asset="" aria-pressed="true" data-i18n="history.filterAll">全部</button>
+        <button type="button" class="history-filter-btn" data-history-asset="ckb" aria-pressed="false">CKB</button>
+        <button type="button" class="history-filter-btn" data-history-asset="cwbtc" aria-pressed="false">cWBTC</button>
+      </div>
+    </div>
+
+    <div class="history-error" id="history-error" role="alert" hidden>
+      <span class="history-error-text" id="history-error-text"></span>
+      <button type="button" class="secondary" id="history-retry" data-i18n="banner.retry">重试</button>
+    </div>
+
+    <div class="history-table-wrap" id="history-table-wrap" hidden>
+      <div class="history-header-row" aria-hidden="true">
+        <span data-i18n="history.colAmount">资产 / 数量</span>
+        <span data-i18n="history.colAddress">收款地址</span>
+        <span data-i18n="history.colStatus">状态</span>
+        <span data-i18n="history.colTime">时间</span>
+        <span class="history-col-tx" data-i18n="history.colTx">交易哈希</span>
+      </div>
+      <ul class="history-list" id="history-list"></ul>
+    </div>
+
+    <p class="history-empty" id="history-empty" hidden data-i18n="history.empty">暂无领取记录</p>
+
+    <div class="history-footer" id="history-footer" hidden>
+      <button type="button" id="history-more" class="secondary" data-i18n="history.more" hidden>加载更多</button>
+      <span class="history-more-error" id="history-more-error" role="alert" hidden></span>
+    </div>
+  </section>
+
   <div class="details-grid" id="rules">
     <section class="quota-panel" aria-labelledby="quota-title">
       <h2 id="quota-title" data-i18n="quota.title">额度规则</h2>
