@@ -28,6 +28,8 @@
 //! mock sender, `--mock-*` flags and `FAUCET_MOCK_*` env vars for offline
 //! tests and page regression; it is never compiled into release images.
 
+mod monitor_api;
+
 use std::io::IsTerminal;
 use std::sync::Arc;
 
@@ -135,6 +137,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("state is not shared before startup")
                 .cwbtc_real = true;
         }
+        monitor_api::start(&resolved, &engine, state.pool.clone()).await?;
         if sender_on {
             let ckb_wallet = engine.ckb_wallet_address();
             let cwbtc_wallet = engine.cwbtc_wallet_address();
