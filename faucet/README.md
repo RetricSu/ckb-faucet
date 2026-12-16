@@ -25,7 +25,7 @@ GHCR 镜像提供真实 Pudge 领取页面、申请 API 和批量发送器。本
 | `FAUCET_CKB_SECRET_FILE` | **必填** | 原生 CKB 热钱包 JSON 的宿主绝对路径，权限 `0600` |
 | `FAUCET_CWBTC_SECRET_FILE` | 双资产**必填**（CKB-only 不需要） | 专用 cWBTC 热钱包 JSON 的宿主绝对路径，权限 `0600`，推导 lock 必须与 CKB 不同 |
 | `COMPOSE_FILE` | 否 | `.env.example` 默认 `compose.yaml:compose.dual-asset.yaml`；仅 CKB 时改为 `compose.yaml` 或直接在 CLI 传 `-f compose.yaml` |
-| `FAUCET_IMAGE` | 否 | 默认 `ghcr.io/retricsu/ckb-faucet:v0.1.1`；生产切流建议钉死为 `ghcr.io/retricsu/ckb-faucet@sha256:<digest>` |
+| `FAUCET_IMAGE` | 否 | 默认 `ghcr.io/retricsu/ckb-faucet:v0.1.2`；生产切流建议钉死为 `ghcr.io/retricsu/ckb-faucet@sha256:<digest>` |
 | `FAUCET_REAL_CWBTC` | 否 | 基础 `compose.yaml` 默认 `false`，双资产 overlay 默认 `true` |
 | `FAUCET_NO_SENDER` | 否（默认 `false`） | `true` 切换为真实只接单/停发模式 |
 | `FAUCET_PUDGE_RPC` / `FAUCET_PUDGE_INDEXER` | 否 | 默认 `https://testnet.ckb.dev` 与 `/indexer`；启动与每次广播前均校验 `chain=ckb_testnet` 与钉死创世哈希 |

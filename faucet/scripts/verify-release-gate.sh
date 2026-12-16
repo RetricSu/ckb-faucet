@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
-# Shared first-release gate for the official Pudge GHCR image (v0.1.1).
+# Shared release gate for the official Pudge GHCR image (v0.1.2).
 # Used by .github/workflows/faucet-release.yml before any registry write and
 # available locally for dry-run validation:
-#   bash faucet/scripts/verify-release-gate.sh --event local-check --tag v0.1.1
+#   bash faucet/scripts/verify-release-gate.sh --event local-check --tag v0.1.2
 #
 # Enforced invariants:
 #   * Release entry: only a `push` event of the canonical annotated tag
-#     `v0.1.1` (no workflow_dispatch, no faucet-v0.1.1, no prerelease/other tag).
-#   * Cargo version: faucet/Cargo.toml `version` must equal the tag (0.1.1).
+#     `v0.1.2` (no workflow_dispatch, no faucet-v0.1.2, no prerelease/other tag).
+#   * Cargo version: faucet/Cargo.toml `version` must equal the tag (0.1.2).
 #   * Source commit: clean working tree; annotated tag exists at --tag-ref
 #     (CI fetches the real remote tag object into an isolated ref because
 #     actions/checkout can rewrite the runner-local refs/tags/<tag> to the
 #     peeled commit); HEAD == tag commit == --expected-sha; tag commit is an
 #     ancestor of origin/main.
-#   * Remote uniqueness (--check-remote): ghcr.io/<repo>:v0.1.1 must be
+#   * Remote uniqueness (--check-remote): ghcr.io/<repo>:v0.1.2 must be
 #     confirmed absent; any registry/auth/network error fails closed.
 set -euo pipefail
 
 IMAGE="${FAUCET_GHCR_IMAGE:-ghcr.io/retricsu/ckb-faucet}"
-REQUIRED_TAG="v0.1.1"
+REQUIRED_TAG="v0.1.2"
 EVENT_NAME=""
 TAG=""
 TAG_REF=""
@@ -37,16 +37,16 @@ trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'
-Usage: bash faucet/scripts/verify-release-gate.sh --event EVENT --tag v0.1.1 [options]
+Usage: bash faucet/scripts/verify-release-gate.sh --event EVENT --tag v0.1.2 [options]
 
 Options:
   --event EVENT            Trigger event: 'push' (CI release) or 'local-check' (dry run)
-  --tag TAG                Release tag (must be canonical v0.1.1)
+  --tag TAG                Release tag (must be canonical v0.1.2)
   --tag-ref REF            Git ref to inspect for the tag (default: refs/tags/TAG; CI passes the isolated ref fetched from origin)
   --main-ref REF           Main branch ref for ancestry check (default: origin/main)
   --expected-sha SHA       Require HEAD to equal this commit (e.g. github.sha)
   --require-annotated-tag  Require an annotated Git tag (mandatory for --event push)
-  --check-remote           Require remote <image>:v0.1.1 to be confirmed absent (mandatory for push)
+  --check-remote           Require remote <image>:v0.1.2 to be confirmed absent (mandatory for push)
   --allow-dirty            Allow uncommitted changes in local-check mode only
   -h, --help               Show this help
 EOF
@@ -93,7 +93,7 @@ else
   fail "event '$EVENT_NAME' cannot publish (manual workflow_dispatch and non-tag triggers are disabled)"
 fi
 [ "$TAG" = "$REQUIRED_TAG" ] \
-  || fail "tag '$TAG' is not allowed; only canonical '$REQUIRED_TAG' can publish the first release (faucet-* / prerelease / other tags rejected)"
+  || fail "tag '$TAG' is not allowed; only canonical '$REQUIRED_TAG' can publish this release (faucet-* / prerelease / other tags rejected)"
 if [ -z "$TAG_REF" ]; then TAG_REF="refs/tags/${TAG}"; fi
 case "$TAG_REF" in
   "refs/tags/${TAG}"|"refs/faucet-release-gate/tags/${TAG}") ;;

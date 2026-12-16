@@ -57,10 +57,10 @@ bash faucet/scripts/verify-container-dual-asset.sh
 构建并校验正式 GHCR 标签的本地镜像（不推送远程）：
 
 ```sh
-bash faucet/scripts/publish-ghcr.sh --version v0.1.1
+bash faucet/scripts/publish-ghcr.sh --version v0.1.2
 ```
 
-推送多架构镜像到 GitHub Container Registry 只能使用推送附注 tag `v0.1.1` 触发的 `.github/workflows/faucet-release.yml`（不更新 `latest`，拒绝覆盖同名标签）；本地脚本禁止 `--push`。首发门禁离线自测运行 `bash faucet/scripts/test-release-gate.sh`，详见 [Pudge 正式镜像发布与 GHCR 接入指南](pudge-release-ghcr.md)。
+推送多架构镜像到 GitHub Container Registry 只能使用推送附注 tag `v0.1.2` 触发的 `.github/workflows/faucet-release.yml`（不更新 `latest`，拒绝覆盖同名标签）；本地脚本禁止 `--push`。发布门禁离线自测运行 `bash faucet/scripts/test-release-gate.sh`，详见 [Pudge 正式镜像发布与 GHCR 接入指南](pudge-release-ghcr.md)。
 
 ## 5. 库存盘点与同钱包人工补仓演练
 
