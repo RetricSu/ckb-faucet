@@ -18,6 +18,7 @@ pub struct FaucetConfig {
     /// True when `--db` or `FAUCET_DB` was explicitly set (real mode requires it).
     pub db_explicit: bool,
     pub addr: String,
+    pub trusted_proxy_hops: u8,
     pub sender_on: bool,
     pub sender: SenderConfig,
     /// True when `--sender-poll-ms` or `FAUCET_SENDER_POLL_MS` was explicitly set.
@@ -69,6 +70,7 @@ impl FaucetConfig {
             db: get("FAUCET_DB").unwrap_or_else(|| "faucet.db".into()),
             db_explicit: get("FAUCET_DB").is_some(),
             addr: get("FAUCET_ADDR").unwrap_or_else(|| "127.0.0.1:3000".into()),
+            trusted_proxy_hops: 0,
             sender_on: !parse_bool("FAUCET_NO_SENDER")?.unwrap_or(false),
             sender: SenderConfig::default(),
             poll_explicit: false,
@@ -154,6 +156,7 @@ impl FaucetConfig {
             cfg.pudge.min_confirmations = parse("FAUCET_PUDGE_CONFIRMATIONS", &v)?.max(1);
         }
 
+        let mut hops = get("FAUCET_TRUSTED_PROXY_HOPS");
         let mut args = args.into_iter();
         while let Some(a) = args.next() {
             let mut value = |flag: &str| args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -163,6 +166,7 @@ impl FaucetConfig {
                     cfg.db_explicit = true;
                 }
                 "--addr" => cfg.addr = value("--addr")?,
+                "--trusted-proxy-hops" => hops = Some(value("--trusted-proxy-hops")?),
                 "--no-sender" => cfg.sender_on = false,
                 "--sender-max-recipients" => {
                     let v = value("--sender-max-recipients")?;
@@ -238,6 +242,11 @@ impl FaucetConfig {
         // requiring real-mode --db / key files to be present.
         if cfg.help {
             return Ok(cfg);
+        }
+        if let Some(raw) = hops {
+            cfg.trusted_proxy_hops = raw.trim().parse::<u8>().map_err(|_| {
+                "invalid --trusted-proxy-hops / FAUCET_TRUSTED_PROXY_HOPS (expected 0..255)".to_string()
+            })?;
         }
         cfg.validate()?;
         Ok(cfg)
@@ -318,7 +327,7 @@ pub fn usage() -> String {
 
 pub const USAGE: &str = "\
 Usage (real Pudge CKB-only): faucet --db PATH --pudge-secrets PATH \
-[--addr HOST:PORT] [--no-sender] \
+[--addr HOST:PORT] [--trusted-proxy-hops N] [--no-sender] \
 [--pudge-rpc URL] [--pudge-indexer URL] [--pudge-max-fee-ckb X] \
 [--pudge-confirmations N] [--sender-max-recipients N] [--sender-poll-ms N]\n\
 Real Pudge CKB + cWBTC:     faucet --real-cwbtc --db PATH \
@@ -327,7 +336,7 @@ Real Pudge CKB + cWBTC:     faucet --real-cwbtc --db PATH \
 Standard/release builds run real Pudge mode only: an explicit --db / FAUCET_DB \
 and 0600 --pudge-secrets / FAUCET_PUDGE_SECRETS are always required.\n\
 Every flag also accepts a FAUCET_* environment variable (CLI flags win):\n\
-  FAUCET_DB, FAUCET_ADDR, FAUCET_NO_SENDER,\n\
+  FAUCET_DB, FAUCET_ADDR, FAUCET_NO_SENDER, FAUCET_TRUSTED_PROXY_HOPS (default 0),\n\
   FAUCET_SENDER_MAX_RECIPIENTS, FAUCET_SENDER_POLL_MS,\n\
   FAUCET_REAL_CKB (accepted as true for compatibility; real mode is always on),\n\
   FAUCET_REAL_CWBTC, FAUCET_PUDGE_SECRETS, FAUCET_PUDGE_CWBTC_SECRETS,\n\
@@ -527,6 +536,24 @@ mod tests {
         )
         .expect("compose CKB-only + intake-only env must validate");
         assert!(cfg.real_ckb && !cfg.real_cwbtc && !cfg.sender_on);
+    }
+
+    #[test]
+    fn trusted_proxy_hops_default_env_cli_and_invalid_values() {
+        let config = |raw: &str, args| {
+            FaucetConfig::from_sources(args, &env_of(&[
+                ("FAUCET_DB", "/tmp/test.db"),
+                ("FAUCET_PUDGE_SECRETS", "/run/secrets/test.json"),
+                ("FAUCET_TRUSTED_PROXY_HOPS", raw),
+            ]))
+        };
+        assert_eq!(config("", vec![]).unwrap().trusted_proxy_hops, 0);
+        assert_eq!(config("2", vec![]).unwrap().trusted_proxy_hops, 2);
+        let args = vec!["--trusted-proxy-hops".into(), "0".into()];
+        assert_eq!(config("2", args).unwrap().trusted_proxy_hops, 0);
+        for bad in ["-1", "two", "256"] {
+            assert!(config(bad, vec![]).unwrap_err().contains("TRUSTED_PROXY_HOPS"));
+        }
     }
 
     #[test]

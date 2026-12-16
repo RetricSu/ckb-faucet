@@ -1,15 +1,13 @@
-//! HTTP layer. The request source is always the connection peer IP
-//! (`ConnectInfo`); caller-supplied forwarding headers are intentionally not
-//! trusted in this version (docs/architecture.md §3, default policy).
+//! Claim quotas use the socket peer unless a fixed proxy chain is explicitly configured.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -30,11 +28,20 @@ pub struct ClaimRequest {
     pub request_id: String,
 }
 
+#[derive(Clone, Copy)]
+struct ProxyHops(u8);
+
 pub fn router(state: Arc<FaucetState>) -> Router {
+    router_with_proxy_hops(state, 0)
+}
+
+/// Nonzero hops require an enforced, fixed-length proxy path to this service.
+pub fn router_with_proxy_hops(state: Arc<FaucetState>, hops: u8) -> Router {
     // Static claim page (architecture §7 stage 2, same-origin dual tabs):
     // `static_files` owns the `/` HTML/CSS/JS routes; this module keeps the API.
     Router::new()
         .route("/api/claims", post(submit_claim_handler))
+        .route_layer(Extension(ProxyHops(hops)))
         .route("/api/claims/{id}", get(get_claim_handler))
         .route("/api/config", get(get_config_handler))
         .route("/healthz", get(healthz_handler))
@@ -75,11 +82,43 @@ fn tracing_or_log(e: &sqlx::Error) {
     eprintln!("faucet internal error: {e}");
 }
 
+/// Each trusted proxy appends its peer. Ignore any user-supplied prefix.
+/// Reject ambiguous duplicate fields and malformed or incomplete trusted suffixes.
+fn client_ip(peer: IpAddr, headers: &HeaderMap, hops: u8) -> Option<IpAddr> {
+    if hops == 0 {
+        return Some(peer);
+    }
+    let values = headers.get_all("x-forwarded-for");
+    let mut fields = values.iter();
+    let field = fields.next()?.to_str().ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let mut chain = field.rsplit(',');
+    let mut ip = peer;
+    for _ in 0..hops {
+        let entry = chain.next()?.trim();
+        ip = entry.parse::<IpAddr>().ok().or_else(|| {
+            // ALB can optionally preserve ports as IPv4:port or [IPv6]:port.
+            entry.parse::<SocketAddr>().ok().map(|addr| addr.ip())
+        })?;
+    }
+    Some(ip.to_canonical())
+}
+
 async fn submit_claim_handler(
     State(state): State<Arc<FaucetState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(ProxyHops(hops)): Extension<ProxyHops>,
+    headers: HeaderMap,
     Json(body): Json<ClaimRequest>,
 ) -> Response {
+    let Some(ip) = client_ip(peer.ip(), &headers, hops) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_request", "detail": "missing or invalid X-Forwarded-For"})),
+        ).into_response();
+    };
     let claim = match NewClaim::validate(
         &body.asset,
         &body.address,
@@ -89,7 +128,7 @@ async fn submit_claim_handler(
         Ok(c) => c,
         Err(e) => return error_response(&e),
     };
-    match submit_claim(&state, peer.ip(), claim).await {
+    match submit_claim(&state, ip, claim).await {
         Ok((row, deduped)) => {
             let body = json!({
                 "id": row.id,
@@ -203,6 +242,27 @@ mod tests {
     use axum::http::{header, HeaderValue, Request};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tower::ServiceExt;
+
+    #[test]
+    fn proxy_chain_uses_only_the_configured_suffix() {
+        let peer: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        assert_eq!(client_ip(peer, &headers, 1), None);
+        let name = "x-forwarded-for";
+        headers.insert(name, HeaderValue::from_static("spoof, 203.0.113.7, [2001:db8::1]:443"));
+        assert_eq!(client_ip(peer, &headers, 0), Some(peer));
+        assert_eq!(client_ip(peer, &headers, 1).unwrap().to_string(), "2001:db8::1");
+        assert_eq!(client_ip(peer, &headers, 2).unwrap().to_string(), "203.0.113.7");
+        assert_eq!(client_ip(peer, &headers, 3), None);
+        headers.insert(name, HeaderValue::from_static("::ffff:203.0.113.7, 192.0.2.1:80"));
+        assert_eq!(client_ip(peer, &headers, 2).unwrap().to_string(), "203.0.113.7");
+        headers.append(name, HeaderValue::from_static("192.0.2.2"));
+        assert_eq!(client_ip(peer, &headers, 1), None);
+        for bad in ["192.0.2.2", ",192.0.2.2", "203.0.113.1, invalid"] {
+            headers.insert(name, HeaderValue::from_static(bad));
+            assert_eq!(client_ip(peer, &headers, 2), None);
+        }
+    }
 
     #[tokio::test]
     async fn healthz_returns_fixed_ok_without_touching_sqlite() {
