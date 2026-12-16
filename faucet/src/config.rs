@@ -19,6 +19,7 @@ pub struct FaucetConfig {
     pub db_explicit: bool,
     pub addr: String,
     pub trusted_proxy_hops: u8,
+    pub stats_enabled: bool,
     pub sender_on: bool,
     pub sender: SenderConfig,
     /// True when `--sender-poll-ms` or `FAUCET_SENDER_POLL_MS` was explicitly set.
@@ -71,6 +72,7 @@ impl FaucetConfig {
             db_explicit: get("FAUCET_DB").is_some(),
             addr: get("FAUCET_ADDR").unwrap_or_else(|| "127.0.0.1:3000".into()),
             trusted_proxy_hops: 0,
+            stats_enabled: parse_bool("FAUCET_STATS_ENABLED")?.unwrap_or(false),
             sender_on: !parse_bool("FAUCET_NO_SENDER")?.unwrap_or(false),
             sender: SenderConfig::default(),
             poll_explicit: false,
@@ -336,7 +338,7 @@ Real Pudge CKB + cWBTC:     faucet --real-cwbtc --db PATH \
 Standard/release builds run real Pudge mode only: an explicit --db / FAUCET_DB \
 and 0600 --pudge-secrets / FAUCET_PUDGE_SECRETS are always required.\n\
 Every flag also accepts a FAUCET_* environment variable (CLI flags win):\n\
-  FAUCET_DB, FAUCET_ADDR, FAUCET_NO_SENDER, FAUCET_TRUSTED_PROXY_HOPS (default 0),\n\
+  FAUCET_DB, FAUCET_ADDR, FAUCET_STATS_ENABLED (default false), FAUCET_NO_SENDER, FAUCET_TRUSTED_PROXY_HOPS (default 0),\n\
   FAUCET_SENDER_MAX_RECIPIENTS, FAUCET_SENDER_POLL_MS,\n\
   FAUCET_REAL_CKB (accepted as true for compatibility; real mode is always on),\n\
   FAUCET_REAL_CWBTC, FAUCET_PUDGE_SECRETS, FAUCET_PUDGE_CWBTC_SECRETS,\n\

@@ -1,4 +1,4 @@
-//! Optional internal, aggregate-only HTTP snapshot. Never mounted on the intake router.
+//! Optional cached queue statistics on the existing HTTP router.
 use axum::{routing::get, Json, Router};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -31,15 +31,15 @@ async fn queue(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
     Ok(json!({"updated_at": now(), "claims": counts}))
 }
 
-pub async fn start(pool: SqlitePool) -> std::io::Result<()> {
-    let Ok(addr) = std::env::var("FAUCET_STATS_ADDR") else { return Ok(()); };
-    if addr.trim().is_empty() { return Ok(()); }
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+pub fn attach(app: Router, pool: SqlitePool, enabled: bool) -> Router {
+    if !enabled {
+        return app;
+    }
     let cache = Arc::new(RwLock::new(json!({
         "version": 1, "queue": null
     })));
     let read = cache.clone();
-    let app = Router::new().route("/api/stats", get(move || {
+    let app = app.route("/api/stats", get(move || {
         let read = read.clone();
         async move {
             let snapshot = read.read().await.clone();
@@ -47,23 +47,61 @@ pub async fn start(pool: SqlitePool) -> std::io::Result<()> {
         }
     }));
     tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
-            tracing::error!(%error, "stats listener stopped");
-        }
-    });
-    tokio::spawn(async move {
         loop {
             let result = queue(&pool).await.unwrap_or(Value::Null);
             cache.write().await["queue"] = result;
             tokio::time::sleep(Duration::from_secs(15)).await;
         }
     });
-    Ok(())
+    app
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn shared_router_is_opt_in() {
+        let config = |flag: Option<&str>| {
+            faucet::config::FaucetConfig::from_sources(vec![], &|key| match key {
+                "FAUCET_DB" => Some("/tmp/test.db".into()),
+                "FAUCET_PUDGE_SECRETS" => Some("/run/secrets/test.json".into()),
+                "FAUCET_STATS_ENABLED" => flag.map(String::from),
+                _ => None,
+            })
+        };
+        assert!(!config(None).unwrap().stats_enabled);
+        assert!(!config(Some("false")).unwrap().stats_enabled);
+        assert!(config(Some("true")).unwrap().stats_enabled);
+        assert!(config(Some("invalid")).is_err());
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE claims(asset TEXT,status TEXT,created_at INTEGER)")
+            .execute(&pool).await.unwrap();
+        let state = Arc::new(faucet::FaucetState {
+            pool: pool.clone(),
+            now: Arc::new(|| 0),
+            quotas: faucet::QuotaConfig::default(),
+            mode: faucet::ServiceMode::PudgeReal,
+            cwbtc_real: true,
+        });
+        for enabled in [false, true] {
+            let app = attach(faucet::routes::router(state.clone()), pool.clone(), enabled);
+            let get = |path: &'static str| Request::builder().uri(path).body(Body::empty()).unwrap();
+            let health = app.clone().oneshot(get("/healthz")).await.unwrap();
+            assert_eq!(health.status(), 200);
+            let stats = app.oneshot(get("/api/stats")).await.unwrap();
+            if enabled {
+                assert_eq!(stats.status(), 200);
+                assert_eq!(stats.headers()["cache-control"], "no-store");
+            } else {
+                assert_eq!(stats.status(), 404);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn aggregates_active_claims_only() {

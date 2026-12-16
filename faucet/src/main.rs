@@ -137,7 +137,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("state is not shared before startup")
                 .cwbtc_real = true;
         }
-        monitor_api::start(state.pool.clone()).await?;
         if sender_on {
             let ckb_wallet = engine.ckb_wallet_address();
             let cwbtc_wallet = engine.cwbtc_wallet_address();
@@ -210,7 +209,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "faucet sender DISABLED (--no-sender): intake-only mode"
         );
     }
-    let app = router_with_proxy_hops(state, resolved.trusted_proxy_hops);
+    let app = router_with_proxy_hops(state.clone(), resolved.trusted_proxy_hops);
+    let app = monitor_api::attach(app, state.pool.clone(), resolved.stats_enabled);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!(
         addr = %addr,
