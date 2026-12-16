@@ -1,12 +1,10 @@
 //! Optional internal, aggregate-only HTTP snapshot. Never mounted on the intake router.
 use axum::{routing::get, Json, Router};
-use faucet::config::FaucetConfig;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
-
 
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
@@ -33,14 +31,12 @@ async fn queue(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
     Ok(json!({"updated_at": now(), "claims": counts}))
 }
 
-pub async fn start(cfg: &FaucetConfig, pool: SqlitePool)
-    -> Result<(), std::io::Error>
-{
+pub async fn start(pool: SqlitePool) -> std::io::Result<()> {
     let Ok(addr) = std::env::var("FAUCET_STATS_ADDR") else { return Ok(()); };
     if addr.trim().is_empty() { return Ok(()); }
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let cache = Arc::new(RwLock::new(json!({
-        "version": 1, "sender_enabled": cfg.sender_on, "queue": null
+        "version": 1, "queue": null
     })));
     let read = cache.clone();
     let app = Router::new().route("/api/stats", get(move || {
