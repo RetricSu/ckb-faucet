@@ -5,8 +5,8 @@
  *      UI 展示快照申请；URL 更新保留 #claim= 与 ?asset=；刷新恢复后表单
  *      以服务端记录回填。
  *   B. in-flight 防重入：requestSubmit 连续两次只发一次 POST。
- *   C. localStorage 不可用时，同参数重试仍复用同一 request_id（内存兜底），
- *      服务端 deduped:true；刷新后退回 URL hash 恢复。
+ *   C. 存储不可用且 POST 响应丢失时，显式重试沿用原参数与 request_id，
+ *      展示 deduped:true 的恢复提示；刷新后退回 URL hash 恢复。
  *   D. 旧 GET 晚于新 GET 返回 → 代际守卫丢弃旧响应，UI 不被覆盖、旧查询
  *      不再安排下一轮。
  *   E. 刷新恢复以“最近实际受理的 ID”为准（hash 指向旧申请时仍恢复最新）。
@@ -161,23 +161,30 @@ const readStore = (page) =>
     const page = await ctx.newPage();
     const bodies = [];
     await page.route("**/api/claims", async (route) => {
-      if (route.request().method() === "POST") bodies.push(JSON.parse(route.request().postData()));
+      bodies.push(JSON.parse(route.request().postData()));
       const resp = await route.fetch();
+      if (bodies.length === 1) {
+        await route.abort();
+        return;
+      }
       await route.fulfill({ response: resp });
     });
     await page.goto(BASE + "/");
     await page.fill("#address", ADDR);
     await page.check('input[name="amount"][value="10000"]');
     await page.click("#submit");
+    await page.waitForSelector("#retry-submission:not([hidden])");
+    await page.fill("#address", "ckt1qyq0000replacedwhileinflight0000");
+    await page.check('input[name="amount"][value="100000"]');
+    await page.click("#retry-submission");
     await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed", null, { timeout: 8000 });
-    ok("C: first submit accepted", (await page.locator("#status h2").textContent()).includes("#4"));
-    await page.click("#submit"); // 同参数重试
-    await page.waitForTimeout(1500);
     ok("C: two POSTs made", bodies.length === 2, `bodies=${bodies.length}`);
-    ok("C: retry reuses same request_id (no storage)",
-      bodies.length === 2 && bodies[0].request_id === bodies[1].request_id,
+    ok("C: retry reuses original parameters and request_id (no storage)",
+      bodies.length === 2 && JSON.stringify(bodies[0]) === JSON.stringify(bodies[1]),
       bodies.map((b) => b.request_id).join(" vs "));
     ok("C: retry deduped to same claim", (await page.locator("#status h2").textContent()).includes("#4"));
+    ok("C: restored claim is identified", (await page.locator("#status").textContent()).includes("已恢复申请 #4，本次未创建新申请"));
+    ok("C: successful retry clears the retry action", !(await page.locator("#retry-submission").isVisible()));
     await page.reload(); // 存储不可用 → 退回 URL hash 恢复
     await page.waitForSelector("#status:not([hidden])");
     await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed", null, { timeout: 5000 });
