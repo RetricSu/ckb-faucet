@@ -15,6 +15,8 @@
  *      GET → 提交新申请 → 释放旧响应，页面与轮询只跟踪新申请。
  *   H. 慢响应体（headers 已返回、body 解析被延迟）期间 inflight 不释放，
  *      requestSubmit 重入被挡，只发一次 POST。
+ *   I. 5xx 保留重试入口，刷新后可恢复。新的领取使用新 UUID，
+ *      明确的 400/409/429 拒绝会清除对应的重试入口。
  *
  * 前置条件（全新数据库，不要 arm 冷却；第一笔就是浏览器内 cWBTC 确认。
  * 本套件共消耗 8 个 CKB 模拟输入，需把库存加大到 16）：
@@ -185,6 +187,10 @@ const readStore = (page) =>
     ok("C: retry deduped to same claim", (await page.locator("#status h2").textContent()).includes("#4"));
     ok("C: restored claim is identified", (await page.locator("#status").textContent()).includes("已恢复申请 #4，本次未创建新申请"));
     ok("C: successful retry clears the retry action", !(await page.locator("#retry-submission").isVisible()));
+    await page.click("#close-status-btn");
+    await page.click('[data-recent-id="4"]');
+    ok("C: opening the history item does not repeat the recovery notice",
+      !(await page.locator("#status").textContent()).includes("本次未创建新申请"));
     await page.reload(); // 存储不可用 → 退回 URL hash 恢复
     await page.waitForSelector("#status:not([hidden])");
     await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed", null, { timeout: 5000 });
@@ -337,6 +343,47 @@ const readStore = (page) =>
     await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed", null, { timeout: 10000 });
     ok("H: slow body cannot re-enter submit", posts === 1, `posts=${posts}`);
     ok("H: single claim tracked", (await page.locator("#status h2").textContent()).includes("#10"));
+    await ctx.close();
+  }
+
+  /* ---- I. 刷新恢复待重试项与 HTTP 失败分类 ---- */
+  {
+    const { page, ctx } = await newPage();
+    const bodies = [];
+    const statuses = [503, 429, 429, 400, 409];
+    await page.route("**/api/claims", async (route) => {
+      const status = statuses[bodies.length];
+      bodies.push(route.request().postDataJSON());
+      await route.fulfill({ status, json: { detail: "test rejection" } });
+    });
+    await page.goto(BASE + "/");
+    await page.fill("#address", ADDR);
+    const retry = page.locator("#retry-submission");
+    const clickAndWaitForError = async (selector, status) => {
+      await page.click(selector);
+      await page.waitForFunction(
+        (code) => document.querySelector("#error")?.textContent.includes(`HTTP ${code}`)
+          || document.querySelector("#error")?.textContent.includes(`(${code})`)
+          || document.querySelector("#error")?.textContent.includes(`（${code}）`),
+        status
+      );
+    };
+    await clickAndWaitForError("#submit", 503);
+    ok("I: 5xx preserves the retry action", await retry.isVisible());
+    await page.reload();
+    await retry.waitFor({ state: "visible" });
+    await page.fill("#address", ADDR);
+    await clickAndWaitForError("#submit", 429);
+    ok("I: a new claim after uncertain submission gets a fresh UUID",
+      bodies[0].request_id !== bodies[1].request_id);
+    await clickAndWaitForError("#retry-submission", 429);
+    ok("I: retry after reload reuses the uncertain submission payload",
+      JSON.stringify(bodies[0]) === JSON.stringify(bodies[2]));
+    ok("I: definitive 429 clears the retry action", !(await retry.isVisible()));
+    for (const status of [400, 409]) {
+      await clickAndWaitForError("#submit", status);
+      ok(`I: definitive ${status} clears the retry action`, !(await retry.isVisible()));
+    }
     await ctx.close();
   }
 

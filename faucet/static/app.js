@@ -16,7 +16,7 @@
   const STORE_KEY = "faucet.claimPage.v1";
   const PENDING_STORE_KEY = "faucet.pendingSubmissions.v1";
   const LANG_STORE_KEY = "faucet.lang.v1";
-  const MAX_TRACKED_APPS = 8; // 每个逻辑申请一条记录（参数 → request_id/claim_id）
+  const MAX_TRACKED_APPS = 8; // 每组参数保留最近一次受理的申请
 
   const I18N = {
     zh: {
@@ -154,8 +154,8 @@
       "faq.title": "常见问题",
       "faq.q1": "提交后多久能到账？",
       "faq.a1": "水龙头会按批次打包并广播交易，正常情况下约 30 秒至 1 分钟内即可在 Pudge 测试网确认上链。",
-      "faq.q2": "重复点击提交会多扣额度吗？",
-      "faq.a2": "不会。相同的资产、地址与数量会被自动识别为同一次申请，不会重复占用你的领取额度；修改任一参数才会发起新申请。",
+      "faq.q2": "再次领取和重试有什么区别？",
+      "faq.a2": "每次领取都会提交新的申请，受理后占用额度。如果提交结果未知，点击「重试上次提交」可恢复原申请，不会重复扣除额度。",
       "faq.q3": "支持哪些格式的收款地址？",
       "faq.a3": "仅支持 Pudge 测试网地址（以 <code>ckt1</code> 开头）。同一私钥对应的旧版短地址与 CKB2021 全地址会被视为同一收款人共享额度；cWBTC 仅支持标准 secp256k1 锁地址。",
       "faq.q4": "cWBTC 是什么，如何使用？",
@@ -302,8 +302,8 @@
       "faq.title": "FAQ",
       "faq.q1": "How long does confirmation take?",
       "faq.a1": "The faucet batches and broadcasts transactions automatically. Confirmation on Pudge Testnet typically takes 30 seconds to 1 minute.",
-      "faq.q2": "Will clicking Submit multiple times deduct extra quota?",
-      "faq.a2": "No. Identical asset, address, and amount parameters are deduplicated as the same request and will not consume extra quota. Changing any parameter starts a new claim.",
+      "faq.q2": "What is the difference between claiming again and retrying?",
+      "faq.a2": "Each new claim reserves quota when accepted. If the submission result is unknown, use Retry previous submission to recover the original claim without using quota twice.",
       "faq.q3": "Which address formats are supported?",
       "faq.a3": "Only Pudge Testnet addresses (starting with <code>ckt1</code>) are supported. Legacy short and CKB2021 full addresses derived from the same lock share a quota; cWBTC requires a standard secp256k1 lock address.",
       "faq.q4": "What is cWBTC and how do I use it?",
@@ -445,7 +445,7 @@
   } catch {
     /* 存储不可用时保留当前页面的重试入口 */
   }
-  const restoredSubmissionIds = new Set();
+  let restoredSubmissionPoll = null;
   const recentSyncAttempted = new Set();
   const recentStatusCache = new Map(); // claimId -> { status, batch_status, created_at, tx_hash }
   const recentDataCache = new Map(); // claimId -> full claim payload
@@ -665,8 +665,7 @@
 
   /* ---------- storage ---------- */
 
-  // 内存缓存兜底：localStorage 不可用时，request_id 复用与申请 ID 记录
-  // 仍在本页面生命周期内有效（刷新后无法恢复，属预期退化）。
+  // localStorage 不可用时，在当前页面保留领取记录。
   const cache = { apps: {}, history: [] };
 
   function readStore() {
@@ -1194,7 +1193,7 @@
     }
     const noteText = resolveNote(extraNote);
     if (noteText) html += `<p class="hint status-note">${escapeHtml(noteText)}</p>`;
-    if (restoredSubmissionIds.has(data.id)) {
+    if (restoredSubmissionPoll === pollGen) {
       html += `<p class="hint status-note">${escapeHtml(t("note.deduped", { id: data.id }))}</p>`;
     }
 
@@ -1278,7 +1277,7 @@
     '<path d="M4.5 2.5 8 6 4.5 9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
     "</svg>";
 
-  function recentItemsFromStorage() {
+  function recentItemsFromStorage(limit = 5) {
     const store = readStore();
     const byId = new Map();
     for (const key of Object.keys(store.apps)) {
@@ -1324,7 +1323,7 @@
     }
     const list = [...byId.values()];
     list.sort((a, b) => b.id - a.id);
-    return list.slice(0, 5);
+    return list.slice(0, limit);
   }
 
   function collapseDetail() {
@@ -1522,7 +1521,7 @@
   }
 
   function renderClaimNote(id, note) {
-    const fallback = recentItemsFromStorage().find((item) => item.id === id)
+    const fallback = recentItemsFromStorage(Infinity).find((item) => item.id === id)
       || { asset: "ckb", address: "", amount: 0 };
     renderClaim({
       id,
@@ -1536,11 +1535,12 @@
     }, note);
   }
 
-  function startPolling(id, mode = "current") {
+  function startPolling(id, mode = "current", deduped = false) {
     activeViewMode = mode;
     recentSyncAttempted.add(id);
     pollGen += 1; // 使旧申请的迟到响应失效
     const gen = pollGen;
+    restoredSubmissionPoll = deduped ? gen : null;
     renderClaimNote(id, { key: "note.checking" });
     poll(id, gen);
   }
@@ -1616,7 +1616,6 @@
         showError("err.badResponse");
         return;
       }
-      if (data.deduped === true) restoredSubmissionIds.add(data.id);
       // 受理成功：把申请 ID 记到提交快照的参数名下，刷新后可经 URL hash
       // 或本机存储恢复查询。保留当前查询参数（?asset= 深链）。
       latestSessionClaimId = data.id;
@@ -1625,7 +1624,7 @@
       recordClaimId(snapshot, data.id);
       resolveSubmission();
       history.replaceState(null, "", `${location.pathname}${location.search}#claim=${data.id}`);
-      startPolling(data.id, "current");
+      startPolling(data.id, "current", data.deduped === true);
       refreshHistoryFirstPage();
 
       // 窄屏下自动滚动到状态区，尊重 reduced-motion
