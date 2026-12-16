@@ -2,7 +2,7 @@
 # Pre-publication verification of the official Pudge release image.
 #
 # Runs against the pulled, digest-staged multi-arch artifact before the
-# official v0.1.1 tag is written (or against a local candidate build):
+# official v0.1.2 tag is written (or against a local candidate build):
 #   0. Optional immutable binding (--expected-repo-digest <image>@sha256:...):
 #      local image .RepoDigests must contain the exact staged manifest digest.
 #   1. OCI metadata: org.opencontainers.image.{version,revision,source,created,title}
@@ -47,7 +47,7 @@ trap 'exit 143' TERM
 usage() {
   cat <<'EOF'
 Usage: bash faucet/scripts/verify-release-image.sh \
-  --image REF --version v0.1.1 --revision FULL_GIT_SHA --source HTTPS_URL \
+  --image REF --version v0.1.2 --revision FULL_GIT_SHA --source HTTPS_URL \
   [--created ISO8601] [--stub-bin PATH] [--expected-repo-digest REF@sha256:DIGEST]
 EOF
 }
@@ -75,7 +75,7 @@ step() { echo; echo "===== $* ====="; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 [ -n "$IMAGE" ] || fail "--image is required"
-[ "$VERSION" = "v0.1.1" ] || fail "--version must be canonical v0.1.1 (got '$VERSION')"
+[ "$VERSION" = "v0.1.2" ] || fail "--version must be canonical v0.1.2 (got '$VERSION')"
 [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || fail "--revision must be a full 40-char lowercase git commit SHA"
 case "$SOURCE" in https://*) ;; *) fail "--source must be an https:// URL" ;; esac
 ! echo "$SOURCE" | grep -q '[[:space:]]' || fail "--source must not contain whitespace"

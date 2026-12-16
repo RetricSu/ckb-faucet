@@ -5,23 +5,23 @@
 ## 1. 镜像坐标与交付物
 
 - **GHCR 镜像**：`ghcr.io/retricsu/ckb-faucet`
-- **首发版本**：`v0.1.1`（与 `faucet/Cargo.toml` 的 `version = "0.1.1"` 对齐）
+- **当前版本**：`v0.1.2`（与 `faucet/Cargo.toml` 的 `version = "0.1.2"` 对齐）
 - **支持架构**：`linux/amd64`、`linux/arm64`（Docker Buildx 多架构 manifest）
-- **标签约定**（首发门禁仅放行规范 `v0.1.1`，不再接受 `faucet-v0.1.1`、预发布或其他版本号）：
-  - `v0.1.1`：正式首发版本标签，**只允许创建一次，拒绝覆盖**；若远端已存在同名标签，或无法可靠确认同名标签不存在（401/403/网络/TLS 错误等），发布一律中止
-  - `sha-<7位短哈希>`：对应源码提交的构建（与 `v0.1.1` 同次推送）
+- **标签约定**（发布门禁仅放行规范 `v0.1.2`，不再接受 `faucet-v0.1.2`、预发布或其他版本号）：
+  - `v0.1.2`：正式版本标签，**只允许创建一次，拒绝覆盖**；若远端已存在同名标签，或无法可靠确认同名标签不存在（401/403/网络/TLS 错误等），发布一律中止
+  - `sha-<7位短哈希>`：对应源码提交的构建（与 `v0.1.2` 同次推送）
   - `@sha256:<digest>`：内容寻址的不可变摘要，**生产切流必须钉死摘要**
-  - ~~`latest`~~：**首发流程不创建、不更新 `:latest`**（本地构建与 CI 推送均移除该标签）
+  - ~~`latest`~~：**发布流程不创建、不更新 `:latest`**（本地构建与 CI 推送均移除该标签）
 
 | 路径 | 作用 |
 | --- | --- |
 | `faucet/Dockerfile` | 多阶段 release 构建（`cargo build --release --locked`），运行时非 root `10001:10001`；写入 OCI `source` / `version` / `revision` / `created` 标签 |
-| `.github/workflows/faucet-release.yml` | **唯一发布入口**：仅由推送规范附注标签 `v0.1.1` 触发（无 `workflow_dispatch`）；依次执行锁定测试 → 首发门禁 → 多架构构建并按不可变 digest 暂存（不写正式标签）→ 逐平台 manifest/config/layer digest 与运行时校验 → 将已验证 digest 提升为 `v0.1.1` 并绑定复核 → 上传制品证据 |
-| `faucet/scripts/verify-release-gate.sh` | 共享首发门禁：校验发布入口（仅 `push` + 规范 `v0.1.1`）、`faucet/Cargo.toml` 版本、干净工作区、真实远端附注 tag 对象（经 `--tag-ref` 指向的隔离 ref 核验，不信任可能被 checkout 重写的 runner 本地 tag）、`HEAD == tag^{commit} == github.sha` 且位于 `origin/main`、远端同名标签确认不存在 |
+| `.github/workflows/faucet-release.yml` | **唯一发布入口**：仅由推送规范附注标签 `v0.1.2` 触发（无 `workflow_dispatch`）；依次执行锁定测试 → 发布门禁 → 多架构构建并按不可变 digest 暂存（不写正式标签）→ 逐平台 manifest/config/layer digest 与运行时校验 → 将已验证 digest 提升为 `v0.1.2` 并绑定复核 → 上传制品证据 |
+| `faucet/scripts/verify-release-gate.sh` | 共享发布门禁：校验发布入口（仅 `push` + 规范 `v0.1.2`）、`faucet/Cargo.toml` 版本、干净工作区、真实远端附注 tag 对象（经 `--tag-ref` 指向的隔离 ref 核验，不信任可能被 checkout 重写的 runner 本地 tag）、`HEAD == tag^{commit} == github.sha` 且位于 `origin/main`、远端同名标签确认不存在 |
 | `faucet/scripts/check-ghcr-tag-absent.sh` | 远端标签不存在性检查（fail-closed）：仅在注册表明确返回 `not found` / `manifest unknown` 时放行；同名标签已存在或鉴权/网络失败均拒绝推送 |
 | `faucet/scripts/verify-release-image.sh` | 对按不可变 digest 拉取的正式制品执行 OCI 元数据、`RepoDigests` 绑定、real-only（无 mock 入口）、裸启动/缺失密钥拒绝启动，以及 loopback `pudge_stub` 实模式启动健康检查 |
-| `faucet/scripts/verify_ghcr_manifest.py` | 两阶段制品身份核验：`--phase stage` 在写正式标签前记录并校验双架构 index/manifest/config/layer digest 与 OCI 标签、确认 `v0.1.1` 尚不存在；`--phase publish` 核对提升后的 `v0.1.1` digest 与 stage 证据逐平台完全一致、`:latest` 未指向首发 digest |
-| `faucet/scripts/promote-ghcr-release.sh` | 提升已验证的不可变 digest：复检 stage 证据与 `v0.1.1` 缺席后，用 `imagetools create` 将同一 manifest 字节提升为 `v0.1.1` 与 `sha-<short>`（不重新构建、不触碰 `latest`），并做 publish 阶段绑定复核 |
+| `faucet/scripts/verify_ghcr_manifest.py` | 两阶段制品身份核验：`--phase stage` 在写正式标签前记录并校验双架构 index/manifest/config/layer digest 与 OCI 标签、确认 `v0.1.2` 尚不存在；`--phase publish` 核对提升后的 `v0.1.2` digest 与 stage 证据逐平台完全一致、`:latest` 未指向发布 digest |
+| `faucet/scripts/promote-ghcr-release.sh` | 提升已验证的不可变 digest：复检 stage 证据与 `v0.1.2` 缺席后，用 `imagetools create` 将同一 manifest 字节提升为 `v0.1.2` 与 `sha-<short>`（不重新构建、不触碰 `latest`），并做 publish 阶段绑定复核 |
 | `faucet/scripts/publish-ghcr.sh` | **仅本地**构建并校验正式候选镜像（不登录、不推送远程、不打 `:latest`）；`--push` / `--force-retag` / `--no-latest` 均直接拒绝 |
 | `faucet/scripts/test-release-gate.sh` | 离线合成自测：用 loopback mock OCI registry + 真实 `imagetools inspect` 覆盖成功路径、验证失败、同名版本、鉴权失败及禁止 `latest`/旁路 |
 
@@ -33,44 +33,44 @@
 
 ```sh
 git switch main && git pull --ff-only
-git tag -a v0.1.1 -m "Pudge dual-asset faucet v0.1.1"
-git push origin v0.1.1
+git tag -a v0.1.2 -m "Pudge dual-asset faucet v0.1.2"
+git push origin v0.1.2
 ```
 
 工作流（Actions -> `faucet-release`）执行顺序：
 
 1. **`test` job**（`permissions: contents: read`，无 `packages` 权限）：`cargo test --locked --manifest-path faucet/Cargo.toml`（默认 real-only）与 `--features local-mock` 全量测试，任一失败即中止发布。
-2. **`gate` job**（`permissions: contents: read, packages: read`，只读无写权限）：拉取完整历史 → 使用 checkout 凭据拉取最新 `origin/main` 与真实远端标签对象到隔离 ref `refs/faucet-release-gate/tags/v0.1.1`（随后立即 `git config --unset-all` 移除凭据）→ 使用 `GITHUB_TOKEN` 登录 `ghcr.io` → 运行 `verify-release-gate.sh --tag-ref refs/faucet-release-gate/tags/v0.1.1 --require-annotated-tag --check-remote`，校验：
-   - 事件必须是 `push`，完整 ref 等于 `refs/tags/v0.1.1` 且标签名严格等于 `v0.1.1`（`workflow_dispatch` 已从触发器中移除，无法手动触发）；
-   - `cargo metadata` 读取的 `faucet/Cargo.toml` 版本为 `0.1.1`，与 `v0.1.1` 完全一致；
-   - 工作区干净；隔离 ref 中的真实远端标签对象类型必须是 `tag`（附注标签），且解引用到提交（拒绝轻量标签或指向 blob/tree 的标签），`HEAD == v0.1.1^{commit} == github.sha`，且该提交是 `origin/main` 的祖先；
-   - 以只读权限查询远端 `ghcr.io/<owner>/ckb-faucet:v0.1.1` 确认不存在：首发包尚不存在时 GHCR 返回 `not found` / `MANIFEST_UNKNOWN` 放行；包已存在（含私有包）时可读 manifest 并拒绝覆盖；任何 401/403/鉴权/网络错误一律失败关闭，绝不视为不存在。
+2. **`gate` job**（`permissions: contents: read, packages: read`，只读无写权限）：拉取完整历史 → 使用 checkout 凭据拉取最新 `origin/main` 与真实远端标签对象到隔离 ref `refs/faucet-release-gate/tags/v0.1.2`（随后立即 `git config --unset-all` 移除凭据）→ 使用 `GITHUB_TOKEN` 登录 `ghcr.io` → 运行 `verify-release-gate.sh --tag-ref refs/faucet-release-gate/tags/v0.1.2 --require-annotated-tag --check-remote`，校验：
+   - 事件必须是 `push`，完整 ref 等于 `refs/tags/v0.1.2` 且标签名严格等于 `v0.1.2`（`workflow_dispatch` 已从触发器中移除，无法手动触发）；
+   - `cargo metadata` 读取的 `faucet/Cargo.toml` 版本为 `0.1.2`，与 `v0.1.2` 完全一致；
+   - 工作区干净；隔离 ref 中的真实远端标签对象类型必须是 `tag`（附注标签），且解引用到提交（拒绝轻量标签或指向 blob/tree 的标签），`HEAD == v0.1.2^{commit} == github.sha`，且该提交是 `origin/main` 的祖先；
+   - 以只读权限查询远端 `ghcr.io/<owner>/ckb-faucet:v0.1.2` 确认不存在：包尚不存在时 GHCR 返回 `not found` / `MANIFEST_UNKNOWN` 放行；包已存在（含私有包）时可读 manifest 并拒绝覆盖；任何 401/403/鉴权/网络错误一律失败关闭，绝不视为不存在。
 3. **`publish` job**（唯一持有 `permissions: contents: read, packages: write` 的 job；两阶段不可变制品发布，禁止“本地预检 A、重新构建推送 B”）：
-   - 前置复检：先完成 GHCR 登录，再重新拉取 `origin/main` 与远端标签对象到隔离 ref，运行 `verify-release-gate.sh --event push --tag-ref refs/faucet-release-gate/tags/v0.1.1 --require-annotated-tag --check-remote` 以写权限复核提交、真实附注标签与远端同名标签缺席（若 `gate` 只读查询受私有包策略限制失败关闭，此处亦须在写入前以 `packages: write` 明确确认缺席，401/403 绝不放行）；
+   - 前置复检：先完成 GHCR 登录，再重新拉取 `origin/main` 与远端标签对象到隔离 ref，运行 `verify-release-gate.sh --event push --tag-ref refs/faucet-release-gate/tags/v0.1.2 --require-annotated-tag --check-remote` 以写权限复核提交、真实附注标签与远端同名标签缺席（若 `gate` 只读查询受私有包策略限制失败关闭，此处亦须在写入前以 `packages: write` 明确确认缺席，401/403 绝不放行）；
    - 串行并发锁：`concurrency.group = faucet-release-<ref>` 且 `cancel-in-progress: false`，重跑或并发触发排队执行，并在暂存前、提升前复查远端同名标签，杜绝覆盖；
    - **阶段 1：按 digest 暂存多架构制品**：一次性构建 `linux/amd64,linux/arm64`，使用 `--output type=image,name=...,push=true,push-by-digest=true` **仅按不可变 digest 推送，不创建任何正式标签**（附 provenance + SBOM）；
    - **阶段 2：写入正式版本前验证将被发布的不可变制品**：
-     - 运行 `verify_ghcr_manifest.py --phase stage`：校验注册表 index digest 等于构建 digest，提取 `linux/amd64` 与 `linux/arm64` 的 manifest/config/layer digest，读取各平台 OCI config 标签并确认 `v0.1.1` 尚不存在，写入 `stage-evidence.json`；
+     - 运行 `verify_ghcr_manifest.py --phase stage`：校验注册表 index digest 等于构建 digest，提取 `linux/amd64` 与 `linux/arm64` 的 manifest/config/layer digest，读取各平台 OCI config 标签并确认 `v0.1.2` 尚不存在，写入 `stage-evidence.json`；
      - 分别用 `docker pull --platform linux/<plat> "<image>@<plat_manifest_digest>"` 拉回**同一份暂存 manifest**（`linux/amd64` 与 `linux/arm64` 均覆盖，arm64 在 amd64 runner 上经 QEMU 执行），逐平台运行 `verify-release-image.sh --expected-repo-digest ...`（断言 `RepoDigests` 精确绑定该 manifest digest）完成 OCI 标签、real-only、裸启动/缺密钥拒绝与 loopback `pudge_stub` 实模式启动冒烟；
-   - **阶段 3：提升已验证 digest**：`promote-ghcr-release.sh` 先在 `imagetools create` 之前校验输入 `stage-evidence.json` 存在且与临时重检结果的 digest/revision/逐平台 manifest/config/layer digest 完全一致，并再次确认 `v0.1.1` 缺席后，执行 `docker buildx imagetools create -t <image>:v0.1.1 -t <image>:sha-<short> <image>@<digest>`，**不重新构建**，将同一 manifest 字节提升为正式标签（**不创建/更新 `latest`**）；
-   - **阶段 4：绑定复核与制品证据**：运行 `verify_ghcr_manifest.py --phase publish --stage-evidence stage-evidence.json`，断言 `v0.1.1` 解析到已验证 digest，且双架构 manifest/config/layer digest 与 stage 阶段逐项一致；若预检失败或制品 digest 不一致，流程在写入 `v0.1.1` 前即中止。最终上传 `stage-evidence.json` 与 `release-evidence.json` 为 Actions Artifact（保留 90 天）。
+   - **阶段 3：提升已验证 digest**：`promote-ghcr-release.sh` 先在 `imagetools create` 之前校验输入 `stage-evidence.json` 存在且与临时重检结果的 digest/revision/逐平台 manifest/config/layer digest 完全一致，并再次确认 `v0.1.2` 缺席后，执行 `docker buildx imagetools create -t <image>:v0.1.2 -t <image>:sha-<short> <image>@<digest>`，**不重新构建**，将同一 manifest 字节提升为正式标签（**不创建/更新 `latest`**）；
+   - **阶段 4：绑定复核与制品证据**：运行 `verify_ghcr_manifest.py --phase publish --stage-evidence stage-evidence.json`，断言 `v0.1.2` 解析到已验证 digest，且双架构 manifest/config/layer digest 与 stage 阶段逐项一致；若预检失败或制品 digest 不一致，流程在写入 `v0.1.2` 前即中止。最终上传 `stage-evidence.json` 与 `release-evidence.json` 为 Actions Artifact（保留 90 天）。
 
 ## 3. 本地脚本：仅构建与预检（禁止本地推送）
 
-首发门禁禁止通过本地脚本绕过 CI 直接推送或覆盖镜像；`publish-ghcr.sh` 只执行本地构建和与 CI 一致的镜像预检：
+发布门禁禁止通过本地脚本绕过 CI 直接推送或覆盖镜像；`publish-ghcr.sh` 只执行本地构建和与 CI 一致的镜像预检：
 
 ```sh
-bash faucet/scripts/publish-ghcr.sh --version v0.1.1
+bash faucet/scripts/publish-ghcr.sh --version v0.1.2
 ```
 
 脚本行为：
 
-- 调用 `verify-release-gate.sh --event local-check` 校验 Cargo 版本与源码状态（若本地 `refs/tags/v0.1.1` 已存在，则同时校验 `HEAD == tag^{commit}` 及 `origin/main` 祖先关系）；仅本地联调可加 `--allow-dirty`，该参数对发布事件一律无效。
-- 只构建本地单架构镜像并打 `ghcr.io/retricsu/ckb-faucet:v0.1.1` 与 `:sha-<short>` 两个本地标签，**不再创建或更新 `:latest`**。
+- 调用 `verify-release-gate.sh --event local-check` 校验 Cargo 版本与源码状态（若本地 `refs/tags/v0.1.2` 已存在，则同时校验 `HEAD == tag^{commit}` 及 `origin/main` 祖先关系）；仅本地联调可加 `--allow-dirty`，该参数对发布事件一律无效。
+- 只构建本地单架构镜像并打 `ghcr.io/retricsu/ckb-faucet:v0.1.2` 与 `:sha-<short>` 两个本地标签，**不再创建或更新 `:latest`**。
 - 运行 `verify-release-image.sh`（含 loopback `pudge_stub` 实模式启动冒烟；无 Rust 工具链的最小环境可显式加 `--skip-startup-smoke` 仅做 OCI + 缺密钥拒绝启动检查）。
 - 传入 `--push`、`--force-retag` 或 `--no-latest` 会以退出码 2 直接拒绝。
 
-离线自测首发门禁（无需 GHCR 凭据、不访问外网）。完整的 workflow 结构断言需要在运行脚本的 Python 环境安装 PyYAML，缺失时脚本会提示仅执行基础文本检查。
+离线自测发布门禁（无需 GHCR 凭据、不访问外网）。完整的 workflow 结构断言需要在运行脚本的 Python 环境安装 PyYAML，缺失时脚本会提示仅执行基础文本检查。
 
 ```sh
 bash faucet/scripts/test-release-gate.sh
@@ -78,7 +78,7 @@ bash faucet/scripts/test-release-gate.sh
 
 ## 4. GHCR 包可见性与拉取权限（重要）
 
-仓库 `RetricSu/ckb-faucet` 当前为 **private**，首次推送到 GHCR 的包默认也是 **Private**。部署前二选一：
+GHCR 容器包的可见性由包设置控制，首次推送时默认为 **Private**。部署前二选一：
 
 1. **公开镜像（推荐）**：GitHub -> Packages -> `ckb-faucet` -> **Package settings** -> 关联仓库 `RetricSu/ckb-faucet` -> Danger Zone -> **Change visibility** 设为 **Public**。之后部署机可匿名 `docker compose pull`。
 2. **保持私有**：在部署机用具有 `read:packages` 权限的 PAT 登录：
@@ -124,7 +124,7 @@ curl -fsS http://127.0.0.1:3000/api/config
 
 ### 历史验证记录（v0.1.0 阶段，task_100a3ac49d / task_8551700ac1）
 
-> 以下命令与计数对应 v0.1.0 阶段的历史验证快照；当前发布版本与唯一放行标签已为 `v0.1.1`，请使用第 1～3 章的 `v0.1.1` 命令。
+> 以下命令与计数对应 v0.1.0 阶段的历史验证快照；当前版本的发布命令见第 1～3 章。
 
 - 已在 macOS arm64 / Docker Desktop 29.2.0 实测：
   - `bash faucet/scripts/test-release-gate.sh`：当时 41 项离线合成检查全部通过（覆盖成功路径、Cargo/提交/入口校验失败、同名版本拒绝、401/403/超时失败关闭、跨域 307 重定向剥离凭据、禁止 `:latest` 与本地推送/手动触发旁路、Linux 等效 GNU stat/docker0 网关/密钥属主冒烟分支，以及不可变 digest 暂存 → 逐平台 manifest/config/layer digest 绑定 → `imagetools create` 提升；在 arm64 制品篡改、publish digest 不一致或运行时预检失败时断言正式标签未被写入）。

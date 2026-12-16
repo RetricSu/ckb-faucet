@@ -1,10 +1,10 @@
 name: faucet-release
 
-# Publishes the official real-only Pudge v0.1.1 image to GitHub Container
+# Publishes the official real-only Pudge v0.1.2 image to GitHub Container
 # Registry (ghcr.io/<owner>/ckb-faucet) for linux/amd64 + linux/arm64.
 #
-# First-release gate:
-#   * ONLY pushing the canonical annotated tag `v0.1.1` (matching
+# Release gate:
+#   * ONLY pushing the canonical annotated tag `v0.1.2` (matching
 #     faucet/Cargo.toml and merged into main) triggers a release.
 #   * The gate fetches the real remote tag object into an isolated ref
 #     (actions/checkout can rewrite runner-local refs/tags/<tag> to the
@@ -13,13 +13,13 @@ name: faucet-release
 #   * Existing remote tags (or any registry check failure) block the push.
 #   * The multi-arch image is pushed by immutable digest ONLY (no release
 #     tag); both platforms' manifest/config/layer digests and runtime checks
-#     are verified against that staged digest before v0.1.1 is promoted.
+#     are verified against that staged digest before v0.1.2 is promoted.
 # Runbook: docs/pudge-release-ghcr.md
 
 on:
   push:
     tags:
-      - "v0.1.1"
+      - "v0.1.2"
 
 # Least-privilege GITHUB_TOKEN: no workflow-wide packages:write.
 # test = contents:read only; gate = contents:read + packages:read (read-only
@@ -97,7 +97,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Enforce first-release gate (entry, Cargo version, commit, remote absence)
+      - name: Enforce release gate (entry, Cargo version, commit, remote absence)
         id: gate
         shell: bash
         env:
@@ -192,7 +192,7 @@ jobs:
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
-        run: bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}:v0.1.1"
+        run: bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}:v0.1.2"
 
       - name: Build loopback Pudge stub for staged artifact verification
         run: cargo build --locked --features local-mock --manifest-path faucet/Cargo.toml --example pudge_stub
@@ -205,7 +205,7 @@ jobs:
           context: faucet
           platforms: linux/amd64,linux/arm64
           build-args: |
-            FAUCET_VERSION=v0.1.1
+            FAUCET_VERSION=v0.1.2
             FAUCET_REVISION=${{ github.sha }}
             FAUCET_CREATED=${{ steps.buildmeta.outputs.created }}
             FAUCET_SOURCE=${{ steps.buildmeta.outputs.source }}
@@ -229,9 +229,9 @@ jobs:
           python3 faucet/scripts/verify_ghcr_manifest.py \
             --phase stage \
             --image "$IMAGE" \
-            --tag v0.1.1 \
+            --tag v0.1.2 \
             --digest "$DIGEST" \
-            --version v0.1.1 \
+            --version v0.1.2 \
             --revision "$REVISION" \
             --source "$SOURCE_URL" \
             --evidence-out stage-evidence.json
@@ -255,14 +255,14 @@ jobs:
             bash faucet/scripts/verify-release-image.sh \
               --image "$PLAT_REF" \
               --expected-repo-digest "$PLAT_REF" \
-              --version v0.1.1 \
+              --version v0.1.2 \
               --revision "$REVISION" \
               --source "$SOURCE_URL" \
               --created "$CREATED" \
               --stub-bin faucet/target/debug/examples/pudge_stub
           done
 
-      - name: Promote verified immutable digest to v0.1.1 and bind publish digests
+      - name: Promote verified immutable digest to v0.1.2 and bind publish digests
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
@@ -275,7 +275,7 @@ jobs:
         run: |
           bash faucet/scripts/promote-ghcr-release.sh \
             --image "$IMAGE" \
-            --tag v0.1.1 \
+            --tag v0.1.2 \
             --digest "$DIGEST" \
             --revision "$REVISION" \
             --source "$SOURCE_URL" \
@@ -286,7 +286,7 @@ jobs:
       - name: Upload release artifact evidence
         uses: actions/upload-artifact@v4
         with:
-          name: pudge-v0.1.1-release-evidence
+          name: pudge-v0.1.2-release-evidence
           path: |
             stage-evidence.json
             release-evidence.json
@@ -302,11 +302,11 @@ jobs:
           SHORT_SHA: ${{ steps.buildmeta.outputs.short_sha }}
         run: |
           {
-            echo "### Pudge v0.1.1 release image published to GHCR"
+            echo "### Pudge v0.1.2 release image published to GHCR"
             echo ""
             echo "- Source commit: \`${REVISION}\`"
             echo "- Immutable digest: \`${IMAGE}@${DIGEST}\`"
             echo "- Production pull: \`docker pull ${IMAGE}@${DIGEST}\`"
             echo "- Platforms: \`linux/amd64\`, \`linux/arm64\` (with provenance + SBOM)"
-            echo "- Tags pushed: \`v0.1.1\`, \`sha-${SHORT_SHA}\` (\`:latest\` untouched)"
+            echo "- Tags pushed: \`v0.1.2\`, \`sha-${SHORT_SHA}\` (\`:latest\` untouched)"
           } >> "$GITHUB_STEP_SUMMARY"
