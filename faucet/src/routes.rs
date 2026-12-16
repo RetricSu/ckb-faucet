@@ -55,13 +55,40 @@ pub fn router_with_proxy_hops(state: Arc<FaucetState>, hops: u8) -> Router {
         }))
 }
 
+/// Escape control characters (preventing newline/ANSI log injection) and bound
+/// logged length for user-controlled fields.
+fn sanitize_log_field(input: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_chars));
+    let mut count = 0usize;
+    for ch in input.chars() {
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+        count += 1;
+    }
+    out
+}
+
+fn is_low_noise_path(path: &str) -> bool {
+    matches!(path, "/healthz" | "/app.css" | "/app.js" | "/favicon.ico")
+}
+
 async fn log_http_request(hops: u8, req: Request, next: Next) -> Response {
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let raw_path = req.uri().path().to_string();
+    let path = sanitize_log_field(&raw_path, 256);
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
+        .map(|ci| ci.0.ip().to_canonical());
     let resolved_ip = peer_ip.and_then(|peer| client_ip(peer, req.headers(), hops));
     let start = Instant::now();
 
@@ -96,7 +123,7 @@ async fn log_http_request(hops: u8, req: Request, next: Next) -> Response {
             client_ip = %client_str,
             "http request"
         );
-    } else if path == "/healthz" {
+    } else if is_low_noise_path(&raw_path) {
         debug!(
             method = %method,
             path = %path,
@@ -141,7 +168,7 @@ fn error_response(err: &SubmitError) -> Response {
             "asset_unavailable",
         ),
         SubmitError::Internal(e) => {
-            tracing_or_log(e);
+            error!(error = %e, "faucet internal error");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
     };
@@ -149,15 +176,11 @@ fn error_response(err: &SubmitError) -> Response {
     (status, Json(body)).into_response()
 }
 
-fn tracing_or_log(e: &sqlx::Error) {
-    error!(error = %e, "faucet internal error");
-}
-
 /// Each trusted proxy appends its peer. Ignore any user-supplied prefix.
 /// Reject ambiguous duplicate fields and malformed or incomplete trusted suffixes.
 fn client_ip(peer: IpAddr, headers: &HeaderMap, hops: u8) -> Option<IpAddr> {
     if hops == 0 {
-        return Some(peer);
+        return Some(peer.to_canonical());
     }
     let values = headers.get_all("x-forwarded-for");
     let mut fields = values.iter();
@@ -186,7 +209,7 @@ async fn submit_claim_handler(
 ) -> Response {
     let Some(ip) = client_ip(peer.ip(), &headers, hops) else {
         warn!(
-            peer_ip = %peer.ip(),
+            peer_ip = %peer.ip().to_canonical(),
             proxy_hops = hops,
             "claim rejected: missing or invalid X-Forwarded-For"
         );
@@ -205,10 +228,10 @@ async fn submit_claim_handler(
         Err(e) => {
             warn!(
                 client_ip = %ip,
-                asset = %body.asset,
-                address = %body.address,
-                request_id = %body.request_id,
-                error = %e,
+                asset = %sanitize_log_field(&body.asset, 32),
+                address = %sanitize_log_field(&body.address, 128),
+                request_id = %sanitize_log_field(&body.request_id, 128),
+                error = %sanitize_log_field(&e.to_string(), 256),
                 "claim validation failed"
             );
             return error_response(&e);
@@ -221,7 +244,7 @@ async fn submit_claim_handler(
                 asset = %row.asset,
                 address = %row.address,
                 amount_base = row.amount_base,
-                request_id = %row.request_id,
+                request_id = %sanitize_log_field(&row.request_id, 128),
                 client_ip = %ip,
                 status = %row.status,
                 deduped,
@@ -238,10 +261,10 @@ async fn submit_claim_handler(
             if !matches!(e, SubmitError::Internal(_)) {
                 warn!(
                     client_ip = %ip,
-                    asset = %body.asset,
-                    address = %body.address,
-                    request_id = %body.request_id,
-                    error = %e,
+                    asset = %sanitize_log_field(&body.asset, 32),
+                    address = %sanitize_log_field(&body.address, 128),
+                    request_id = %sanitize_log_field(&body.request_id, 128),
+                    error = %sanitize_log_field(&e.to_string(), 256),
                     "claim rejected"
                 );
             }
@@ -530,6 +553,87 @@ mod tests {
                 && output.contains("path=/does-not-exist")
                 && output.contains("status=404"),
             "missing expected WARN 404 log: {output}"
+        );
+    }
+
+    #[test]
+    fn sanitize_log_field_escapes_control_chars_and_bounds_length() {
+        assert_eq!(
+            sanitize_log_field("ok\nFAKE INFO line\r\x1b[31m", 64),
+            r"ok\nFAKE INFO line\r\u{1b}[31m"
+        );
+        assert_eq!(sanitize_log_field("abcdefghij", 5), "abcde...");
+    }
+
+    #[tokio::test]
+    async fn healthz_logged_at_debug_and_claim_validation_escapes_newlines() {
+        use tracing::instrument::WithSubscriber;
+
+        let buf = SharedBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter(tracing_subscriber::EnvFilter::new("faucet=debug"))
+            .with_writer(buf.clone())
+            .finish();
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_lazy_with(sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"));
+        let state = Arc::new(FaucetState {
+            pool,
+            now: Arc::new(|| 0),
+            quotas: crate::QuotaConfig::default(),
+            mode: crate::ServiceMode::PudgeReal,
+            cwbtc_real: false,
+        });
+        let app = router(state);
+
+        async {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/healthz")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            // Attempt log injection via newline in asset and request_id.
+            let payload = serde_json::json!({
+                "asset": "ckb\n2026-12-16 INFO forged",
+                "address": "ckt1bad\r\n",
+                "amount": 10000,
+                "request_id": "req\nforged"
+            });
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/api/claims")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("DEBUG") && output.contains("path=/healthz"),
+            "/healthz should be logged at DEBUG: {output}"
+        );
+        assert!(
+            output.contains("claim validation failed"),
+            "missing claim validation failed warn: {output}"
+        );
+        assert!(
+            !output.lines().any(|line| line.starts_with("2026-12-16 INFO forged") || line.starts_with("forged")),
+            "newline injection produced forged log line: {output}"
         );
     }
 }

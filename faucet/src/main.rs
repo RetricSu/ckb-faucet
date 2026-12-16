@@ -28,6 +28,7 @@
 //! mock sender, `--mock-*` flags and `FAUCET_MOCK_*` env vars for offline
 //! tests and page regression; it is never compiled into release images.
 
+use std::io::IsTerminal;
 use std::sync::Arc;
 
 use faucet::config::{usage, FaucetConfig};
@@ -47,12 +48,27 @@ use faucet::{
 
 use tracing::info;
 
+const DEFAULT_LOG_FILTER: &str = "faucet=info";
+
+fn build_env_filter(raw: Option<&str>) -> tracing_subscriber::EnvFilter {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => tracing_subscriber::EnvFilter::try_new(spec).unwrap_or_else(|e| {
+            eprintln!(
+                "faucet warning: invalid RUST_LOG={spec:?} ({e}); falling back to {DEFAULT_LOG_FILTER}"
+            );
+            tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)
+        }),
+        None => tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER),
+    }
+}
+
 fn init_logging() {
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("faucet=info"));
+    let raw = std::env::var("RUST_LOG").ok();
+    let env_filter = build_env_filter(raw.as_deref());
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_target(true)
+        .with_ansi(std::io::stdout().is_terminal())
         .try_init();
 }
 
@@ -205,5 +221,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_env_filter_handles_missing_empty_and_invalid_values() {
+        for raw in [None, Some(""), Some("   "), Some("faucet=not_a_level[")] {
+            let filter = build_env_filter(raw);
+            assert_eq!(filter.to_string(), DEFAULT_LOG_FILTER);
+        }
+        assert_eq!(build_env_filter(Some("faucet=debug")).to_string(), "faucet=debug");
+    }
 }
 
