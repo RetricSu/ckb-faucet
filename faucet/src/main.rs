@@ -28,6 +28,8 @@
 //! mock sender, `--mock-*` flags and `FAUCET_MOCK_*` env vars for offline
 //! tests and page regression; it is never compiled into release images.
 
+mod monitor_api;
+
 use std::io::IsTerminal;
 use std::sync::Arc;
 
@@ -207,7 +209,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "faucet sender DISABLED (--no-sender): intake-only mode"
         );
     }
-    let app = router_with_proxy_hops(state, resolved.trusted_proxy_hops);
+    let app = router_with_proxy_hops(state.clone(), resolved.trusted_proxy_hops);
+    let app = monitor_api::attach(app, state.pool.clone(), resolved.stats_enabled);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!(
         addr = %addr,
