@@ -29,6 +29,8 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Real Pudge CKB sender (always enabled; standard/release builds run real Pudge only).
 ckb-sdk = "=5.1.0"
 ckb-types = "1"

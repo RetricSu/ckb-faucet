@@ -2,14 +2,17 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Instant;
 
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use tracing::{debug, error, info, warn};
 
 use crate::static_files;
 use crate::{get_claim, submit_claim, ClaimRow, FaucetState, NewClaim, SubmitError};
@@ -47,6 +50,74 @@ pub fn router_with_proxy_hops(state: Arc<FaucetState>, hops: u8) -> Router {
         .route("/healthz", get(healthz_handler))
         .with_state(state)
         .merge(static_files::router())
+        .layer(middleware::from_fn(move |req, next| {
+            log_http_request(hops, req, next)
+        }))
+}
+
+async fn log_http_request(hops: u8, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let resolved_ip = peer_ip.and_then(|peer| client_ip(peer, req.headers(), hops));
+    let start = Instant::now();
+
+    let resp = next.run(req).await;
+
+    let status = resp.status().as_u16();
+    let latency_ms = start.elapsed().as_millis() as u64;
+    let peer_str = peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let client_str = resolved_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "-".to_string());
+
+    if status >= 500 {
+        error!(
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            peer_ip = %peer_str,
+            client_ip = %client_str,
+            "http request"
+        );
+    } else if status >= 400 {
+        warn!(
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            peer_ip = %peer_str,
+            client_ip = %client_str,
+            "http request"
+        );
+    } else if path == "/healthz" {
+        debug!(
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            peer_ip = %peer_str,
+            "http request"
+        );
+    } else {
+        info!(
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            peer_ip = %peer_str,
+            client_ip = %client_str,
+            "http request"
+        );
+    }
+
+    resp
 }
 
 /// Liveness probe (docs/architecture.md §7: distinguish process up from able
@@ -79,7 +150,7 @@ fn error_response(err: &SubmitError) -> Response {
 }
 
 fn tracing_or_log(e: &sqlx::Error) {
-    eprintln!("faucet internal error: {e}");
+    error!(error = %e, "faucet internal error");
 }
 
 /// Each trusted proxy appends its peer. Ignore any user-supplied prefix.
@@ -114,6 +185,11 @@ async fn submit_claim_handler(
     Json(body): Json<ClaimRequest>,
 ) -> Response {
     let Some(ip) = client_ip(peer.ip(), &headers, hops) else {
+        warn!(
+            peer_ip = %peer.ip(),
+            proxy_hops = hops,
+            "claim rejected: missing or invalid X-Forwarded-For"
+        );
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid_request", "detail": "missing or invalid X-Forwarded-For"})),
@@ -126,10 +202,31 @@ async fn submit_claim_handler(
         &body.request_id,
     ) {
         Ok(c) => c,
-        Err(e) => return error_response(&e),
+        Err(e) => {
+            warn!(
+                client_ip = %ip,
+                asset = %body.asset,
+                address = %body.address,
+                request_id = %body.request_id,
+                error = %e,
+                "claim validation failed"
+            );
+            return error_response(&e);
+        }
     };
     match submit_claim(&state, ip, claim).await {
         Ok((row, deduped)) => {
+            info!(
+                claim_id = row.id,
+                asset = %row.asset,
+                address = %row.address,
+                amount_base = row.amount_base,
+                request_id = %row.request_id,
+                client_ip = %ip,
+                status = %row.status,
+                deduped,
+                "claim accepted"
+            );
             let body = json!({
                 "id": row.id,
                 "status": row.status,
@@ -137,7 +234,19 @@ async fn submit_claim_handler(
             });
             (StatusCode::OK, Json(body)).into_response()
         }
-        Err(e) => error_response(&e),
+        Err(e) => {
+            if !matches!(e, SubmitError::Internal(_)) {
+                warn!(
+                    client_ip = %ip,
+                    asset = %body.asset,
+                    address = %body.address,
+                    request_id = %body.request_id,
+                    error = %e,
+                    "claim rejected"
+                );
+            }
+            error_response(&e)
+        }
     }
 }
 
@@ -312,6 +421,115 @@ mod tests {
         assert!(
             !connected.load(Ordering::SeqCst),
             "liveness probe must never open a SQLite connection"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct BufWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = BufWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            BufWriter(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn http_request_logging_records_status_ips_and_skips_healthz_at_info() {
+        use tracing::instrument::WithSubscriber;
+
+        let buf = SharedBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter(tracing_subscriber::EnvFilter::new("faucet=info"))
+            .with_writer(buf.clone())
+            .finish();
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_lazy_with(sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"));
+        let state = Arc::new(FaucetState {
+            pool,
+            now: Arc::new(|| 0),
+            quotas: crate::QuotaConfig::default(),
+            mode: crate::ServiceMode::PudgeReal,
+            cwbtc_real: false,
+        });
+        let app = router_with_proxy_hops(state, 1);
+
+        async {
+            // 1. /healthz should not be logged at INFO level.
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/healthz")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            // 2. Normal request with ConnectInfo + X-Forwarded-For logs peer_ip and client_ip at INFO.
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/api/config")
+                .header("x-forwarded-for", "198.51.100.42")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45678))));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            // 3. 404 request logs at WARN.
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/does-not-exist")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !output.contains("path=/healthz"),
+            "/healthz should be filtered out at INFO: {output}"
+        );
+        assert!(
+            output.contains("INFO")
+                && output.contains("method=GET")
+                && output.contains("path=/api/config")
+                && output.contains("status=200")
+                && output.contains("peer_ip=127.0.0.1")
+                && output.contains("client_ip=198.51.100.42"),
+            "missing expected INFO access log fields: {output}"
+        );
+        assert!(
+            output.contains("WARN")
+                && output.contains("path=/does-not-exist")
+                && output.contains("status=404"),
+            "missing expected WARN 404 log: {output}"
         );
     }
 }

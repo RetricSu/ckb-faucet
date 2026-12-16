@@ -45,6 +45,17 @@ use faucet::{
     claim_sender_mode, FaucetState, QuotaConfig, ServiceMode, SENDER_MODE_PUDGE_REAL,
 };
 
+use tracing::info;
+
+fn init_logging() {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("faucet=info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_target(true)
+        .try_init();
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
@@ -59,6 +70,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", usage());
         return Ok(());
     }
+    init_logging();
     let db = &resolved.db;
     let addr = &resolved.addr;
     let sender_on = resolved.sender_on;
@@ -119,24 +131,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ));
             tokio::spawn(async move { sender.run().await });
             match cwbtc_wallet {
-                Some(cwbtc_wallet) => println!(
-                    "faucet REAL Pudge CKB + cWBTC sender enabled (rpc {}, max {}/batch, \
-                     poll {:?}, ckb_wallet {}, cwbtc_wallet {}, min confirmations {})",
-                    pudge.rpc, cfg.max_recipients, cfg.poll_interval, ckb_wallet, cwbtc_wallet,
-                    pudge.min_confirmations,
+                Some(cwbtc_wallet) => info!(
+                    rpc = %pudge.rpc,
+                    max_recipients = cfg.max_recipients,
+                    poll_ms = cfg.poll_interval.as_millis() as u64,
+                    ckb_wallet = %ckb_wallet,
+                    cwbtc_wallet = %cwbtc_wallet,
+                    min_confirmations = pudge.min_confirmations,
+                    "faucet REAL Pudge CKB + cWBTC sender enabled"
                 ),
-                None => println!(
-                    "faucet REAL Pudge CKB sender enabled (rpc {}, max {}/batch, poll {:?}, \
-                     max fee {} shannons, min confirmations {}, wallet {})",
-                    pudge.rpc, cfg.max_recipients, cfg.poll_interval, pudge.max_fee_shannons,
-                    pudge.min_confirmations, ckb_wallet,
+                None => info!(
+                    rpc = %pudge.rpc,
+                    max_recipients = cfg.max_recipients,
+                    poll_ms = cfg.poll_interval.as_millis() as u64,
+                    max_fee_shannons = pudge.max_fee_shannons,
+                    min_confirmations = pudge.min_confirmations,
+                    wallet = %ckb_wallet,
+                    "faucet REAL Pudge CKB sender enabled"
                 ),
             }
         } else {
-            println!(
-                "faucet sender DISABLED (--no-sender): intake-only mode ({}, real_assets={})",
-                mode.as_str(),
-                if real_cwbtc { "ckb,cwbtc" } else { "ckb" }
+            info!(
+                mode = mode.as_str(),
+                real_assets = if real_cwbtc { "ckb,cwbtc" } else { "ckb" },
+                "faucet sender DISABLED (--no-sender): intake-only mode"
             );
         }
     } else if sender_on {
@@ -154,24 +172,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 cfg.clone(),
             ));
             tokio::spawn(async move { sender.run().await });
-            println!(
-                "faucet mock sender enabled (max {}/batch, poll {:?}, confirm after {:?}, \
-                 seed {seed:?}, ckb inputs {ckb_inputs}, cwbtc inputs {cwbtc_inputs})",
-                cfg.max_recipients, cfg.poll_interval, cfg.confirm_after
+            info!(
+                max_recipients = cfg.max_recipients,
+                poll_ms = cfg.poll_interval.as_millis() as u64,
+                confirm_after_ms = cfg.confirm_after.as_millis() as u64,
+                seed = %seed,
+                ckb_inputs,
+                cwbtc_inputs,
+                "faucet mock sender enabled"
             );
         }
     } else {
         #[cfg(not(feature = "local-mock"))]
         unreachable!("standard build always sets real_ckb = true");
         #[cfg(feature = "local-mock")]
-        println!(
-            "faucet sender DISABLED (--no-sender): intake-only mode ({})",
-            mode.as_str()
+        info!(
+            mode = mode.as_str(),
+            "faucet sender DISABLED (--no-sender): intake-only mode"
         );
     }
     let app = router_with_proxy_hops(state, resolved.trusted_proxy_hops);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("faucet intake listening on http://{addr} (db: {db})");
+    info!(
+        addr = %addr,
+        db = %db,
+        trusted_proxy_hops = resolved.trusted_proxy_hops,
+        "faucet intake listening"
+    );
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
