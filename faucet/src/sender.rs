@@ -23,10 +23,10 @@
 //! ckb-sdk signed molecule bytes). The node adapter (`MockNode`) is a thin
 //! side-effect-free mapping from node RPC results to `RpcOutcome`.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-#[cfg(feature = "local-mock")]
-use std::sync::Mutex;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tracing::{debug, error, info, warn};
 #[cfg(feature = "local-mock")]
 use std::time::Instant;
 use std::time::Duration;
@@ -174,12 +174,18 @@ pub use crate::mock_engine::{
 #[derive(Debug, sqlx::FromRow)]
 struct PendingBatch {
     id: i64,
+    asset: String,
     status: String,
     tx_hash: String,
     tx_hex: Vec<u8>,
     send_attempts: i64,
     last_send_at: Option<i64>,
 }
+
+/// Minimum interval (seconds) between repeated insufficient-funds warnings for
+/// the same asset so an empty hot wallet or waiting-for-change window does not
+/// spam logs every poll tick.
+const SHORTAGE_WARN_INTERVAL_SECS: i64 = 600;
 
 /// Replay cap: a batch whose node definitively reports NOT FOUND is only
 /// re-broadcast up to this many attempts (growing backoff between them).
@@ -217,6 +223,8 @@ pub struct Sender {
     pub node: Arc<dyn MockNode>,
     pub engine: Arc<dyn TxEngine>,
     pub cfg: SenderConfig,
+    last_shortage_warn: Mutex<HashMap<&'static str, i64>>,
+    paused_batches_warned: Mutex<HashSet<i64>>,
 }
 
 impl Sender {
@@ -231,7 +239,35 @@ impl Sender {
             node,
             engine,
             cfg,
+            last_shortage_warn: Mutex::new(HashMap::new()),
+            paused_batches_warned: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn should_warn_shortage(&self, asset: Asset) -> bool {
+        let now = (self.state.now)();
+        let mut map = self.last_shortage_warn.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(asset.as_str()).copied() {
+            Some(last) if now.saturating_sub(last) < SHORTAGE_WARN_INTERVAL_SECS => false,
+            _ => {
+                map.insert(asset.as_str(), now);
+                true
+            }
+        }
+    }
+
+    fn clear_shortage_warn(&self, asset: Asset) {
+        self.last_shortage_warn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(asset.as_str());
+    }
+
+    fn mark_paused_batch_warned(&self, batch_id: i64) -> bool {
+        self.paused_batches_warned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(batch_id)
     }
 
     pub async fn tick(&self) -> Result<TickReport, SenderError> {
@@ -259,7 +295,7 @@ impl Sender {
         // Reads outside the write transaction (architecture §4); the original
         // tx_hash and tx_hex are the only things ever (re)sent.
         let pending: Vec<PendingBatch> = sqlx::query_as(
-            "SELECT id, status, tx_hash, tx_hex, send_attempts, last_send_at FROM batches \
+            "SELECT id, asset, status, tx_hash, tx_hex, send_attempts, last_send_at FROM batches \
              WHERE status IN ('batched','broadcast') AND rejected_at IS NULL ORDER BY id",
         )
         .fetch_all(&self.state.pool)
@@ -271,6 +307,12 @@ impl Sender {
                     // though our send result was lost) and 'broadcast'.
                     self.confirm_batch(b.id).await?;
                     report.batches_confirmed += 1;
+                    info!(
+                        batch_id = b.id,
+                        asset = %b.asset,
+                        tx_hash = %b.tx_hash,
+                        "batch confirmed"
+                    );
                 }
                 RpcOutcome::Accepted => {
                     if b.status == "batched" {
@@ -278,6 +320,12 @@ impl Sender {
                         self.mark_broadcast(b.id, "node already accepted; adopted on recovery", false)
                             .await?;
                         report.batches_broadcast += 1;
+                        info!(
+                            batch_id = b.id,
+                            asset = %b.asset,
+                            tx_hash = %b.tx_hash,
+                            "batch adopted as broadcast on recovery"
+                        );
                     } else {
                         // Already tracked as broadcast: just keep polling.
                         self.note_outcome(b.id, "accepted by node; still tracking").await?;
@@ -304,6 +352,25 @@ impl Sender {
                                 ),
                             )
                             .await?;
+                            if self.mark_paused_batch_warned(b.id) {
+                                warn!(
+                                    batch_id = b.id,
+                                    asset = %b.asset,
+                                    tx_hash = %b.tx_hash,
+                                    send_attempts = b.send_attempts,
+                                    reason = %why,
+                                    "batch replay cap reached; paused for manual review"
+                                );
+                            } else {
+                                debug!(
+                                    batch_id = b.id,
+                                    asset = %b.asset,
+                                    tx_hash = %b.tx_hash,
+                                    send_attempts = b.send_attempts,
+                                    reason = %why,
+                                    "batch remains paused at replay cap"
+                                );
+                            }
                         } else {
                             report.replays += 1;
                             self.replay(&b, &format!("not found: {why}"), report)
@@ -327,6 +394,13 @@ impl Sender {
                         &format!("status timeout: {reason}; keeping state, no resend"),
                     )
                     .await?;
+                    warn!(
+                        batch_id = b.id,
+                        asset = %b.asset,
+                        tx_hash = %b.tx_hash,
+                        reason = %reason,
+                        "batch status check unclear"
+                    );
                 }
             }
         }
@@ -352,12 +426,25 @@ impl Sender {
                     self.note_send(b.id, &format!("{why}; replay accepted")).await?;
                 }
                 report.batches_broadcast += 1;
+                info!(
+                    batch_id = b.id,
+                    asset = %b.asset,
+                    tx_hash = %b.tx_hash,
+                    send_attempts = b.send_attempts + 1,
+                    "batch replay accepted"
+                );
             }
             RpcOutcome::Confirmed => {
                 // A mock node may confirm instantly on resend.
                 self.note_send(b.id, &format!("{why}; replay confirmed")).await?;
                 self.confirm_batch(b.id).await?;
                 report.batches_confirmed += 1;
+                info!(
+                    batch_id = b.id,
+                    asset = %b.asset,
+                    tx_hash = %b.tx_hash,
+                    "batch replay confirmed"
+                );
             }
             RpcOutcome::Rejected(reason) => {
                 self.classify_rejection(b, &reason, report).await?;
@@ -365,11 +452,25 @@ impl Sender {
             RpcOutcome::Unclear(reason) => {
                 self.note_send(b.id, &format!("{why}; replay unclear: {reason}"))
                     .await?;
+                warn!(
+                    batch_id = b.id,
+                    asset = %b.asset,
+                    tx_hash = %b.tx_hash,
+                    reason = %reason,
+                    "batch replay outcome unclear"
+                );
             }
             // A send must not report NotFound; treat it like an unclear result.
             RpcOutcome::NotFound(reason) => {
                 self.note_send(b.id, &format!("{why}; replay returned not-found: {reason}"))
                     .await?;
+                warn!(
+                    batch_id = b.id,
+                    asset = %b.asset,
+                    tx_hash = %b.tx_hash,
+                    reason = %reason,
+                    "batch replay returned not-found"
+                );
             }
         }
         Ok(())
@@ -396,6 +497,13 @@ impl Sender {
             RpcOutcome::Confirmed => {
                 self.confirm_batch(b.id).await?;
                 report.batches_confirmed += 1;
+                info!(
+                    batch_id = b.id,
+                    asset = %b.asset,
+                    tx_hash = %b.tx_hash,
+                    reason = %reason,
+                    "batch rejected on send but confirmed on re-check"
+                );
             }
             RpcOutcome::Accepted => {
                 if b.status == "batched" {
@@ -413,6 +521,13 @@ impl Sender {
                     )
                     .await?;
                 }
+                info!(
+                    batch_id = b.id,
+                    asset = %b.asset,
+                    tx_hash = %b.tx_hash,
+                    reason = %reason,
+                    "batch rejected on send but present in pool on re-check"
+                );
             }
             RpcOutcome::Unclear(why) => {
                 // Advance the replay backoff bookkeeping (note_send bumps
@@ -430,16 +545,27 @@ impl Sender {
                 )
                 .await?;
                 report.rejections_deferred += 1;
-                eprintln!(
-                    "faucet sender: batch {} rejected ({reason}) but the hash re-check is \
-                     unclear ({why}); state, hash and occupancy kept for manual review",
-                    b.id
+                warn!(
+                    batch_id = b.id,
+                    asset = %b.asset,
+                    tx_hash = %b.tx_hash,
+                    reason = %reason,
+                    recheck = %why,
+                    "faucet sender: batch rejected but hash re-check is unclear; kept for manual review"
                 );
             }
             RpcOutcome::NotFound(why) => {
                 self.record_rejection(b.id, &format!("{reason}; re-check not found: {why}"))
                     .await?;
                 report.batches_rejected += 1;
+                error!(
+                    batch_id = b.id,
+                    asset = %b.asset,
+                    tx_hash = %b.tx_hash,
+                    reason = %reason,
+                    recheck = %why,
+                    "batch terminally rejected"
+                );
             }
             // The status query itself reports the tx rejected: both signals
             // agree, so this is a definite rejection.
@@ -447,6 +573,14 @@ impl Sender {
                 self.record_rejection(b.id, &format!("{reason}; re-check: {status_reason}"))
                     .await?;
                 report.batches_rejected += 1;
+                error!(
+                    batch_id = b.id,
+                    asset = %b.asset,
+                    tx_hash = %b.tx_hash,
+                    reason = %reason,
+                    recheck = %status_reason,
+                    "batch terminally rejected"
+                );
             }
         }
         Ok(())
@@ -479,7 +613,7 @@ impl Sender {
         loop {
             interval.tick().await;
             if let Err(e) = self.tick().await {
-                eprintln!("faucet sender tick error: {e}");
+                error!(error = %e, "faucet sender tick error");
             }
         }
     }
@@ -631,8 +765,22 @@ impl Sender {
             return Ok(false);
         }
         let Some(built) = self.engine.build_tx(&self.state, &claims).await? else {
+            if self.should_warn_shortage(asset) {
+                warn!(
+                    asset = asset.as_str(),
+                    queued_claims = claims.len(),
+                    "skipping batch: insufficient funds or no spendable inputs"
+                );
+            } else {
+                debug!(
+                    asset = asset.as_str(),
+                    queued_claims = claims.len(),
+                    "skipping batch: insufficient funds or no spendable inputs"
+                );
+            }
             return Ok(false); // engine cannot fund them now: keep queued
         };
+        self.clear_shortage_warn(asset);
 
         // Short write transaction: create the batch, atomically claim the
         // queued rows, occupy the inputs. Any race (concurrent tick took the
@@ -650,6 +798,13 @@ impl Sender {
             RpcOutcome::Accepted => {
                 self.mark_broadcast(batch_id, OUTCOME_ACCEPTED, true).await?;
                 report.batches_broadcast += 1;
+                info!(
+                    batch_id,
+                    asset = asset.as_str(),
+                    tx_hash = %built.tx_hash,
+                    claims = built.claim_ids.len(),
+                    "batch broadcast accepted"
+                );
                 Ok(true)
             }
             RpcOutcome::Confirmed => {
@@ -658,6 +813,13 @@ impl Sender {
                 self.confirm_batch(batch_id).await?;
                 report.batches_broadcast += 1;
                 report.batches_confirmed += 1;
+                info!(
+                    batch_id,
+                    asset = asset.as_str(),
+                    tx_hash = %built.tx_hash,
+                    claims = built.claim_ids.len(),
+                    "batch broadcast and confirmed"
+                );
                 Ok(true)
             }
             RpcOutcome::Rejected(reason) => {
@@ -666,6 +828,7 @@ impl Sender {
                 // mark paid claims failed (classify_rejection).
                 let pending = PendingBatch {
                     id: batch_id,
+                    asset: asset.as_str().to_string(),
                     status: "batched".to_string(),
                     tx_hash: built.tx_hash.clone(),
                     tx_hex: built.tx_hex.clone(),
@@ -681,12 +844,26 @@ impl Sender {
             RpcOutcome::Unclear(reason) => {
                 self.note_send(batch_id, &format!("send unclear: {reason}"))
                     .await?;
+                warn!(
+                    batch_id,
+                    asset = asset.as_str(),
+                    tx_hash = %built.tx_hash,
+                    reason = %reason,
+                    "batch broadcast outcome unclear"
+                );
                 Ok(true)
             }
             // A send must not report NotFound; keep the batch as-is.
             RpcOutcome::NotFound(reason) => {
                 self.note_send(batch_id, &format!("send returned not-found: {reason}"))
                     .await?;
+                warn!(
+                    batch_id,
+                    asset = asset.as_str(),
+                    tx_hash = %built.tx_hash,
+                    reason = %reason,
+                    "batch broadcast returned not-found"
+                );
                 Ok(true)
             }
         }

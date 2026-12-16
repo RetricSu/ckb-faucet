@@ -38,6 +38,7 @@ services:
       # Loopback-only by default; terminate TLS / auth at your ingress.
       - "127.0.0.1:${FAUCET_PORT:-3000}:3000"
     environment:
+      RUST_LOG: "${RUST_LOG:-faucet=info}"
       FAUCET_ADDR: "0.0.0.0:3000"
       FAUCET_TRUSTED_PROXY_HOPS: "${FAUCET_TRUSTED_PROXY_HOPS:-0}"
       FAUCET_DB: "/var/lib/faucet/pudge-dual.db"

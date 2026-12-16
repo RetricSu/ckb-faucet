@@ -89,6 +89,7 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 | `FAUCET_PUDGE_CONFIRMATIONS` | `--pudge-confirmations` | `4`（最小钳制为 1）；输入所需最小确认深度 |
 | `FAUCET_SENDER_MAX_RECIPIENTS` | `--sender-max-recipients` | `100`；每批每资产最多收款人数 |
 | `FAUCET_SENDER_POLL_MS` | `--sender-poll-ms` | 未显式设置时实模式默认 `10000` ms（10 秒） |
+| `RUST_LOG` | — | 默认 `faucet=info`；支持 `tracing` 过滤语法（如 `faucet=debug` 可额外输出 `/healthz` 探针日志） |
 
 优先级：**CLI 参数 > 环境变量 > 默认值**（`src/config.rs`）。
 

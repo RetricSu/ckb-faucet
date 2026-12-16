@@ -130,24 +130,40 @@ async function startServer(dbPath, extraArgs) {
     let output = "";
     let settled = false;
     const ready = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`server start timed out:\n${output}`)), 15000);
+      let done = false;
+      const finish = (fn, val) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        fn(val);
+      };
+      const timer = setTimeout(() => finish(reject, new Error(`server start timed out:\n${output}`)), 15000);
       const onData = (chunk) => {
         output = (output + chunk).slice(-4096);
-        if (output.includes("faucet intake listening on http://")) {
-          clearTimeout(timer);
-          resolve();
-        }
       };
       child.stdout.on("data", onData);
       child.stderr.on("data", onData);
       child.once("exit", (code) => {
-        clearTimeout(timer);
-        reject(new Error(`server exited early (code ${code}):\n${output}`));
+        finish(reject, new Error(`server exited early (code ${code}):\n${output}`));
       });
       child.once("error", (err) => {
-        clearTimeout(timer);
-        reject(err);
+        finish(reject, err);
       });
+      const pollHealthz = async () => {
+        while (!done) {
+          try {
+            const res = await fetch(`${base}/healthz`);
+            if (res.ok) {
+              finish(resolve);
+              return;
+            }
+          } catch (_) {
+            // server not listening yet
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      };
+      pollHealthz();
     });
     try {
       await ready;
