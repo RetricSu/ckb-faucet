@@ -98,31 +98,56 @@ const ok = (name, cond, extra = "") => {
   const clip = await page.evaluate(() => navigator.clipboard.readText());
   ok("copy hash to clipboard", clip === ckbHash);
 
-  // 4b. 桌面双栏工作台：表单与状态轨同排，确认后四段进度全部完成，空闲占位隐藏
+  // 4b. 桌面双栏工作台：表单与状态轨同排等高、确认后四段进度全部完成，顶部展示本浏览器记录
   await page.setViewportSize({ width: 1280, height: 900 });
   const idleCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const idlePage = await idleCtx.newPage();
   await idlePage.goto(BASE + "/");
   await idlePage.waitForSelector("#claim-form");
-  ok("desktop idle state visible", await idlePage.locator("#status-empty").isVisible());
+  const idleLayout = await idlePage.evaluate(() => {
+    const form = document.querySelector(".claim-card").getBoundingClientRect();
+    const rail = document.querySelector(".status-rail").getBoundingClientRect();
+    return {
+      emptyVisible: !document.querySelector("#status-empty").hidden,
+      equalHeight: Math.abs(form.height - rail.height) <= 1.5 && Math.abs(form.bottom - rail.bottom) <= 1.5,
+      diff: Math.abs(form.height - rail.height),
+    };
+  });
+  ok("desktop idle state visible and equal card height", idleLayout.emptyVisible && idleLayout.equalHeight, `diff=${idleLayout.diff}`);
   await idleCtx.close();
   await page.goto(claimUrl);
   await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
   const workbenchLayout = await page.evaluate(() => {
     const form = document.querySelector(".claim-card").getBoundingClientRect();
     const rail = document.querySelector(".status-rail").getBoundingClientRect();
-    return { sameRow: Math.abs(form.top - rail.top) < 2 && rail.left > form.right, emptyHidden: document.querySelector("#status-empty").hidden, doneSteps: document.querySelectorAll("#status .claim-step.is-done").length };
+    const recent = document.querySelector("#recent-claims").getBoundingClientRect();
+    const status = document.querySelector("#status").getBoundingClientRect();
+    return {
+      sameRow: Math.abs(form.top - rail.top) < 2 && rail.left > form.right,
+      equalHeight: Math.abs(form.height - rail.height) <= 1.5 && Math.abs(form.bottom - rail.bottom) <= 1.5,
+      heightDiff: Math.abs(form.height - rail.height),
+      recentVisible: !document.querySelector("#recent-claims").hidden,
+      recentAboveStatus: recent.bottom <= status.top + 2,
+      emptyHidden: document.querySelector("#status-empty").hidden,
+      doneSteps: document.querySelectorAll("#status .claim-step.is-done").length,
+    };
   });
   ok("desktop two-column workbench", workbenchLayout.sameRow);
+  ok("desktop left/right cards aligned equal height", workbenchLayout.equalHeight, `diff=${workbenchLayout.heightDiff}`);
+  ok("recent list visible above status with >=1 record", workbenchLayout.recentVisible && workbenchLayout.recentAboveStatus);
   ok("confirmed hides idle state and completes 4 steps", workbenchLayout.emptyHidden && workbenchLayout.doneSteps === 4);
 
-  // 4c. 1024px / 1023px 临界断点：1024px 双栏同排，1023px 切换为领取 → 结果单列
+  // 4c. 1024px / 1023px 临界断点：1024px 双栏同排等高，1023px 切换为领取 → 结果单列
   await page.setViewportSize({ width: 1024, height: 900 });
   await page.waitForTimeout(50);
   const at1024 = await page.evaluate(() => {
     const form = document.querySelector(".claim-card").getBoundingClientRect();
     const rail = document.querySelector(".status-rail").getBoundingClientRect();
-    return { sameRow: Math.abs(form.top - rail.top) < 2 && rail.left > form.right, scrollW: document.documentElement.scrollWidth };
+    return {
+      sameRow: Math.abs(form.top - rail.top) < 2 && rail.left > form.right,
+      equalHeight: Math.abs(form.height - rail.height) <= 1.5,
+      scrollW: document.documentElement.scrollWidth,
+    };
   });
   await page.setViewportSize({ width: 1023, height: 900 });
   await page.waitForTimeout(50);
@@ -131,9 +156,9 @@ const ok = (name, cond, extra = "") => {
     const rail = document.querySelector(".status-rail").getBoundingClientRect();
     return { stacked: rail.top >= form.bottom - 1, scrollW: document.documentElement.scrollWidth };
   });
-  ok("1024px breakpoint keeps two columns and 1023px stacks without overflow",
-    at1024.sameRow && at1024.scrollW <= 1024 && at1023.stacked && at1023.scrollW <= 1023,
-    `1024 sameRow=${at1024.sameRow} w=${at1024.scrollW}; 1023 stacked=${at1023.stacked} w=${at1023.scrollW}`);
+  ok("1024px breakpoint keeps equal-height two columns and 1023px stacks without overflow",
+    at1024.sameRow && at1024.equalHeight && at1024.scrollW <= 1024 && at1023.stacked && at1023.scrollW <= 1023,
+    `1024 sameRow=${at1024.sameRow} eq=${at1024.equalHeight} w=${at1024.scrollW}; 1023 stacked=${at1023.stacked} w=${at1023.scrollW}`);
   await page.setViewportSize({ width: 1100, height: 900 });
 
   // 5. 切换 Tab 保留地址；?asset=cwbtc 直达
@@ -197,7 +222,7 @@ const ok = (name, cond, extra = "") => {
   ok("same params reuses claim id", idBefore === idAfter, `id ${idBefore}`);
 
   // 10. 修改参数 → 新申请
-  const prevH2 = `申请 #${idBefore}`;
+  const prevH2 = await page.locator("#status h2").textContent();
   await page.check('input[name="amount"][value="100000"]');
   await page.click("#submit");
   await page.waitForFunction(
@@ -482,12 +507,135 @@ const ok = (name, cond, extra = "") => {
     await enMobileCtx.close();
   }
 
-  // 12. 宽屏截图（?asset=cwbtc 深链不被恢复逻辑覆盖）
+  // 11g. 方案 A 归档回归：超过 10 分钟的已上链申请下次访问自动归档到顶部列表、
+  // 右侧进入待命态、仅预填地址不切走默认 CKB Tab；点击列表展开详情与收起，保持左右等高
+  {
+    const archCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const twoHoursAgo = Math.floor(Date.now() / 1000) - 7200;
+    await archCtx.addInitScript(({ addr, ts }) => {
+      if (!localStorage.getItem("faucet.claimPage.v1")) {
+        localStorage.setItem("faucet.claimPage.v1", JSON.stringify({
+          apps: {
+            [`ckb|${addr}|10000`]: { requestId: "req-4", claimId: 4, status: "confirmed", batchStatus: "confirmed", createdAt: ts - 3600 },
+            [`cwbtc|${addr}|100`]: { requestId: "req-5", claimId: 5, status: "confirmed", batchStatus: "confirmed", createdAt: ts },
+          },
+        }));
+      }
+    }, { addr: LONG_ADDR, ts: twoHoursAgo });
+    const archPage = await archCtx.newPage();
+    await archPage.route("**/api/config", (route) => route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ mode: "pudge-real", network: "ckb_testnet", explorer: "https://testnet.explorer.nervos.org", assets: ["ckb", "cwbtc"] }),
+    }));
+    await archPage.route("**/api/claims/5", (route) => route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: 5, asset: "cwbtc", address: LONG_ADDR, amount: 100, amount_base: 10000000000,
+        status: "confirmed", batch_status: "confirmed", batch_id: 5,
+        tx_hash: FULL_TX_HASH, request_id: "req-5", created_at: twoHoursAgo, rejection_reason: null,
+      }),
+    }));
+    await archPage.route("**/api/claims/4", (route) => route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: 4, asset: "ckb", address: LONG_ADDR, amount: 10000, amount_base: 10000,
+        status: "failed", batch_status: "rejected", batch_id: 4,
+        tx_hash: FULL_TX_HASH, request_id: "req-4", created_at: twoHoursAgo - 3600,
+        rejection_reason: "PoolRejectedTransaction: input conflict",
+      }),
+    }));
+
+    await archPage.goto(`${BASE}/#claim=5`);
+    await archPage.waitForSelector("#recent-claims:not([hidden])");
+    await archPage.waitForSelector("#status-empty:not([hidden])");
+    const archState = await archPage.evaluate(() => {
+      const items = [...document.querySelectorAll("#recent-list .recent-item")];
+      const form = document.querySelector(".claim-card").getBoundingClientRect();
+      const rail = document.querySelector(".status-rail").getBoundingClientRect();
+      return {
+        statusHidden: document.querySelector("#status").hidden,
+        emptyVisible: !document.querySelector("#status-empty").hidden,
+        itemCount: items.length,
+        railHint: document.querySelector("#rail-hint")?.textContent || "",
+        firstHasStatus: items[0]?.textContent.includes("已上链") || false,
+        ckbSelected: document.querySelector("#tab-ckb").getAttribute("aria-selected") === "true",
+        addrPrefilled: document.querySelector("#address").value,
+        hashStripped: !location.hash.includes("claim="),
+        formH: form.height,
+        railH: rail.height,
+        equalHeight: Math.abs(form.height - rail.height) <= 1.5,
+      };
+    });
+    ok("archive: >10m confirmed claim enters standby and pins history at top",
+      archState.statusHidden && archState.emptyVisible && archState.itemCount === 2
+        && archState.firstHasStatus && archState.hashStripped && archState.railHint.includes("· 2"),
+      `hint=${archState.railHint}`);
+    ok("archive: keeps default CKB tab while prefilling address",
+      archState.ckbSelected && archState.addrPrefilled === LONG_ADDR);
+    ok("archive: standby desktop cards equal height", archState.equalHeight);
+    await archPage.screenshot({ path: "/tmp/faucet-desktop-archived.png", fullPage: false });
+
+    // 点击顶部 #5 打开详情，标题应为「申请详情 #5」且保持零高度抖动
+    await archPage.click('[data-recent-id="5"]');
+    await archPage.waitForSelector("#status:not([hidden])");
+    await archPage.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
+    const detailState = await archPage.evaluate(() => {
+      const form = document.querySelector(".claim-card").getBoundingClientRect();
+      const rail = document.querySelector(".status-rail").getBoundingClientRect();
+      const statusEl = document.querySelector("#status");
+      return {
+        heading: document.querySelector("#status h2")?.textContent || "",
+        emptyHidden: document.querySelector("#status-empty").hidden,
+        closeVisible: Boolean(document.querySelector("#close-status-btn")),
+        formH: form.height,
+        railH: rail.height,
+        heightDiff: Math.abs(form.height - rail.height),
+        noInnerScroll: statusEl.scrollHeight <= statusEl.clientHeight + 1,
+      };
+    });
+    ok("archive: clicking recent item opens detail view",
+      detailState.heading.includes("申请详情 #5") && detailState.emptyHidden && detailState.closeVisible);
+    ok("archive: detail desktop cards equal height with zero workbench shift",
+      detailState.heightDiff <= 1.5 && Math.abs(detailState.formH - archState.formH) <= 1.5 && detailState.noInnerScroll,
+      `diff=${detailState.heightDiff} shift=${Math.abs(detailState.formH - archState.formH)} scroll=${detailState.noInnerScroll}`);
+    await archPage.screenshot({ path: "/tmp/faucet-desktop-detail.png", fullPage: false });
+
+    // 点击顶部失败记录 #4：不展示误导性区块浏览器链接，且左右卡片仍严格等高
+    await archPage.click('[data-recent-id="4"]');
+    await archPage.waitForSelector("#status .state[data-state='rejected']");
+    const failedState = await archPage.evaluate(() => {
+      const form = document.querySelector(".claim-card").getBoundingClientRect();
+      const rail = document.querySelector(".status-rail").getBoundingClientRect();
+      return {
+        explorerCount: document.querySelectorAll("#status a").length,
+        hasRetry: Boolean(document.querySelector("#retry-claim-btn")),
+        heightDiff: Math.abs(form.height - rail.height),
+        shift: Math.abs(form.height - rail.height),
+        formH: form.height,
+      };
+    });
+    ok("archive: rejected claim omits misleading explorer link and keeps constant height",
+      failedState.explorerCount === 0 && failedState.hasRetry
+        && failedState.heightDiff <= 1.5 && Math.abs(failedState.formH - archState.formH) <= 1.5,
+      `links=${failedState.explorerCount} formH=${failedState.formH}`);
+
+    // 点击收起按钮回到待命态
+    await archPage.click("#close-status-btn");
+    await archPage.waitForSelector("#status-empty:not([hidden])");
+    ok("archive: collapse button returns to standby and clears hash",
+      (await archPage.locator("#status").isHidden()) && !archPage.url().includes("#claim="));
+    await archCtx.close();
+  }
+
+  // 12. 宽屏截图（?asset=cwbtc 访问无 #claim= 时进入待命态并预填地址）
   await page.setViewportSize({ width: 1100, height: 900 });
   await page.goto(BASE + "/?asset=cwbtc");
   await page.waitForSelector("#claim-form");
+  await page.waitForSelector("#status-empty:not([hidden])");
   await page.screenshot({ path: "/tmp/faucet-wide-cwbtc.png", fullPage: true });
   ok("deep link cwbtc tab", (await page.locator("#tab-cwbtc").getAttribute("aria-selected")) === "true");
+  ok("deep link cwbtc prefills address and stays in standby",
+    (await page.inputValue("#address")) === ADDR && (await page.locator("#status").isHidden()));
   ok("Fiber guide visible on cwbtc deep link", await fiberGuide.isVisible());
   const fiberHref = await page.locator("#amount-cwbtc a").getAttribute("href");
   ok("Fiber guide href unchanged", fiberHref === FIBER_GUIDE_URL, fiberHref || "");
