@@ -469,10 +469,13 @@ mod tests {
         }
     }
 
+    static LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn http_request_logging_records_status_ips_and_skips_healthz_at_info() {
         use tracing::instrument::WithSubscriber;
 
+        let _guard = LOG_TEST_LOCK.lock().await;
         let buf = SharedBuf::default();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -492,6 +495,7 @@ mod tests {
         let app = router_with_proxy_hops(state, 1);
 
         async {
+            tracing::callsite::rebuild_interest_cache();
             // 1. /healthz should not be logged at INFO level.
             let resp = app
                 .clone()
@@ -569,6 +573,7 @@ mod tests {
     async fn healthz_logged_at_debug_and_claim_validation_escapes_newlines() {
         use tracing::instrument::WithSubscriber;
 
+        let _guard = LOG_TEST_LOCK.lock().await;
         let buf = SharedBuf::default();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -588,6 +593,7 @@ mod tests {
         let app = router(state);
 
         async {
+            tracing::callsite::rebuild_interest_cache();
             let resp = app
                 .clone()
                 .oneshot(
