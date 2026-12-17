@@ -81,7 +81,7 @@ impl LockScript {
 pub fn parse_pudge_address(s: &str) -> Result<LockScript, String> {
     let (hrp, payload, variant) = bech32::decode(s)?;
     if hrp != HRP_TESTNET {
-        return Err(format!("wrong network hrp '{hrp}', expected '{HRP_TESTNET}' (Pudge testnet)"));
+        return Err(format!("wrong network hrp '{hrp}', expected '{HRP_TESTNET}' (Testnet)"));
     }
     let first = *payload.first().ok_or("empty payload")?;
     match (variant, first) {

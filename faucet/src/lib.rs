@@ -161,7 +161,7 @@ impl NewClaim {
         // 等价编码均可）。CKB 资产维持更宽的接受范围（architecture §3）。
         if asset == Asset::Cwbtc && !lock.is_standard_sighash() {
             return Err(SubmitError::InvalidAddress(
-                "cwbtc requires a standard Pudge secp256k1-blake160 sighash address".into(),
+                "cwbtc requires a standard secp256k1-blake160 sighash address".into(),
             ));
         }
         // Exact integers only: JSON integer or a string of ASCII digits.

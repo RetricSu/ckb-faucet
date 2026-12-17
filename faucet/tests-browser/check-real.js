@@ -1,7 +1,7 @@
 /* 正式实模式浏览器回归：npm run check:real
  *
  * 启动默认（real-only）faucet 二进制 + loopback pudge_stub（合成 0600 密钥 +
- * 临时 SQLite），在无头 Chromium 中核对正式页面：Pudge 标识、无「本地模拟」
+ * 临时 SQLite），在无头 Chromium 中核对正式页面：CKB 测试网标识、无「本地模拟」
  * 文案、CKB 与 cWBTC 真实组批确认 + 区块浏览器链接，以及 /api/config 失败时
  * 禁用提交且不回退为 mock 文案。结束（含失败/中断）自动清理子进程与临时目录。
  */
@@ -108,25 +108,28 @@ const ok = (name, cond, extra = "") => {
   if (!cond) console.error(`FAIL: ${name} ${extra}`);
 };
 
-async function claimAndConfirm(page, asset, amount) {
-  const before = Number((await page.locator("#status .hash-row .mono").count()) ? 1 : 0);
-  await page.click(`#tab-${asset}`);
+async function claimAndConfirm(page, asset, expectedAmount) {
+  await page.click("#tab-" + asset);
   await page.fill("#address", ADDR);
+  const submitted = page.waitForResponse(res =>
+    res.request().method() === "POST" && new URL(res.url()).pathname === "/api/claims");
   await page.click("#submit");
-  await page.waitForFunction(
-    (prev) => {
-      const st = document.querySelector("#status .state")?.dataset.state;
-      const id = document.querySelector("#status h2")?.textContent || "";
-      return st === "confirmed" && id !== `#${prev}`;
-    },
-    before ? "0" : "-1",
-    { timeout: 15000 }
-  );
-  return page.evaluate(() => ({
-    label: document.querySelector("#status .state").textContent.trim(),
-    href: document.querySelector(".hash-row a")?.href || "",
-    body: document.body.textContent,
-  }));
+  const response = await submitted;
+  if (!response.ok()) throw new Error(asset + " claim failed: " + response.status());
+  const { id } = await response.json();
+  await page.waitForFunction(claimId =>
+    document.querySelector("#status .state")?.dataset.state === "confirmed"
+      && document.querySelector("#status h2 .mono")?.textContent === "#" + claimId,
+    id, { timeout: 15000 });
+  const status = page.locator("#status");
+  const hash = await status.locator('[data-copy-value^="0x"]').getAttribute("data-copy-value");
+  const href = await status.locator("a.explorer-icon-link").getAttribute("href");
+  ok(asset + " confirmed with the expected amount",
+    (await status.locator(".state").innerText()).trim() === "已上链"
+      && await status.locator(".claim-meta-amount strong").innerText() === expectedAmount);
+  ok(asset + " explorer link matches the full hash", /^0x[0-9a-f]{64}$/.test(hash)
+    && href === "https://testnet.explorer.nervos.org/transaction/" + hash, href);
+  ok(asset + " confirmed view has no mock wording", !(await page.locator("body").innerText()).includes("本地模拟"));
 }
 
 async function main() {
@@ -171,24 +174,13 @@ async function main() {
   try {
     const page = await browser.newPage();
     await page.goto(base + "/");
-    await page.waitForSelector("#submit:enabled");
-    ok("pill is Pudge 实模式", (await page.locator("#mode-pill").textContent()).includes("Pudge 实模式"));
-    ok("no mock wording on initial real page", !(await page.locator("body").textContent()).includes("本地模拟"));
-
-    const ckb = await claimAndConfirm(page, "ckb", 10000);
-    ok("CKB real batch confirmed with 已上链", ckb.label === "已上链");
-    ok("CKB links to Pudge explorer", /^https:\/\/testnet\.explorer\.nervos\.org\/transaction\/0x[0-9a-f]{64}$/.test(ckb.href), ckb.href);
-    ok("CKB confirmed view has no mock wording", !ckb.body.includes("本地模拟"));
-
-    await page.click("#tab-cwbtc");
-    await page.click("#submit");
-    await page.waitForFunction(() => {
-      const st = document.querySelector("#status .state")?.dataset.state;
-      const asset = document.querySelector("#status dl")?.textContent || "";
-      return st === "confirmed" && asset.includes("cWBTC");
-    }, null, { timeout: 15000 });
-    const cwHref = await page.locator(".hash-row a").getAttribute("href");
-    ok("cWBTC real batch confirmed with explorer link", /^https:\/\/testnet\.explorer\.nervos\.org\/transaction\/0x[0-9a-f]{64}$/.test(cwHref || ""));
+    await page.waitForSelector("#mode-banner[hidden]", { state: "attached" });
+    ok("real mode shows CKB Testnet", await page.locator("#mode-pill .mode-label").innerText() === "CKB 测试网"
+      && (await page.locator("#mode-sr").textContent()).includes("测试网实模式"));
+    ok("no mock wording on initial real page", !(await page.locator("body").innerText()).includes("本地模拟"));
+    ok("empty address disables submit", await page.locator("#submit").isDisabled());
+    await claimAndConfirm(page, "ckb", "10,000 CKB");
+    await claimAndConfirm(page, "cwbtc", "100 cWBTC");
 
     // Fail-closed check: /api/config unreachable -> submit disabled, no mock fallback.
     const failCtx = await browser.newContext();
@@ -196,7 +188,8 @@ async function main() {
     await failPage.route("**/api/config", (route) => route.abort());
     await failPage.goto(base + "/");
     await failPage.waitForSelector("#mode-banner.is-error");
-    ok("config failure disables submit", await failPage.locator("#submit").isDisabled());
+    await failPage.fill("#address", ADDR);
+    ok("config failure disables submit with a valid address", await failPage.locator("#submit").isDisabled());
     ok("config failure shows no mock wording", !(await failPage.locator("body").textContent()).includes("本地模拟"));
     await failCtx.close();
   } finally {

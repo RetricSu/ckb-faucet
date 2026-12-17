@@ -6,7 +6,7 @@
  * Tab 键盘操作（方向键 / End / Home、焦点与 aria-selected 一致）、切换保留地址、
  * URL 更新、刷新经 hash 恢复、同参数再次领取生成新申请、
  * 窄屏 375px 无横向滚动、768px 单列堆叠、终态拒绝渲染、延迟 /api/config 重渲染、
- * 320px/414px 下长 Pudge 地址与完整交易哈希的显示/复制/逐元素无横向溢出/键盘焦点可见回归。
+ * 320px/414px 下地址和交易哈希的缩略显示与完整复制/逐元素无横向溢出/键盘焦点可见回归。
  *
  * 前置条件（全新数据库 + arm 一笔 cWBTC 占住 60 秒 IP 冷却，用于验证 429 展示）：
  *   rm -f /tmp/faucet-check.db*
@@ -25,6 +25,10 @@ const { chromium } = require("playwright-core");
 
 const BASE = process.env.FAUCET_BASE || "http://127.0.0.1:3210";
 const ADDR = "ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz";
+// FULL_DATA_LEGACY from src/address.rs is valid for CKB but not cWBTC.
+const DATA_ADDR = "ckt1q2da0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xw32at4w46h2at4w46h2at4w46h2at4w46kvdzdmj";
+const STATUS_HASH = '#status [data-copy-value]:not([data-copy-value^="ckt1"])';
+const STATUS_ADDRESS = '#status [data-copy-value^="ckt1"]';
 const FIBER_GUIDE_URL = "https://www.fiber.world/docs/build/cwbtc-payment";
 // 97 字符 CKB2021 全地址 + 66 字符（0x 前缀）完整 Pudge 交易哈希（取自 address.rs / 试发证据）
 const LONG_ADDR = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqdt4w46h2at4w46h2at4w46h2at4w46h2ctv4n4g";
@@ -50,6 +54,13 @@ const ok = (name, cond, extra = "") => {
   results.push(`${cond ? "PASS" : "FAIL"} ${name}${extra ? " — " + extra : ""}`);
 };
 
+async function checkCopy(page, button, expected, name) {
+  await button.click();
+  await button.and(page.locator(".is-copied")).waitFor({ timeout: 3000 });
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  ok(name, copied === expected && (await button.getAttribute("data-tooltip")).includes("已复制"));
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: findChromium() });
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
@@ -61,7 +72,7 @@ const ok = (name, cond, extra = "") => {
 
   // 1. 首页加载、默认 CKB Tab
   await page.goto(BASE + "/");
-  await page.waitForSelector("#claim-form");
+  await page.waitForSelector('#mode-pill[data-mode="local-mock"]');
   ok("index loads", await page.locator("h1").textContent() === "CKB 测试网水龙头");
   ok("default CKB tab", (await page.locator("#tab-ckb").getAttribute("aria-selected")) === "true");
   ok("ckb amounts visible", await page.locator("#amount-ckb").isVisible());
@@ -69,13 +80,25 @@ const ok = (name, cond, extra = "") => {
   ok("Fiber guide hidden on CKB tab", !(await fiberGuide.isVisible()));
   ok("mode banner visible", await page.locator(".mode-banner").isVisible());
 
-  // 2. 客户端基本检查：空地址、非法地址
-  await page.click("#submit");
-  ok("empty address blocked", await page.locator("#error").isVisible());
-  ok("empty address msg", (await page.locator("#error").textContent()).includes("请输入"));
-  await page.fill("#address", "ckb1qqqqbad");
-  await page.click("#submit");
-  ok("mainnet prefix blocked client-side", (await page.locator("#error").textContent()).includes("ckt1"));
+  // 2. Inline validation gates submission before a claim can be sent.
+  const submit = page.locator("#submit");
+  const feedback = page.locator("#address-feedback");
+  ok("empty address disables submit without an error", await submit.isDisabled() && await feedback.isHidden());
+  for (const [invalid, hint] of [["ckb1qqqqbad", "ckt1"], [ADDR.slice(0, -1) + "q", "校验和"]]) {
+    await page.fill("#address", invalid);
+    ok("invalid address blocked: " + hint, await submit.isDisabled() && await feedback.isVisible()
+      && (await feedback.textContent()).includes(hint)
+      && await page.getAttribute("#address", "aria-invalid") === "true");
+  }
+  await page.fill("#address", DATA_ADDR);
+  ok("CKB accepts a valid data lock", await submit.isEnabled() && await feedback.isHidden());
+  await page.click("#tab-cwbtc");
+  ok("cWBTC revalidates the same address", await submit.isDisabled() && await feedback.isVisible()
+    && (await feedback.textContent()).includes("secp256k1")
+    && (await page.getAttribute("#address", "placeholder")).includes("secp256k1"));
+  await page.click("#tab-ckb");
+  ok("returning to CKB clears the lock error", await submit.isEnabled() && await feedback.isHidden());
+  ok("quota rules shown inline", await page.locator("#amount-ckb .quota-inline").isVisible());
 
   // 3. CKB 完整流程：提交 → queued → confirmed
   await page.fill("#address", ADDR);
@@ -85,18 +108,15 @@ const ok = (name, cond, extra = "") => {
   await page.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed", null, { timeout: 8000 });
   const claimUrl = page.url();
   const ckbState = await page.locator("#status .state").getAttribute("data-state");
-  const ckbHash = (await page.locator(".hash-row .mono").textContent()).trim();
+  const ckbHash = await page.locator(STATUS_HASH).getAttribute("data-copy-value");
   ok("CKB reaches confirmed", ckbState === "confirmed", claimUrl);
   ok("mock hash shown", /^[0-9a-f]{64}$/.test(ckbHash));
   ok("no chain/explorer link", (await page.locator("#status a").count()) === 0);
-  ok("hash label notes local mock", (await page.locator("#status .hint").last().textContent()).includes("本地模拟"));
+  ok("hash label notes local mock", (await page.locator("#status .hash-hint").textContent()).includes("本地模拟"));
 
   // 4. 复制按钮
   await ctx.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await page.click("[data-copy]");
-  await page.waitForTimeout(300);
-  const clip = await page.evaluate(() => navigator.clipboard.readText());
-  ok("copy hash to clipboard", clip === ckbHash);
+  await checkCopy(page, page.locator(STATUS_HASH), ckbHash, "copy mock hash with confirmation");
 
   // 4b. 桌面双栏工作台：表单与状态轨同排等高、确认后四段进度全部完成，顶部展示本浏览器记录
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -168,11 +188,13 @@ const ok = (name, cond, extra = "") => {
   ok("fixed amount shown", (await page.locator(".fixed-amount").textContent()).includes("100 cWBTC"));
   ok("URL updated", page.url().includes("asset=cwbtc"));
 
-  // 6. cWBTC 提交（已 arm 冷却）→ 429 展示
+  // 6. Check both the HTTP result and the localized cooldown.
+  const cooldown = page.waitForResponse(res =>
+    res.url() === BASE + "/api/claims" && res.request().method() === "POST");
   await page.click("#submit");
   await page.waitForSelector("#error:not([hidden])");
   const errText = await page.locator("#error").textContent();
-  ok("429 quota message shown", errText.includes("429"), errText.slice(0, 60));
+  ok("429 quota message shown", (await cooldown).status() === 429 && errText.includes("每 10 分钟限领 1 笔 cWBTC"), errText.slice(0, 60));
 
   // 7. 键盘操作 Tab：方向键 / End / Home 切换，焦点、aria-selected 与 roving tabindex
   // 一致，地址输入保留，URL 同步更新
@@ -254,7 +276,7 @@ const ok = (name, cond, extra = "") => {
   await page.waitForSelector("#status:not([hidden])");
   const scrollW = await page.evaluate(() => document.documentElement.scrollWidth);
   ok("no horizontal scroll @375", scrollW <= 375, `scrollWidth=${scrollW}`);
-  const hashBox = await page.locator(".hash-row .mono").boundingBox();
+  const hashBox = await page.locator(STATUS_HASH).boundingBox();
   ok("hash fits @375", hashBox.width <= 375 - 32);
   await page.screenshot({ path: "/tmp/faucet-narrow.png", fullPage: true });
 
@@ -293,21 +315,24 @@ const ok = (name, cond, extra = "") => {
     await narrowPage.goto(`${BASE}/#claim=1`);
     await narrowPage.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
     // 等实模式配置生效并渲染出区块浏览器链接，避免焦点遍历落在异步配置完成之前
-    await narrowPage.waitForSelector('.hash-row a[href^="https://testnet.explorer.nervos.org/transaction/"]');
+    await narrowPage.waitForSelector('#status a.explorer-icon-link[href^="https://testnet.explorer.nervos.org/transaction/"]');
 
-    // 长地址与完整哈希全文可见且未被裁切
-    const addrLoc = narrowPage.locator("#status dd.mono");
-    const addrText = (await addrLoc.textContent()).trim();
-    const addrUnclipped = await addrLoc.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1);
-    const hashLoc = narrowPage.locator(".hash-row .mono");
-    const hashText = (await hashLoc.textContent()).trim();
-    const hashUnclipped = await hashLoc.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1);
-    ok(`long Pudge address visible @${width}`, addrText === LONG_ADDR && (await addrLoc.isVisible()) && addrUnclipped);
-    ok(`full tx hash visible @${width}`, hashText === FULL_TX_HASH && (await hashLoc.isVisible()) && hashUnclipped);
+    const addrLoc = narrowPage.locator(STATUS_ADDRESS);
+    const hashLoc = narrowPage.locator(STATUS_HASH);
+    for (const [button, value] of [[addrLoc, LONG_ADDR], [hashLoc, FULL_TX_HASH]]) {
+      const label = button.locator(".inline-copy-text");
+      ok("abbreviated label and full accessible value @" + width + " " + value.slice(0, 4),
+        await label.isVisible() && await label.textContent() === value.slice(0, 10) + "…" + value.slice(-8)
+        && await button.getAttribute("data-copy-value") === value
+        && (await button.getAttribute("aria-label")).includes(value));
+    }
+    ok("explorer uses full hash @" + width,
+      await narrowPage.getAttribute("#status a.explorer-icon-link", "href") ===
+        "https://testnet.explorer.nervos.org/transaction/" + FULL_TX_HASH);
 
     // 键盘焦点可见：从资产 Tab 开始用 Tab 顺序遍历表单、复制与浏览器链接
     await narrowPage.locator("#tab-ckb").focus();
-    const expectedFocus = ["address", "paste-btn", "amount", "查看规则", "submit", "copy", "区块浏览器 ↗"];
+    const expectedFocus = ["address", "paste-btn", "amount", "submit", "copy-address", "copy-hash", "explorer"];
     const focusIssues = [];
     const focusSeen = [];
     for (let step = 0; step < expectedFocus.length; step++) {
@@ -320,7 +345,9 @@ const ok = (name, cond, extra = "") => {
         const oo = parseFloat(cs.outlineOffset) || 0;
         const ext = ow + Math.max(0, oo);
         return {
-          name: el.id || el.getAttribute("name") || (el.hasAttribute("data-copy") ? "copy" : el.textContent.trim().slice(0, 12)),
+          name: el.id || el.getAttribute("name") || (el.dataset.copyValue
+            ? (el.dataset.copyValue.startsWith("ckt1") ? "copy-address" : "copy-hash")
+            : el.matches("a.explorer-icon-link") ? "explorer" : el.tagName),
           visible: el.matches(":focus-visible") && cs.outlineStyle !== "none" && ow >= 2,
           left: r.left - ext,
           right: r.right + ext,
@@ -334,23 +361,10 @@ const ok = (name, cond, extra = "") => {
     if (!focusOrderOk) focusIssues.push(`order=${focusSeen.join(" → ")}`);
     ok(`keyboard focus visible @${width}`, focusIssues.length === 0, focusIssues.join(" | ") || focusSeen.join(" → "));
 
-    // 哈希复制按钮 + 地址文本选中复制
-    await narrowPage.click("[data-copy]");
-    await narrowPage.waitForTimeout(100);
-    const hashClip = await narrowPage.evaluate(() => navigator.clipboard.readText());
-    ok(`copy full tx hash @${width}`, hashClip === FULL_TX_HASH);
-    await narrowPage.locator("#status dd.mono").evaluate((el) => {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
-    });
-    await narrowPage.keyboard.press("ControlOrMeta+C");
-    await narrowPage.waitForTimeout(100);
-    const addrClip = await narrowPage.evaluate(() => navigator.clipboard.readText());
-    ok(`copy long address @${width}`, addrClip === LONG_ADDR);
-    await narrowPage.evaluate(() => window.getSelection().removeAllRanges());
+    await checkCopy(narrowPage, hashLoc, FULL_TX_HASH, "copy full hash @" + width);
+    await checkCopy(narrowPage, addrLoc, LONG_ADDR, "copy full address @" + width);
+    await narrowPage.mouse.move(0, 0);
+    await narrowPage.waitForFunction(() => !document.querySelector(".inline-copy-btn.is-copied"));
 
     // 无横向溢出：不依赖根容器 overflow-x:clip，逐可见元素核对边界与内容滚动宽
     const overflow = await narrowPage.evaluate((vw) => {
@@ -394,6 +408,7 @@ const ok = (name, cond, extra = "") => {
     });
     await ckbOnlyPage.goto(BASE + "/?asset=cwbtc");
     await ckbOnlyPage.waitForFunction(() => document.querySelector("#tab-cwbtc")?.getAttribute("aria-disabled") === "true");
+    await ckbOnlyPage.fill("#address", ADDR);
     ok("ckb-only real mode disables cwbtc submit",
       await ckbOnlyPage.locator("#submit").isDisabled()
         && await ckbOnlyPage.locator("#cwbtc-unavailable").isVisible());
@@ -439,7 +454,7 @@ const ok = (name, cond, extra = "") => {
     await rejCtx.close();
   }
 
-  // 11e. /api/config 晚于已确认申请返回：先按正式 Pudge 默认文案渲染，配置到达后补齐实模式链接
+  // 11e. /api/config 晚于已确认申请返回：先按正式测试网默认文案渲染，配置到达后补齐实模式链接
   {
     const cfgCtx = await browser.newContext({ viewport: { width: 1100, height: 900 } });
     const cfgPage = await cfgCtx.newPage();
@@ -463,13 +478,13 @@ const ok = (name, cond, extra = "") => {
     await cfgPage.goto(`${BASE}/#claim=10`);
     await cfgPage.waitForFunction(() => document.querySelector("#status .state")?.dataset.state === "confirmed");
     const beforeCfg = await cfgPage.locator("#status .state").textContent();
-    ok("late config: claim renders in default Pudge wording first (no mock wording)",
+    ok("late config: claim renders in default Testnet wording first (no mock wording)",
       beforeCfg.trim() === "已上链" && !(await cfgPage.locator("body").textContent()).includes("本地模拟"));
     releaseCfg();
-    await cfgPage.waitForSelector('.hash-row a[href^="https://testnet.explorer.nervos.org/transaction/"]');
+    await cfgPage.waitForSelector('#status a.explorer-icon-link[href^="https://testnet.explorer.nervos.org/transaction/"]');
     ok("late config: confirmed claim re-renders real label and explorer link",
       (await cfgPage.locator("#status .state").textContent()).trim() === "已上链"
-        && (await cfgPage.locator("#mode-pill").textContent()).includes("Pudge 实模式"));
+        && (await cfgPage.locator("#mode-pill").textContent()).includes("测试网实模式"));
     await cfgCtx.close();
   }
 
@@ -505,10 +520,20 @@ const ok = (name, cond, extra = "") => {
     await i18nCtx.close();
 
     // ?lang=en 深链 + 320px 窄屏无横向溢出 + 移动端菜单切换语言
-    const enMobileCtx = await browser.newContext({ viewport: { width: 320, height: 800 } });
+    const enMobileCtx = await browser.newContext({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 800 } });
     const enMobilePage = await enMobileCtx.newPage();
     await enMobilePage.goto(`${BASE}/?lang=en`);
     await enMobilePage.waitForSelector("#claim-form");
+    ok("touch devices keep the keyboard closed on load", await enMobilePage.evaluate(() =>
+      document.activeElement !== document.querySelector("#address")));
+    const mobileHash = enMobilePage.locator("#history .history-tx-btn").first();
+    await mobileHash.waitFor({ state: "visible" });
+    ok("touch: hash copy is visible without hover and has a 40px target", await mobileHash.evaluate(button =>
+      button.getBoundingClientRect().height >= 40
+        && Number(getComputedStyle(button.querySelector(".inline-copy-icon")).opacity) > 0));
+    ok("touch: readable address field and accessible menu target", await enMobilePage.evaluate(() =>
+      parseFloat(getComputedStyle(document.querySelector("#address")).fontSize) >= 16
+        && document.querySelector(".mobile-nav-btn").getBoundingClientRect().height >= 40));
     const enScrollW = await enMobilePage.evaluate(() => document.documentElement.scrollWidth);
     ok("i18n: ?lang=en loads English and fits @320 without overflow",
       (await enMobilePage.locator("h1").textContent()) === "CKB Testnet Faucet" && enScrollW <= 320,
@@ -655,7 +680,7 @@ const ok = (name, cond, extra = "") => {
   const fiberHref = await page.locator("#amount-cwbtc a").getAttribute("href");
   ok("Fiber guide href unchanged", fiberHref === FIBER_GUIDE_URL, fiberHref || "");
 
-  // 12b. 全局领取历史：mock 模式展示记录且无 explorer 链接、分页加载更多、筛选/空态/失败重试、375/768/1280 位置与无溢出截图
+  // 12b. 全局领取历史：mock 模式展示记录且无 explorer 链接、分页加载更多、筛选/空态/失败重试、移动端与桌面布局截图
   {
     const histCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const histPage = await histCtx.newPage();
@@ -665,33 +690,35 @@ const ok = (name, cond, extra = "") => {
     const liveHist = await histPage.evaluate(() => {
       const rows = [...document.querySelectorAll("#history .history-row")];
       const links = document.querySelectorAll("#history a").length;
-      const hasAddrTitle = rows.some((r) => {
+      const hasFullAddress = rows.some((r) => {
         const btn = r.querySelector("[data-copy-address]");
-        return btn && btn.getAttribute("title") && btn.getAttribute("title").startsWith("ckt1");
+        return btn && btn.dataset.copyValue === btn.dataset.copyAddress
+          && btn.dataset.copyValue.startsWith("ckt1") && btn.getAttribute("aria-label").includes(btn.dataset.copyValue);
       });
-      return { count: rows.length, links, hasAddrTitle };
+      return { count: rows.length, links, hasFullAddress };
     });
-    ok("history: live mock shows submitted claims with full address title and no explorer links",
-      liveHist.count >= 1 && liveHist.links === 0 && liveHist.hasAddrTitle,
+    ok("history: live mock shows submitted claims with full accessible address and no explorer links",
+      liveHist.count >= 1 && liveHist.links === 0 && liveHist.hasFullAddress,
       `count=${liveHist.count} links=${liveHist.links}`);
 
-    // 验证 375 / 768 / 1280 三个宽度下：位于 .workbench 之下、#rules 之上且无横向溢出
-    for (const width of [375, 768, 1280]) {
+    // 验证移动端与桌面宽度下：位于 .workbench 之下、#faq 之上且无横向溢出
+    for (const width of [320, 375, 414, 768, 1280]) {
       await histPage.setViewportSize({ width, height: 900 });
       await histPage.waitForTimeout(100);
+      ok("history hash remains available @" + width, await histPage.locator(".history-tx-btn").first().isVisible());
       const geom = await histPage.evaluate(() => {
         const wb = document.querySelector(".workbench").getBoundingClientRect();
         const hist = document.querySelector("#history").getBoundingClientRect();
-        const rules = document.querySelector("#rules").getBoundingClientRect();
+        const faq = document.querySelector("#faq").getBoundingClientRect();
         const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
         return {
           belowWorkbench: hist.top >= wb.bottom - 1,
-          aboveRules: hist.bottom <= rules.top + 1,
+          aboveFaq: hist.bottom <= faq.top + 1,
           overflow,
         };
       });
-      ok(`history layout at ${width}px: below workbench, above rules, no overflow`,
-        geom.belowWorkbench && geom.aboveRules && !geom.overflow,
+      ok(`history layout at ${width}px: below workbench, above FAQ, no overflow`,
+        geom.belowWorkbench && geom.aboveFaq && !geom.overflow,
         JSON.stringify(geom));
       await histPage.screenshot({ path: `/tmp/faucet-history-${width}.png`, fullPage: true });
     }
@@ -747,6 +774,11 @@ const ok = (name, cond, extra = "") => {
     const moreHiddenAfterLast = await histPage.locator("#history-more").isHidden();
     ok("history: load-more appends remaining rows and hides on last page", moreHiddenAfterLast);
 
+    await histCtx.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const firstRow = histPage.locator("#history .history-row").first();
+    await checkCopy(histPage, firstRow.locator(".history-address-btn"), LONG_ADDR, "copy history address");
+    await checkCopy(histPage, firstRow.locator(".history-tx-btn"), FULL_TX_HASH, "copy history hash");
+
     // 切到 cWBTC → 空状态
     await histPage.click('[data-history-asset="cwbtc"]');
     await histPage.waitForSelector("#history-empty:not([hidden])");
@@ -766,8 +798,9 @@ const ok = (name, cond, extra = "") => {
   }
 
   // 焦点可见性
-  await page.locator("#address").focus();
-  const outline = await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle);
+  await page.locator("#tab-cwbtc").focus();
+  await page.keyboard.press("Tab");
+  const outline = await page.evaluate(() => document.activeElement.id === "address" ? getComputedStyle(document.activeElement).outlineStyle : "none");
   ok("focus visible on input", outline !== "none", outline);
 
   const realErrors = consoleErrors.filter((e) => !e.includes("Failed to load resource"));
