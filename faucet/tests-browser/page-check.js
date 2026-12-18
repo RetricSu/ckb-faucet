@@ -84,6 +84,16 @@ async function checkCopy(page, button, expected, name) {
   const submit = page.locator("#submit");
   const feedback = page.locator("#address-feedback");
   ok("empty address disables submit without an error", await submit.isDisabled() && await feedback.isHidden());
+  const address = page.locator("#address");
+  await address.fill("ckt1qqqqqqqq");
+  ok("partial address stays quiet while editing", await submit.isDisabled() && await feedback.isHidden());
+  await address.blur();
+  ok("partial address shows an error after blur", await submit.isDisabled() && await feedback.isVisible()
+    && (await feedback.textContent()).includes("地址不完整") && await address.getAttribute("aria-invalid") === "true");
+  await address.fill("");
+  await address.blur();
+  ok("clearing a partial address clears the error", await submit.isDisabled() && await feedback.isHidden()
+    && await address.getAttribute("aria-invalid") === null);
   for (const [invalid, hint] of [["ckb1qqqqbad", "ckt1"], [ADDR.slice(0, -1) + "q", "校验和"]]) {
     await page.fill("#address", invalid);
     ok("invalid address blocked: " + hint, await submit.isDisabled() && await feedback.isVisible()
@@ -195,6 +205,10 @@ async function checkCopy(page, button, expected, name) {
   await page.waitForSelector("#error:not([hidden])");
   const errText = await page.locator("#error").textContent();
   ok("429 quota message shown", (await cooldown).status() === 429 && errText.includes("每 10 分钟限领 1 笔 cWBTC"), errText.slice(0, 60));
+  await page.locator('[data-lang="en"]:visible').click();
+  ok("visible 429 switches to English", (await page.locator("#error").textContent()).includes("cWBTC per-address cooldown is 10 minutes."));
+  await page.locator('[data-lang="zh"]:visible').click();
+  ok("visible 429 switches back to Chinese", (await page.locator("#error").textContent()).includes("每 10 分钟限领 1 笔 cWBTC"));
 
   // 7. 键盘操作 Tab：方向键 / End / Home 切换，焦点、aria-selected 与 roving tabindex
   // 一致，地址输入保留，URL 同步更新
