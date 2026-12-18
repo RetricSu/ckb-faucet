@@ -14,7 +14,7 @@ npm run check:mock   # 旧 mock 页面回归：显式 --features local-mock 构�
 
 `check-real.js` 构建**默认（不含 local-mock）**的 `faucet` 二进制与 loopback
 `pudge_stub`（`--features local-mock --example pudge_stub`），生成临时 0600 合成
-密钥和临时 SQLite，核对正式页面：Pudge 实模式标识、无「本地模拟」文案、CKB 与
+密钥和临时 SQLite，核对正式页面：CKB 测试网标识、无「本地模拟」文案、CKB 与
 cWBTC 提交至 `confirmed`（「已上链」+ Pudge 区块浏览器链接），以及 `/api/config`
 失败时禁用提交且不回退 mock 文案。结束自动清理子进程和临时目录。
 
@@ -31,7 +31,7 @@ cWBTC 提交至 `confirmed`（「已上链」+ Pudge 区块浏览器链接），
 
 ```sh
 # 套件 1：基础行为（含桌面双栏工作台、768px 单列堆叠、Tab Home/End 键盘焦点、
-# 320px/414px 长地址与完整哈希窄屏回归、仅 CKB 实模式禁用 Tab 回路）。前置：全新 db + arm 一笔 cWBTC 冷却：
+# 320px/414px 地址与哈希缩略显示、完整复制及键盘焦点回归、仅 CKB 实模式禁用 Tab 回路）。前置：全新 db + arm 一笔 cWBTC 冷却：
 rm -f /tmp/faucet-check.db*
 cargo run --features local-mock -- --db /tmp/faucet-check.db --addr 127.0.0.1:3210 \
   --sender-poll-ms 300 --sender-confirm-ms 600

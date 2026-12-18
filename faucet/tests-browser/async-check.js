@@ -80,7 +80,9 @@ const readStore = (page) =>
     ok("cWBTC confirmed in browser",
       store.apps && store.apps[`cwbtc|${ADDR}|100`] && store.apps[`cwbtc|${ADDR}|100`].claimId === 1,
       JSON.stringify(store.apps));
-    ok("cwbtc hash copyable", await page.locator("#status [data-copy]").count() === 1);
+    ok("cwbtc hash copyable", /^[0-9a-f]{64}$/.test(await page.locator(
+      '#status [data-copy-value]:not([data-copy-value^="ckt1"])'
+    ).getAttribute("data-copy-value")));
     await ctx.close();
   }
 
@@ -112,8 +114,8 @@ const readStore = (page) =>
       store.apps && store.apps[snapKey] && store.apps[snapKey].claimId === 2,
       JSON.stringify(store.apps));
     ok("A: no claim id leaked to post-submit params", !store.apps[wrongKey]);
-    ok("A: status shows snapshot address", (await page.locator("#status dd.mono").textContent()) === ADDR);
-    ok("A: status shows snapshot asset CKB", (await page.locator("#status dd").nth(1).textContent()).includes("CKB"));
+    ok("A: status shows snapshot address", (await page.locator('#status [data-copy-value^="ckt1"]').getAttribute("data-copy-value")) === ADDR);
+    ok("A: status shows snapshot asset CKB", (await page.locator("#status .claim-meta-amount").textContent()).includes("CKB"));
     ok("A: url keeps ?asset= and #claim=", page.url() === `${BASE}/?asset=cwbtc#claim=2`, page.url());
     await page.click("#tab-ckb");
     ok("A: tab switch preserves #claim=", page.url() === `${BASE}/#claim=2`, page.url());
@@ -142,6 +144,7 @@ const readStore = (page) =>
     await page.goto(BASE + "/");
     await page.fill("#address", ADDR);
     await page.check('input[name="amount"][value="10000"]');
+    await page.waitForSelector("#submit:enabled");
     await page.evaluate(() => {
       document.getElementById("claim-form").requestSubmit();
       document.getElementById("claim-form").requestSubmit(); // 第二次必须被守卫挡下
@@ -359,14 +362,21 @@ const readStore = (page) =>
     await page.goto(BASE + "/");
     await page.fill("#address", ADDR);
     const retry = page.locator("#retry-submission");
+    const messages = {
+      503: "服务暂时不可用，请稍后再试。",
+      429: "test rejection.",
+      400: "请求无效：test rejection。",
+      409: "申请与之前记录冲突：test rejection。修改地址或数量后可重新提交。",
+    };
     const clickAndWaitForError = async (selector, status) => {
+      const response = page.waitForResponse(res =>
+        res.url() === BASE + "/api/claims" && res.request().method() === "POST");
       await page.click(selector);
-      await page.waitForFunction(
-        (code) => document.querySelector("#error")?.textContent.includes(`HTTP ${code}`)
-          || document.querySelector("#error")?.textContent.includes(`(${code})`)
-          || document.querySelector("#error")?.textContent.includes(`（${code}）`),
-        status
-      );
+      ok("I: expected rejection " + status, (await response).status() === status);
+      await page.waitForFunction(message => {
+        const error = document.querySelector("#error");
+        return !error.hidden && error.textContent.trim() === message && !document.querySelector("#submit").disabled;
+      }, messages[status]);
     };
     await clickAndWaitForError("#submit", 503);
     ok("I: 5xx preserves the retry action", await retry.isVisible());

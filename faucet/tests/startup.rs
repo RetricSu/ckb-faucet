@@ -268,11 +268,11 @@ async fn legacy_mock_db_refused_and_explicit_intake_only_serves_pudge_page() {
     assert_eq!(cfg["assets"], json!(["ckb", "cwbtc"]));
 
     let index = http_get(port, "/").unwrap();
-    assert!(index.contains("Pudge 实模式"), "index missing Pudge pill");
+    assert!(index.contains("测试网实模式"), "index missing testnet pill");
     assert!(!index.contains("本地模拟"), "index still defaults to mock wording");
 
     let js = http_get(port, "/app.js").unwrap();
-    assert!(js.contains("已广播（Pudge 交易池）"), "app.js must default to Pudge status labels");
+    assert!(js.contains("已广播（测试网交易池）"), "app.js must default to testnet status labels");
     assert!(!index.contains("mock-banner"), "index still uses the old mock banner class");
 
     let _ = child.kill();

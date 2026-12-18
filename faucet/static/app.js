@@ -1,4 +1,4 @@
-/* CKB 测试网水龙头 · Pudge 领取页
+/* CKB 测试网水龙头领取页
  *
  * 同源调用 POST /api/claims、GET /api/claims/{id}、GET /api/config、GET /healthz。
  * 浏览器只做基本输入检查，地址/额度以服务端校验为准。
@@ -17,13 +17,32 @@
   const PENDING_STORE_KEY = "faucet.pendingSubmissions.v1";
   const LANG_STORE_KEY = "faucet.lang.v1";
   const MAX_TRACKED_APPS = 8; // 每组参数保留最近一次受理的申请
+  const COPY_ICON_SVG =
+    `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+    `<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>` +
+    `<path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2"/>` +
+    `</svg>`;
+  const CHECK_ICON_SVG =
+    `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+    `<path d="M3.2 8.4 6.4 11.6 12.8 4.8"/>` +
+    `</svg>`;
+  const CLOSE_ICON_SVG =
+    `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">` +
+    `<path d="M4 4l8 8M12 4l-8 8"/>` +
+    `</svg>`;
+  const EXTERNAL_LINK_ICON_SVG =
+    `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+    `<path d="M12 9v3.5a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 2 12.5v-7A1.5 1.5 0 0 1 3.5 4H7"/>` +
+    `<path d="M9.5 2H14v4.5M7 9l7-7"/>` +
+    `</svg>`;
 
   const I18N = {
     zh: {
-      "title.real": "CKB 测试网水龙头 · Pudge",
+      "title.real": "CKB 测试网水龙头",
       "title.mock": "CKB 测试网水龙头 · 本地演示",
       "brand.aria": "Nervos Faucet 首页",
-      "mode.pudgeSr": "（Pudge 实模式）",
+      "mode.testnetLabel": "CKB 测试网",
+      "mode.pudgeSr": "（测试网实模式）",
       "mode.mockLabel": "本地模拟",
       "nav.aria": "外部资源",
       "nav.docs": "开发文档",
@@ -37,8 +56,8 @@
       "banner.configError": "无法连接水龙头服务（/api/config），已暂停领取。",
       "banner.retry": "重试",
       "masthead.title": "CKB 测试网水龙头",
-      "masthead.taglineDual": "为 Pudge 测试网地址发放 CKB 与 cWBTC，通常 1 分钟内确认上链。",
-      "masthead.taglineCkbOnly": "为 Pudge 测试网地址发放 CKB，通常 1 分钟内确认上链。",
+      "masthead.taglineDual": "为 CKB 测试网地址发放 CKB 与 cWBTC，通常 1 分钟内确认上链。",
+      "masthead.taglineCkbOnly": "为 CKB 测试网地址发放 CKB，通常 1 分钟内确认上链。",
       "masthead.taglineMock": "本地模拟环境 · 在同一页面体验 CKB 与 cWBTC 领取流程",
       "claim.sectionAria": "领取资产",
       "claim.selectAsset": "选择资产",
@@ -46,13 +65,14 @@
       "tab.cwbtcSub": "跨链 BTC 资产",
       "tab.unavailable": "暂未开放",
       "form.addressLabel": "收款地址",
-      "form.addressTag": "Pudge 测试网",
+      "form.addressTag": "CKB 测试网",
+      "form.addressPlaceholderCkb": "ckt1…（CKB 测试网地址）",
+      "form.addressPlaceholderCwbtc": "ckt1…（标准 secp256k1 测试网地址）",
       "form.paste": "粘贴",
       "form.amountLegend": "领取数量",
-      "ckb.quotaHint": "每地址每月 300,000 CKB · 每 IP 24 小时 600,000 CKB",
-      "ckb.viewRules": "查看规则",
+      "ckb.quotaHint": "CKB 额度规则：300,000 CKB / 地址 / 月 · 600,000 CKB / IP / 24 小时",
       "cwbtc.fixedTag": "固定数量",
-      "cwbtc.quotaHint": "每地址 10 分钟限 1 笔，24 小时最多 3 笔；仅支持标准 secp256k1 锁地址。",
+      "cwbtc.quotaHint": "cWBTC 额度规则：每地址 10 分钟 1 笔 · 24 小时 3 笔",
       "cwbtc.guide": "Fiber cWBTC 使用指南",
       "cwbtc.unavailable": "当前仅开放 CKB 领取，cWBTC 暂未开放。",
       "submit.cwbtc": "领取 100 cWBTC",
@@ -63,7 +83,8 @@
       "addr.tooLong": "地址过长，请检查是否粘贴了多余内容",
       "addr.notTestnet": "这不是测试网地址（应以 ckt1 开头）",
       "addr.invalidChars": "地址包含无效字符，请使用小写 bech32/bech32m 地址",
-      "addr.valid": "✓ 测试网地址格式有效",
+      "addr.invalidFormat": "测试网地址格式或校验和无效",
+      "addr.cwbtcSecp256k1": "cWBTC 仅支持标准 secp256k1 锁地址",
       "rail.aria": "申请进度与结果",
       "rail.title": "我的领取",
       "rail.hint": "本浏览器",
@@ -77,27 +98,25 @@
       "status.aria": "申请状态",
       "status.queued": "等待组批",
       "status.batched": "已组批",
-      "status.broadcastReal": "已广播（Pudge 交易池）",
+      "status.broadcastReal": "已广播（测试网交易池）",
       "status.broadcastMock": "已广播",
       "status.confirmedReal": "已上链",
       "status.confirmedMock": "已上链（本地模拟）",
       "status.failed": "发放失败",
       "status.checking": "查询中",
-      "claim.heading": "当前领取 #{id}",
       "claim.currentHeading": "当前领取 #{id}",
       "claim.detailHeading": "申请详情 #{id}",
-      "claim.collapse": "收起",
       "claim.collapseAria": "收起申请详情",
-      "claim.asset": "资产",
       "claim.amount": "金额",
       "claim.address": "收款地址",
       "claim.txHash": "交易哈希",
       "claim.reason": "原因",
-      "claim.copy": "复制",
-      "claim.copied": "✓ 已复制",
+      "claim.copyTooltip": "复制交易哈希",
+      "claim.copyAddrTooltip": "复制地址",
+      "claim.copiedTooltip": "✓ 已复制到剪贴板",
+      "claim.viewExplorer": "在区块浏览器查看",
       "claim.copyFailed": "复制失败",
-      "claim.explorer": "区块浏览器 ↗",
-      "claim.hashHintReal": "Pudge 链上交易，可在区块浏览器核对。",
+      "claim.hashHintReal": "链上交易，可在区块浏览器核对。",
       "claim.hashHintBroadcast": "交易已广播至测试网交易池，等待打包确认。",
       "claim.hashHintMock": "本地模拟哈希，仅可复制核对，无链上链接。",
       "claim.hashHintNoConfig": "交易哈希已记录，服务配置恢复后可查看链上链接。",
@@ -110,14 +129,15 @@
       "note.deduped": "已恢复申请 #{id}，本次未创建新申请。",
       "note.networkRetry": "网络暂时不可用，自动重试中…",
       "note.notFound": "未找到该申请记录。",
-      "note.httpRetry": "查询暂时失败（HTTP {status}），自动重试中…",
+      "note.httpRetry": "查询暂时失败，自动重试中…",
       "err.emptyAddress": "请输入收款地址。",
       "err.tooLongAddress": "地址过长，请检查输入。",
-      "err.invalidAddress": "地址格式不正确：需要 Pudge 测试网地址（以 ckt1 开头的小写 bech32/bech32m）。",
-      "err.rateLimit": "已达到领取上限：{detail}。额度会按规则自动恢复（429）。",
-      "err.conflict": "申请与之前记录冲突：{detail}。修改地址或数量后可重新提交（409）。",
-      "err.badRequest": "请求无效：{detail}（400）。",
-      "err.serverError": "服务暂时不可用，请稍后再试（HTTP {status}）。",
+      "err.invalidAddress": "地址格式不正确：需要测试网地址（以 ckt1 开头的小写 bech32/bech32m）。",
+      "err.cwbtcSecp256k1": "cWBTC 仅支持标准 secp256k1 锁地址。",
+      "err.rateLimit": "{detail}",
+      "err.conflict": "申请与之前记录冲突：{detail}。修改地址或数量后可重新提交。",
+      "err.badRequest": "请求无效：{detail}。",
+      "err.serverError": "服务暂时不可用，请稍后再试。",
       "err.badResponse": "无法确认提交结果，可重试上次提交。",
       "err.network": "网络中断，无法确认提交结果，可重试上次提交。",
       "history.title": "领取记录",
@@ -134,32 +154,19 @@
       "history.colStatus": "状态",
       "history.colTime": "时间",
       "history.colTx": "交易哈希",
-      "history.copyAddr": "点击复制完整地址",
-      "history.copiedAddr": "✓ 已复制",
       "history.timeJustNow": "刚刚",
       "history.timeSecAgo": "{n} 秒前",
       "history.timeMinAgo": "{n} 分钟前",
       "history.timeHourAgo": "{n} 小时前",
-      "quota.title": "额度规则",
-      "quota.colAsset": "资产",
-      "quota.colPerClaim": "单次数量",
-      "quota.colPerAddr": "地址限额",
-      "quota.colIpGlobal": "IP / 全局限额",
-      "quota.ckbAddr": "自然月 300,000 CKB（北京时间）",
-      "quota.ckbIp": "滚动 24 小时 600,000 CKB",
-      "quota.cwbtcPerClaim": "固定 100 cWBTC",
-      "quota.cwbtcAddr": "冷却 10 分钟 · 24 小时 3 笔",
-      "quota.cwbtcIp": "冷却 60 秒 · 24 小时 IP 30 笔 / 全局 200 笔",
-      "quota.footnote": "额度在受理时即占用，重复提交同一申请不会重复扣除。实际可领额度以服务端校验为准。",
       "faq.title": "常见问题",
       "faq.q1": "提交后多久能到账？",
-      "faq.a1": "水龙头会按批次打包并广播交易，正常情况下约 30 秒至 1 分钟内即可在 Pudge 测试网确认上链。",
+      "faq.a1": "水龙头会按批次打包并广播交易，正常情况下约 30 秒至 1 分钟内即可在 CKB 测试网确认上链。",
       "faq.q2": "再次领取和重试有什么区别？",
       "faq.a2": "每次领取都会提交新的申请，受理后占用额度。如果提交结果未知，点击「重试上次提交」可恢复原申请，不会重复扣除额度。",
       "faq.q3": "支持哪些格式的收款地址？",
-      "faq.a3": "仅支持 Pudge 测试网地址（以 <code>ckt1</code> 开头）。同一私钥对应的旧版短地址与 CKB2021 全地址会被视为同一收款人共享额度；cWBTC 仅支持标准 secp256k1 锁地址。",
+      "faq.a3": "仅支持 CKB 测试网地址（以 <code>ckt1</code> 开头）。同一私钥对应的旧版短地址与 CKB2021 全地址会被视为同一收款人共享额度；cWBTC 仅支持标准 secp256k1 锁地址。",
       "faq.q4": "cWBTC 是什么，如何使用？",
-      "faq.a4": 'cWBTC 是测试网上的跨链 BTC 测试资产，可用于 Fiber 支付通道等场景。详情可查阅 <a href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC 使用指南 ↗</a>。',
+      "faq.a4": 'cWBTC 是 CKB 测试网上的 xUDT 跨链 BTC 测试资产，可用于 Fiber 支付通道等场景。领取需使用标准 secp256k1 测试网地址（<code>ckt1…</code>），可通过 Fiber 节点、<code>ckb-cli</code> 或 Neuron 钱包生成（暂不支持 JoyID 与 Omnilock 地址）。详情可查阅 <a href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC 使用指南 ↗</a>。',
       "faq.q5": "刷新页面后申请进度会丢失吗？",
       "faq.a5": "不会。当前浏览器会自动记住最近的申请记录，刷新或重新打开页面后可继续查看确认进度与交易哈希。",
       "footer.disclaimer": "测试网资产无真实价值 · 仅供开发测试使用",
@@ -168,10 +175,11 @@
       "footer.healthError": "异常",
     },
     en: {
-      "title.real": "CKB Testnet Faucet · Pudge",
+      "title.real": "CKB Testnet Faucet",
       "title.mock": "CKB Testnet Faucet · Local Demo",
       "brand.aria": "Nervos Faucet Home",
-      "mode.pudgeSr": " (Pudge live mode)",
+      "mode.testnetLabel": "CKB Testnet",
+      "mode.pudgeSr": " (Testnet live mode)",
       "mode.mockLabel": "Local Mock",
       "nav.aria": "External links",
       "nav.docs": "Docs",
@@ -185,8 +193,8 @@
       "banner.configError": "Unable to reach the faucet service (/api/config). Claims are paused.",
       "banner.retry": "Retry",
       "masthead.title": "CKB Testnet Faucet",
-      "masthead.taglineDual": "Claim CKB and cWBTC for Pudge Testnet addresses, typically confirmed on-chain within 1 minute.",
-      "masthead.taglineCkbOnly": "Claim CKB for Pudge Testnet addresses, typically confirmed on-chain within 1 minute.",
+      "masthead.taglineDual": "Claim CKB and cWBTC for CKB Testnet addresses, typically confirmed on-chain within 1 minute.",
+      "masthead.taglineCkbOnly": "Claim CKB for CKB Testnet addresses, typically confirmed on-chain within 1 minute.",
       "masthead.taglineMock": "Local mock environment · Try the CKB and cWBTC claim flow on one page",
       "claim.sectionAria": "Claim assets",
       "claim.selectAsset": "Select Asset",
@@ -194,13 +202,14 @@
       "tab.cwbtcSub": "Bridged BTC",
       "tab.unavailable": "Unavailable",
       "form.addressLabel": "Recipient Address",
-      "form.addressTag": "Pudge Testnet",
+      "form.addressTag": "CKB Testnet",
+      "form.addressPlaceholderCkb": "ckt1… (CKB Testnet address)",
+      "form.addressPlaceholderCwbtc": "ckt1… (standard secp256k1 Testnet address)",
       "form.paste": "Paste",
       "form.amountLegend": "Amount",
-      "ckb.quotaHint": "300,000 CKB / address / month · 600,000 CKB / IP / 24h",
-      "ckb.viewRules": "View rules",
+      "ckb.quotaHint": "CKB Quota Rules: 300,000 CKB / address / month · 600,000 CKB / IP / 24h",
       "cwbtc.fixedTag": "Fixed",
-      "cwbtc.quotaHint": "1 claim per 10 min and up to 3 per 24h per address; standard secp256k1 lock addresses only.",
+      "cwbtc.quotaHint": "cWBTC Quota Rules: 1 claim / 10 min · 3 claims / 24h per address",
       "cwbtc.guide": "Fiber cWBTC Guide",
       "cwbtc.unavailable": "Only CKB claims are currently enabled; cWBTC is temporarily unavailable.",
       "submit.cwbtc": "Claim 100 cWBTC",
@@ -209,9 +218,10 @@
       "submit.retry": "Retry previous submission ({amount} {asset} → {address})",
       "submit.busy": "Submitting…",
       "addr.tooLong": "Address is too long. Check for extra pasted text.",
-      "addr.notTestnet": "Not a testnet address (must start with ckt1)",
+      "addr.notTestnet": "Not a Testnet address (must start with ckt1)",
       "addr.invalidChars": "Invalid characters. Use a lowercase bech32/bech32m address.",
-      "addr.valid": "✓ Valid testnet address format",
+      "addr.invalidFormat": "Invalid Testnet address format or checksum",
+      "addr.cwbtcSecp256k1": "cWBTC requires a standard secp256k1 lock address",
       "rail.aria": "Claim progress and status",
       "rail.title": "My Claims",
       "rail.hint": "This Browser",
@@ -225,28 +235,26 @@
       "status.aria": "Claim status",
       "status.queued": "Queued",
       "status.batched": "Batched",
-      "status.broadcastReal": "Broadcast (Pudge mempool)",
+      "status.broadcastReal": "Broadcast (Testnet mempool)",
       "status.broadcastMock": "Broadcast",
       "status.confirmedReal": "Confirmed",
       "status.confirmedMock": "Confirmed (Local Mock)",
       "status.failed": "Failed",
       "status.checking": "Checking",
-      "claim.heading": "Current Claim #{id}",
       "claim.currentHeading": "Current Claim #{id}",
       "claim.detailHeading": "Claim Details #{id}",
-      "claim.collapse": "Hide",
       "claim.collapseAria": "Hide claim details",
-      "claim.asset": "Asset",
       "claim.amount": "Amount",
       "claim.address": "Address",
       "claim.txHash": "Tx Hash",
       "claim.reason": "Reason",
-      "claim.copy": "Copy",
-      "claim.copied": "✓ Copied",
+      "claim.copyTooltip": "Copy Tx Hash",
+      "claim.copyAddrTooltip": "Copy Address",
+      "claim.copiedTooltip": "✓ Copied to clipboard",
+      "claim.viewExplorer": "View in Explorer",
       "claim.copyFailed": "Copy failed",
-      "claim.explorer": "Explorer ↗",
-      "claim.hashHintReal": "On-chain Pudge tx, verifiable in explorer.",
-      "claim.hashHintBroadcast": "Broadcast to Pudge mempool, awaiting confirmation.",
+      "claim.hashHintReal": "On-chain transaction, verifiable in explorer.",
+      "claim.hashHintBroadcast": "Broadcast to Testnet mempool, awaiting confirmation.",
       "claim.hashHintMock": "Local mock hash for verification only; no explorer link.",
       "claim.hashHintNoConfig": "Tx hash recorded. Explorer link will appear once service config is restored.",
       "claim.retry": "Submit Again",
@@ -258,14 +266,15 @@
       "note.deduped": "Restored claim #{id}. No new claim was created.",
       "note.networkRetry": "Network unavailable. Retrying automatically…",
       "note.notFound": "Claim record not found.",
-      "note.httpRetry": "Status check failed (HTTP {status}). Retrying…",
+      "note.httpRetry": "Status check failed. Retrying…",
       "err.emptyAddress": "Please enter a recipient address.",
       "err.tooLongAddress": "Address is too long. Please check your input.",
-      "err.invalidAddress": "Invalid address format: expected a Pudge testnet address (lowercase bech32/bech32m starting with ckt1).",
-      "err.rateLimit": "Rate limit reached: {detail}. Quotas reset automatically per rules (429).",
-      "err.conflict": "Request conflicts with an existing claim: {detail}. Change address or amount to retry (409).",
-      "err.badRequest": "Invalid request: {detail} (400).",
-      "err.serverError": "Service temporarily unavailable. Please try again later (HTTP {status}).",
+      "err.invalidAddress": "Invalid address format: expected a Testnet address (lowercase bech32/bech32m starting with ckt1).",
+      "err.cwbtcSecp256k1": "cWBTC requires a standard secp256k1 lock address.",
+      "err.rateLimit": "{detail}",
+      "err.conflict": "Request conflicts with an existing claim: {detail}. Change address or amount to retry.",
+      "err.badRequest": "Invalid request: {detail}.",
+      "err.serverError": "Service temporarily unavailable. Please try again later.",
       "err.badResponse": "Submission status is uncertain. You can retry the previous submission.",
       "err.network": "Network error. Submission status is uncertain. You can retry the previous submission.",
       "history.title": "Claim History",
@@ -282,32 +291,19 @@
       "history.colStatus": "Status",
       "history.colTime": "Time",
       "history.colTx": "Tx Hash",
-      "history.copyAddr": "Click to copy full address",
-      "history.copiedAddr": "✓ Copied",
       "history.timeJustNow": "Just now",
       "history.timeSecAgo": "{n}s ago",
       "history.timeMinAgo": "{n}m ago",
       "history.timeHourAgo": "{n}h ago",
-      "quota.title": "Quota Rules",
-      "quota.colAsset": "Asset",
-      "quota.colPerClaim": "Per Claim",
-      "quota.colPerAddr": "Per Address",
-      "quota.colIpGlobal": "IP / Global Limit",
-      "quota.ckbAddr": "300,000 CKB / calendar month (UTC+8)",
-      "quota.ckbIp": "600,000 CKB / rolling 24h",
-      "quota.cwbtcPerClaim": "Fixed 100 cWBTC",
-      "quota.cwbtcAddr": "10m cooldown · 3 claims / 24h",
-      "quota.cwbtcIp": "60s cooldown · 30 / IP / 24h · 200 global / 24h",
-      "quota.footnote": "Quota is reserved upon intake; resubmitting the same claim will not double-deduct. Final eligibility is enforced by the server.",
       "faq.title": "FAQ",
       "faq.q1": "How long does confirmation take?",
-      "faq.a1": "The faucet batches and broadcasts transactions automatically. Confirmation on Pudge Testnet typically takes 30 seconds to 1 minute.",
+      "faq.a1": "The faucet batches and broadcasts transactions automatically. Confirmation on CKB Testnet typically takes 30 seconds to 1 minute.",
       "faq.q2": "What is the difference between claiming again and retrying?",
       "faq.a2": "Each new claim reserves quota when accepted. If the submission result is unknown, use Retry previous submission to recover the original claim without using quota twice.",
       "faq.q3": "Which address formats are supported?",
-      "faq.a3": "Only Pudge Testnet addresses (starting with <code>ckt1</code>) are supported. Legacy short and CKB2021 full addresses derived from the same lock share a quota; cWBTC requires a standard secp256k1 lock address.",
+      "faq.a3": "Only CKB Testnet addresses (starting with <code>ckt1</code>) are supported. Legacy short and CKB2021 full addresses derived from the same lock share a quota; cWBTC requires a standard secp256k1 lock address.",
       "faq.q4": "What is cWBTC and how do I use it?",
-      "faq.a4": 'cWBTC is a bridged BTC test asset on Pudge Testnet, used for Fiber payment channels and testing. See the <a href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC Guide ↗</a>.',
+      "faq.a4": 'cWBTC is an xUDT bridged BTC test asset on CKB Testnet, used for Fiber payment channels and testing. Because it requires a standard secp256k1 Testnet address (<code>ckt1…</code>), you can generate one using a Fiber node, <code>ckb-cli</code>, or Neuron Wallet (JoyID and Omnilock addresses are not supported). See the <a href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC Guide ↗</a>.',
       "faq.q5": "Will I lose my claim status if I refresh the page?",
       "faq.a5": "No. This browser remembers your recent claims automatically, so you can refresh or return later to check confirmation progress and the transaction hash.",
       "footer.disclaimer": "Testnet assets have no real value · For development & testing only",
@@ -526,7 +522,7 @@
     const unavailableHint = $("#cwbtc-unavailable");
     if (unavailableHint) unavailableHint.hidden = hasCwbtc;
 
-    setModePill("pudge-real", "Pudge Testnet", t("mode.pudgeSr"));
+    setModePill("pudge-real", t("mode.testnetLabel"), t("mode.pudgeSr"));
     setBusy(inflight);
     // 若申请先于 /api/config 返回，补齐实模式文案与区块浏览器链接。
     if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
@@ -587,13 +583,14 @@
     } else {
       const tagline = $(".tagline");
       if (tagline) tagline.textContent = t("masthead.taglineDual");
-      setModePill("pudge-real", "Pudge Testnet", t("mode.pudgeSr"));
+      setModePill("pudge-real", t("mode.testnetLabel"), t("mode.pudgeSr"));
       if (service.configError && modeBannerText) {
         modeBannerText.textContent = t("banner.configError");
       }
       setBusy(inflight);
       if (lastRendered) renderClaim(lastRendered.data, lastRendered.extraNote);
     }
+    updateAddressPlaceholder();
     updateAddressFeedback();
     renderRecentClaims();
     renderHistory();
@@ -816,6 +813,104 @@
     });
   }
 
+  const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const BECH32_GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  const SIGHASH_CODE_HASH = "9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8";
+  const SUPPORTED_HASH_TYPES = new Set([0, 1, 2, 4]);
+
+  function bech32Polymod(values) {
+    let chk = 1;
+    for (const v of values) {
+      const b = chk >>> 25;
+      chk = ((chk & 0x1ffffff) << 5) ^ v;
+      for (let i = 0; i < 5; i++) {
+        if ((b >>> i) & 1) chk ^= BECH32_GEN[i];
+      }
+    }
+    return chk >>> 0;
+  }
+
+  function bech32HrpExpand(hrp) {
+    const ret = [];
+    for (let i = 0; i < hrp.length; i++) ret.push(hrp.charCodeAt(i) >>> 5);
+    ret.push(0);
+    for (let i = 0; i < hrp.length; i++) ret.push(hrp.charCodeAt(i) & 31);
+    return ret;
+  }
+
+  function convertBits5To8(data) {
+    let acc = 0;
+    let bits = 0;
+    const out = [];
+    for (const v of data) {
+      if (v < 0 || v > 31) return null;
+      acc = (acc << 5) | v;
+      bits += 5;
+      while (bits >= 8) {
+        bits -= 8;
+        out.push((acc >>> bits) & 0xff);
+      }
+    }
+    if (bits >= 5 || ((acc << (8 - bits)) & 0xff) !== 0) return null;
+    return out;
+  }
+
+  function bytesToHex(bytes) {
+    return bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  // Matches faucet/src/address.rs parse_pudge_address + is_standard_sighash.
+  function parseTestnetAddress(addr) {
+    const pos = addr.lastIndexOf("1");
+    if (pos < 1 || pos + 7 > addr.length) return null;
+    const hrp = addr.slice(0, pos);
+    if (hrp !== "ckt") return null;
+    const dataStr = addr.slice(pos + 1);
+    const values = [];
+    for (let i = 0; i < dataStr.length; i++) {
+      const idx = BECH32_CHARSET.indexOf(dataStr[i]);
+      if (idx === -1) return null;
+      values.push(idx);
+    }
+    const chk = bech32Polymod(bech32HrpExpand(hrp).concat(values));
+    let variant = null;
+    if (chk === 1) variant = "bech32";
+    else if (chk === 0x2bc830a3) variant = "bech32m";
+    else return null;
+
+    const payload = convertBits5To8(values.slice(0, -6));
+    if (!payload || payload.length === 0) return null;
+
+    const first = payload[0];
+    let codeHashHex = null;
+    let hashType = null;
+    let argsLen = null;
+
+    if (variant === "bech32m" && first === 0x00) {
+      if (payload.length < 34) return null;
+      hashType = payload[33];
+      if (!SUPPORTED_HASH_TYPES.has(hashType)) return null;
+      codeHashHex = bytesToHex(payload.slice(1, 33));
+      argsLen = payload.length - 34;
+    } else if (variant === "bech32" && first === 0x01) {
+      if (payload.length !== 22 || payload[1] !== 0x00) return null;
+      codeHashHex = SIGHASH_CODE_HASH;
+      hashType = 1;
+      argsLen = 20;
+    } else if (variant === "bech32" && (first === 0x02 || first === 0x04)) {
+      if (payload.length < 33) return null;
+      codeHashHex = bytesToHex(payload.slice(1, 33));
+      hashType = first === 0x02 ? 0 : 1;
+      argsLen = payload.length - 33;
+    } else {
+      return null;
+    }
+
+    const isStandardSighash =
+      codeHashHex === SIGHASH_CODE_HASH && hashType === 1 && argsLen === 20;
+    return { isStandardSighash };
+  }
+
   function updateAddressFeedback() {
     if (!inflight) setBusy(false);
     if (!addressFeedback) return;
@@ -854,9 +949,24 @@
       addressInput.removeAttribute("aria-invalid");
       return;
     }
-    addressFeedback.textContent = t("addr.valid");
-    addressFeedback.className = "field-feedback is-valid";
-    addressFeedback.hidden = false;
+    const parsed = parseTestnetAddress(val);
+    if (!parsed) {
+      addressFeedback.textContent = t("addr.invalidFormat");
+      addressFeedback.className = "field-feedback is-invalid";
+      addressFeedback.hidden = false;
+      addressInput.setAttribute("aria-invalid", "true");
+      return;
+    }
+    if (currentAsset === "cwbtc" && !parsed.isStandardSighash) {
+      addressFeedback.textContent = t("addr.cwbtcSecp256k1");
+      addressFeedback.className = "field-feedback is-invalid";
+      addressFeedback.hidden = false;
+      addressInput.setAttribute("aria-invalid", "true");
+      return;
+    }
+    addressFeedback.hidden = true;
+    addressFeedback.textContent = "";
+    addressFeedback.className = "field-feedback";
     addressInput.removeAttribute("aria-invalid");
   }
 
@@ -877,8 +987,14 @@
     return t("submit.ckb", { amount });
   }
 
+  function isAddressValidForCurrentAsset() {
+    const val = addressInput.value.trim();
+    if (!val) return false;
+    return basicAddressCheck(val, currentAsset) === null;
+  }
+
   function setBusy(busy) {
-    submitBtn.disabled = busy || !isAssetAvailable(currentAsset);
+    submitBtn.disabled = busy || !isAssetAvailable(currentAsset) || !isAddressValidForCurrentAsset();
     if (busy) {
       submitBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t("submit.busy"))}</span>`;
     } else {
@@ -902,6 +1018,14 @@
     });
   });
 
+  function updateAddressPlaceholder() {
+    if (!addressInput) return;
+    addressInput.placeholder =
+      currentAsset === "cwbtc"
+        ? t("form.addressPlaceholderCwbtc")
+        : t("form.addressPlaceholderCkb");
+  }
+
   function setAsset(asset, updateUrl) {
     currentAsset = asset;
     // 未开放的资产 Tab 保持可聚焦（aria-disabled=true），键盘用户仍能
@@ -915,6 +1039,9 @@
     panel.setAttribute("aria-labelledby", `tab-${asset}`);
     amountCkb.hidden = asset !== "ckb";
     amountCwbtc.hidden = asset !== "cwbtc";
+    clearError();
+    updateAddressPlaceholder();
+    updateAddressFeedback();
     setBusy(inflight);
     if (updateUrl) {
       // 更新查询参数时保留既有参数（如 ?lang=）与 #claim= 哈希，刷新恢复不丢申请 ID
@@ -1153,40 +1280,65 @@
       .replace(`#${data.id}`, `<span class="mono">#${data.id}</span>`);
     const canCollapse = isTerminal && recentItemsFromStorage().length > 0;
 
-    const assetLabel = data.asset === "ckb" ? "CKB" : "cWBTC";
+    const isCkb = data.asset === "ckb";
+    const assetLabel = isCkb ? "CKB" : "cWBTC";
+    const assetIconCls = isCkb ? "is-ckb" : "is-cwbtc";
+    const assetIconSvg = isCkb ? CKB_MINI_SVG : CWBTC_MINI_SVG;
+    const shortAddr = data.address ? truncateMiddle(String(data.address), 10, 8) : "—";
+    let hashHint = null;
+
     let html = `<div class="status-top"><h2>${headingHtml}</h2>` +
       `<div class="status-top-right">` +
       `<span class="state" data-state="${escapeHtml(hasStatus ? stateKey : "pending")}">${escapeHtml(label)}</span>` +
       (canCollapse
-        ? `<button type="button" class="status-close" id="close-status-btn" aria-label="${escapeHtml(t("claim.collapseAria"))}">${escapeHtml(t("claim.collapse"))}</button>`
+        ? `<button type="button" class="status-close" id="close-status-btn" title="${escapeHtml(t("claim.collapseAria"))}" aria-label="${escapeHtml(t("claim.collapseAria"))}">${CLOSE_ICON_SVG}</button>`
         : "") +
       `</div></div>`;
     html += renderSteps(stateKey, hasStatus, data.created_at);
-    html += `<dl>`;
-    html += `<dt class="dl-inline">${escapeHtml(t("claim.asset"))}</dt><dd class="dl-inline">${assetLabel}</dd>`;
-    html += `<dt class="dl-inline">${escapeHtml(t("claim.amount"))}</dt><dd class="dl-inline">${Number(data.amount).toLocaleString("en-US")} ${assetLabel}</dd>`;
-    html += `<dt class="dl-full-label">${escapeHtml(t("claim.address"))}</dt><dd class="mono dl-full-val">${escapeHtml(data.address)}</dd>`;
+    html += `<dl class="claim-meta-card">`;
+    html += `<div class="claim-meta-row">` +
+      `<dt>${escapeHtml(t("claim.amount"))}</dt>` +
+      `<dd class="claim-meta-amount"><span class="history-asset-icon ${assetIconCls}">${assetIconSvg}</span><strong>${Number(data.amount).toLocaleString("en-US")} ${assetLabel}</strong></dd>` +
+      `</div>`;
+    html += `<div class="claim-meta-row">` +
+      `<dt>${escapeHtml(t("claim.address"))}</dt>` +
+      `<dd class="claim-meta-value">` +
+      (data.address && data.address !== "—"
+        ? `<button type="button" class="inline-copy-btn" data-copy-value="${escapeHtml(data.address)}" data-tooltip="${escapeHtml(t("claim.copyAddrTooltip"))}" data-tooltip-default="${escapeHtml(t("claim.copyAddrTooltip"))}" aria-label="${escapeHtml(t("claim.copyAddrTooltip"))}: ${escapeHtml(data.address)}">` +
+          `<span class="inline-copy-text">${escapeHtml(shortAddr)}</span>` +
+          `<span class="inline-copy-icon" aria-hidden="true">${COPY_ICON_SVG}</span>` +
+          `</button>`
+        : `<span class="mono">—</span>`) +
+      `</dd></div>`;
     if (data.tx_hash && !rejected && data.status !== "failed") {
       const link = service.explorer
         ? `${service.explorer}/transaction/${encodeURIComponent(data.tx_hash)}`
         : null;
-      const hashHint = link
+      hashHint = link
         ? (data.status === "confirmed" ? t("claim.hashHintReal") : t("claim.hashHintBroadcast"))
         : service.mode === "mock"
           ? t("claim.hashHintMock")
           : t("claim.hashHintNoConfig");
-      html += `<dt class="dl-full-label">${escapeHtml(t("claim.txHash"))}</dt><dd class="dl-full-val"><div class="hash-row">` +
-        `<span class="mono">${escapeHtml(data.tx_hash)}</span>` +
-        `<div class="hash-actions">` +
-        `<button type="button" class="secondary" data-copy="${escapeHtml(data.tx_hash)}">${escapeHtml(t("claim.copy"))}</button>` +
-        (link ? `<a class="secondary" href="${escapeHtml(link)}" target="_blank" rel="noopener">${escapeHtml(t("claim.explorer"))}</a>` : "") +
-        `<span class="hint hash-hint">${escapeHtml(hashHint)}</span>` +
-        `</div></div></dd>`;
+      const shortHash = truncateMiddle(String(data.tx_hash), 10, 8);
+      html += `<div class="claim-meta-row">` +
+        `<dt>${escapeHtml(t("claim.txHash"))}</dt>` +
+        `<dd class="claim-meta-value">` +
+        `<button type="button" class="inline-copy-btn" data-copy-value="${escapeHtml(data.tx_hash)}" data-tooltip="${escapeHtml(t("claim.copyTooltip"))}" data-tooltip-default="${escapeHtml(t("claim.copyTooltip"))}" aria-label="${escapeHtml(t("claim.copyTooltip"))}: ${escapeHtml(data.tx_hash)}">` +
+        `<span class="inline-copy-text">${escapeHtml(shortHash)}</span>` +
+        `<span class="inline-copy-icon" aria-hidden="true">${COPY_ICON_SVG}</span>` +
+        `</button>` +
+        (link
+          ? `<a class="explorer-icon-link" href="${escapeHtml(link)}" target="_blank" rel="noopener" data-tooltip="${escapeHtml(t("claim.viewExplorer"))}" aria-label="${escapeHtml(t("claim.viewExplorer"))}">${EXTERNAL_LINK_ICON_SVG}</a>`
+          : `<span class="explorer-icon-link is-disabled" data-tooltip="${escapeHtml(hashHint)}" aria-disabled="true">${EXTERNAL_LINK_ICON_SVG}</span>`) +
+        `</dd></div>`;
     }
     if (rejected && data.rejection_reason) {
-      html += `<dt class="dl-full-label">${escapeHtml(t("claim.reason"))}</dt><dd class="reason dl-full-val">${escapeHtml(data.rejection_reason)}</dd>`;
+      html += `<div class="claim-meta-row claim-meta-row-reason"><dt>${escapeHtml(t("claim.reason"))}</dt><dd class="reason">${escapeHtml(data.rejection_reason)}</dd></div>`;
     }
     html += "</dl>";
+    if (hashHint) {
+      html += `<p class="hint hash-hint">${escapeHtml(hashHint)}</p>`;
+    }
 
     if (rejected || data.status === "failed") {
       html += `<div class="retry-action"><button type="button" class="secondary" id="retry-claim-btn">${escapeHtml(t("claim.retry"))}</button></div>`;
@@ -1219,32 +1371,9 @@
       }, 1000);
     }
 
-    const copyBtn = statusBox.querySelector("[data-copy]");
-    if (copyBtn) {
-      copyBtn.addEventListener("click", async () => {
-        const text = copyBtn.dataset.copy;
-        try {
-          await navigator.clipboard.writeText(text);
-          copyBtn.textContent = t("claim.copied");
-          copyBtn.classList.add("is-copied");
-        } catch {
-          // 剪贴板不可用时选中哈希全文，便于手动复制
-          copyBtn.textContent = t("claim.copyFailed");
-          const hashEl = statusBox.querySelector(".hash-row .mono");
-          if (hashEl) {
-            const range = document.createRange();
-            range.selectNodeContents(hashEl);
-            const sel = window.getSelection();
-            sel.removeAllRanges();
-            sel.addRange(range);
-          }
-        }
-        setTimeout(() => {
-          copyBtn.textContent = t("claim.copy");
-          copyBtn.classList.remove("is-copied");
-        }, 1500);
-      });
-    }
+    statusBox.querySelectorAll("[data-copy-value]").forEach((copyBtn) => {
+      copyBtn.addEventListener("click", () => handleInlineCopy(copyBtn));
+    });
 
     const retryBtn = statusBox.querySelector("#retry-claim-btn");
     if (retryBtn) {
@@ -1547,14 +1676,44 @@
 
   /* ---------- submit ---------- */
 
-  // 基本输入检查（服务端校验为准）：非空、Pudge 前缀、bech32 字符集。
-  function basicAddressCheck(address) {
+  // 基本输入检查（服务端校验为准）：非空、测试网前缀、bech32/bech32m 校验及 cWBTC 锁脚本检查。
+  function basicAddressCheck(address, asset) {
     if (!address) return "err.emptyAddress";
     if (address.length > 120) return "err.tooLongAddress";
     if (!/^ckt1[02-9ac-hj-np-z]+$/.test(address)) {
       return "err.invalidAddress";
     }
+    const parsed = parseTestnetAddress(address);
+    if (!parsed) return "err.invalidAddress";
+    if (asset === "cwbtc" && !parsed.isStandardSighash) {
+      return "err.cwbtcSecp256k1";
+    }
     return null;
+  }
+
+  function formatRateLimitDetail(raw) {
+    const cleaned = String(raw || "")
+      .replace(/^quota exceeded:\s*/i, "")
+      .replace(/\s*\(Beijing natural month\)\s*/i, "")
+      .trim();
+    if (!cleaned) return "";
+    const zhMap = {
+      "ckb monthly limit per address is 300,000 CKB": "每个地址每月最多领取 300,000 CKB。",
+      "ckb rolling 24h limit per IP is 600,000 CKB": "每个 IP 24 小时内最多领取 600,000 CKB。",
+      "cwbtc per-address cooldown is 10 minutes": "每个地址每 10 分钟限领 1 笔 cWBTC。",
+      "cwbtc per-IP cooldown is 60 seconds": "每个 IP 每 60 秒限领 1 笔 cWBTC。",
+      "cwbtc rolling 24h limit per address is 3 claims": "每个地址 24 小时内最多领取 3 笔 cWBTC。",
+      "cwbtc rolling 24h limit per IP is 30 claims": "每个 IP 24 小时内最多领取 30 笔 cWBTC。",
+      "cwbtc rolling 24h global limit is 200 claims": "全站 24 小时内最多领取 200 笔 cWBTC。",
+    };
+    if (currentLang === "zh" && zhMap[cleaned]) {
+      return zhMap[cleaned];
+    }
+    let formatted = cleaned
+      .replace(/^ckb\b/i, "CKB")
+      .replace(/^cwbtc\b/i, "cWBTC");
+    if (!/[.。!?]$/.test(formatted)) formatted += ".";
+    return formatted;
   }
 
   async function submit(retry) {
@@ -1566,7 +1725,7 @@
     }
     const snapshot = retry || currentParams();
     if (!retry) {
-      const problemKey = basicAddressCheck(snapshot.address);
+      const problemKey = basicAddressCheck(snapshot.address, snapshot.asset);
       if (problemKey) {
         showError(problemKey);
         addressInput.focus();
@@ -1593,21 +1752,21 @@
         body: JSON.stringify(snapshot),
       });
       if (!res.ok) {
-        let detail = `HTTP ${res.status}`;
+        let detail = "";
         try {
           const body = await res.json();
           if (body && body.detail) detail = body.detail;
           else if (body && body.error) detail = body.error;
-        } catch { /* 保留 HTTP 状态说明 */ }
+        } catch { /* ignore non-JSON body */ }
         if ([400, 409, 429].includes(res.status)) resolveSubmission();
-        if (res.status === 429) {
-          showError("err.rateLimit", { detail });
-        } else if (res.status === 409) {
+        if (res.status === 429 && detail) {
+          showError("err.rateLimit", { detail: formatRateLimitDetail(detail) });
+        } else if (res.status === 409 && detail) {
           showError("err.conflict", { detail });
-        } else if (res.status === 400) {
+        } else if (res.status === 400 && detail) {
           showError("err.badRequest", { detail });
         } else {
-          showError("err.serverError", { status: res.status });
+          showError("err.serverError");
         }
         return;
       }
@@ -1655,15 +1814,15 @@
   /* ---------- global claim history ---------- */
 
   const CKB_MINI_SVG =
-    '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" aria-hidden="true">' +
-    '<path d="M6.5 17.5V6.5l5.5 5.5V6.5h2.2v11l-5.5-5.5v5.5H6.5Z" fill="currentColor"/>' +
-    '<circle cx="17" cy="15.5" r="2" fill="currentColor"/>' +
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" aria-hidden="true">' +
+    '<path d="M4 4l7.3 7.3H8.1V20H4V4Zm16 16-7.3-7.3h3.2V4H20v16Z" fill="currentColor"/>' +
     "</svg>";
 
   const CWBTC_MINI_SVG =
-    '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" aria-hidden="true">' +
-    '<path d="M10.2 5.2v1.6m3.2-1.6v1.6m-3.2 10.4v1.6m3.2-1.6v1.6M8.2 7.2h5.1c1.6 0 2.7.9 2.7 2.2 0 1-.6 1.8-1.6 2.1 1.3.3 2.1 1.1 2.1 2.4 0 1.5-1.2 2.5-3 2.5H8.2V7.2Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
-    '<path d="M8.5 11.6h4.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>' +
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" aria-hidden="true">' +
+    '<path d="M17.8 6.8a8.2 8.2 0 1 0 0 10.4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>' +
+    '<circle cx="18.6" cy="12" r="1.5" fill="currentColor"/>' +
+    '<path d="M11 6.7V8m0 8v1.3M9.2 8h3.4c1.2 0 2 .7 2 1.8 0 .8-.5 1.4-1.3 1.7 1 .2 1.6.9 1.6 1.9 0 1.2-.9 2-2.3 2H9.2V8Zm0 3.7h3.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>' +
     "</svg>";
 
   function truncateMiddle(str, head, tail) {
@@ -1736,14 +1895,14 @@
     if (item.tx_hash) {
       const shortHash = truncateMiddle(item.tx_hash, 8, 6);
       const canLink = Boolean(service.explorer) && !rejected && item.status !== "failed";
+      txHtml =
+        `<button type="button" class="inline-copy-btn history-copy-btn history-tx-btn" data-copy-value="${escapeHtml(item.tx_hash)}" data-tooltip="${escapeHtml(t("claim.copyTooltip"))}" data-tooltip-default="${escapeHtml(t("claim.copyTooltip"))}" aria-label="${escapeHtml(t("claim.copyTooltip"))}: ${escapeHtml(item.tx_hash)}">` +
+        `<span class="inline-copy-text">${escapeHtml(shortHash)}</span>` +
+        `<span class="inline-copy-icon" aria-hidden="true">${COPY_ICON_SVG}</span>` +
+        `</button>`;
       if (canLink) {
         const href = `${service.explorer}/transaction/${encodeURIComponent(item.tx_hash)}`;
-        txHtml = `<a class="history-tx-link" href="${escapeHtml(href)}" target="_blank" rel="noopener" title="${escapeHtml(item.tx_hash)}">${escapeHtml(shortHash)}<span aria-hidden="true">↗</span></a>`;
-      } else if (service.mode === "mock") {
-        const mockTitle = `${t("claim.hashHintMock")} (${item.tx_hash})`;
-        txHtml = `<span class="history-tx-mock" data-mock-tx="true" title="${escapeHtml(mockTitle)}">${escapeHtml(shortHash)}</span>`;
-      } else {
-        txHtml = `<span class="history-tx-plain" title="${escapeHtml(item.tx_hash)}">${escapeHtml(shortHash)}</span>`;
+        txHtml += `<a class="explorer-icon-link" href="${escapeHtml(href)}" target="_blank" rel="noopener" data-tooltip="${escapeHtml(t("claim.viewExplorer"))}" aria-label="${escapeHtml(t("claim.viewExplorer"))}">${EXTERNAL_LINK_ICON_SVG}</a>`;
       }
     }
 
@@ -1754,7 +1913,10 @@
       `<span>${escapeHtml(amountStr)}</span>` +
       `</span></div>` +
       `<div class="history-cell history-cell-address">` +
-      `<button type="button" class="history-address-btn" data-copy-address="${escapeHtml(fullAddr)}" title="${escapeHtml(fullAddr)}" aria-label="${escapeHtml(t("history.copyAddr"))}: ${escapeHtml(fullAddr)}">${escapeHtml(shortAddr)}</button>` +
+      `<button type="button" class="inline-copy-btn history-copy-btn history-address-btn" data-copy-value="${escapeHtml(fullAddr)}" data-copy-address="${escapeHtml(fullAddr)}" data-tooltip="${escapeHtml(t("claim.copyAddrTooltip"))}" data-tooltip-default="${escapeHtml(t("claim.copyAddrTooltip"))}" aria-label="${escapeHtml(t("claim.copyAddrTooltip"))}: ${escapeHtml(fullAddr)}">` +
+      `<span class="inline-copy-text">${escapeHtml(shortAddr)}</span>` +
+      `<span class="inline-copy-icon" aria-hidden="true">${COPY_ICON_SVG}</span>` +
+      `</button>` +
       `</div>` +
       `<div class="history-cell history-cell-status">` +
       `<span class="history-status" data-state="${escapeHtml(stateKey)}">${escapeHtml(statusText)}</span>` +
@@ -1903,26 +2065,35 @@
     historyMoreBtn.addEventListener("click", () => loadHistoryMore());
   }
 
-  if (historyList) {
-    historyList.addEventListener("click", async (e) => {
-      const btn = e.target.closest("[data-copy-address]");
-      if (!btn) return;
-      const fullAddr = btn.dataset.copyAddress;
-      if (!fullAddr) return;
-      const origText = btn.textContent;
-      try {
-        await navigator.clipboard.writeText(fullAddr);
-        btn.textContent = t("history.copiedAddr");
-        btn.classList.add("is-copied");
-        setTimeout(() => {
-          if (document.contains(btn)) {
-            btn.textContent = origText;
-            btn.classList.remove("is-copied");
-          }
-        }, 1400);
-      } catch {
-        /* 剪贴板不可用时静默忽略 */
+  async function handleInlineCopy(btn) {
+    const val = btn.dataset.copyValue;
+    if (!val) return;
+    const iconEl = btn.querySelector(".inline-copy-icon");
+    const defaultTooltip = btn.dataset.tooltipDefault || t("claim.copyTooltip");
+    if (btn._copyTimer) clearTimeout(btn._copyTimer);
+    try {
+      await navigator.clipboard.writeText(val);
+      if (iconEl) iconEl.innerHTML = CHECK_ICON_SVG;
+      btn.dataset.tooltip = t("claim.copiedTooltip");
+      btn.classList.add("is-copied");
+    } catch {
+      btn.dataset.tooltip = t("claim.copyFailed");
+    }
+    btn._copyTimer = setTimeout(() => {
+      if (document.contains(btn)) {
+        if (iconEl) iconEl.innerHTML = COPY_ICON_SVG;
+        btn.dataset.tooltip = defaultTooltip;
+        btn.classList.remove("is-copied");
       }
+      btn._copyTimer = null;
+    }, 1600);
+  }
+
+  if (historyList) {
+    historyList.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-copy-value]");
+      if (!btn) return;
+      handleInlineCopy(btn);
     });
   }
 
@@ -1943,6 +2114,7 @@
   if (deepLinked) {
     setAsset(queryAsset, false);
   } else {
+    updateAddressPlaceholder();
     setBusy(false);
   }
 
@@ -2086,4 +2258,9 @@
     }
     startPolling(id, mode);
   });
+
+  if (window.matchMedia("(pointer: fine)").matches &&
+      (document.activeElement === document.body || !document.activeElement)) {
+    addressInput.focus();
+  }
 })();

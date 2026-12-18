@@ -33,25 +33,23 @@ function findChromium() {
   const browser = await chromium.launch({ executablePath: findChromium() });
   const page = await browser.newPage();
   await page.goto(`${BASE}/#claim=${CLAIM_ID}`, { waitUntil: "domcontentloaded" });
-  const state = page.locator(".state");
+  const status = page.locator("#status");
+  const state = status.locator('.state[data-state="confirmed"]');
   await state.waitFor({ state: "visible", timeout: 15000 });
-  await page.waitForTimeout(500);
-
   const label = (await state.innerText()).trim();
-  const link = page.locator('a[href*="/transaction/"]');
-  const href = (await link.getAttribute("href")) || "";
-  const txShown = (await page.locator(".hash-row .mono").innerText()).trim();
-  const modePill = (await page.locator("#mode-pill").innerText()).trim();
+  const href = await status.locator("a.explorer-icon-link").getAttribute("href");
+  const hashButton = status.locator('[data-copy-value^="0x"]');
+  const txShown = await hashButton.locator(".inline-copy-text").innerText();
+  const fullHash = await hashButton.getAttribute("data-copy-value");
+  const modePill = await page.locator("#mode-pill .mode-label").innerText();
   const tagline = (await page.locator(".tagline").innerText()).trim();
-  const rows = await page.locator("#status dl").innerText();
+  const amount = await status.locator(".claim-meta-amount strong").innerText();
 
   const okLabel = label === "已上链";
   const okLink = href === `https://testnet.explorer.nervos.org/transaction/${TX_HASH}`;
-  const okHash = txShown === TX_HASH;
-  const okModePill = modePill.includes("Pudge Testnet");
-  const okAsset = ASSET === "cwbtc"
-    ? rows.includes("cWBTC") && rows.includes(EXPECTED_AMOUNT)
-    : rows.includes("CKB");
+  const okHash = fullHash === TX_HASH && txShown === TX_HASH.slice(0, 10) + "…" + TX_HASH.slice(-8);
+  const okModePill = modePill === "CKB 测试网";
+  const okAsset = amount === EXPECTED_AMOUNT && amount.endsWith(ASSET === "cwbtc" ? " cWBTC" : " CKB");
   const okTagline = serviceHasDualAssets(tagline);
 
   await page.screenshot({ path: SHOT, fullPage: true });
