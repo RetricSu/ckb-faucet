@@ -8,7 +8,7 @@ CKB Pudge 测试网水龙头，支持原生 CKB 和 cWBTC。一个 Rust/Axum 服
 
 ## 1. 从 GHCR 部署和运维
 
-Compose 默认使用 `ghcr.io/retricsu/ckb-faucet:v0.1.5`。部署机需要 Docker Engine / Docker Desktop、Compose v2、该镜像的拉取权限、Pudge RPC / 索引器，以及对应资产的热钱包。部署时使用已发布的版本标签或 digest。私有包先用有读取权限的账号登录 GHCR，生产部署可用发布工作流记录的 digest 固定镜像版本。具体权限和 digest 获取流程见 [GHCR 发布与接入指南](docs/pudge-release-ghcr.md)。
+Compose 默认使用 `ghcr.io/retricsu/ckb-faucet:v0.1.6`。部署机需要 Docker Engine / Docker Desktop、Compose v2、该镜像的拉取权限、Pudge RPC / 索引器，以及对应资产的热钱包。部署时使用已发布的版本标签或 digest。私有包先用有读取权限的账号登录 GHCR，生产部署可用发布工作流记录的 digest 固定镜像版本。具体权限和 digest 获取流程见 [GHCR 发布与接入指南](docs/pudge-release-ghcr.md)。
 
 在仓库根目录执行以下命令。已有 `faucet/.env` 时直接沿用并检查其中的配置。
 

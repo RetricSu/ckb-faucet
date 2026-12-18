@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Promote an already-verified immutable GHCR image index digest to
-# the official v0.1.5 release tag (and sha-<short> tag).
+# the official v0.1.6 release tag (and sha-<short> tag).
 #
 # Refuses to write any official tag unless:
 #   * --stage-evidence exists and matches the fresh stage re-verification
@@ -13,7 +13,7 @@
 set -euo pipefail
 
 IMAGE=""
-TAG="v0.1.5"
+TAG="v0.1.6"
 DIGEST=""
 REVISION=""
 SOURCE=""
@@ -53,7 +53,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 IMAGE="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
-[ "$TAG" = "v0.1.5" ] || fail "only canonical v0.1.5 may be promoted"
+[ "$TAG" = "v0.1.6" ] || fail "only canonical v0.1.6 may be promoted"
 [ -n "$IMAGE" ] && [ -n "$DIGEST" ] && [ -n "$REVISION" ] && [ -n "$SOURCE" ] && [ -n "$STAGE_EVIDENCE" ] && [ -n "$EVIDENCE_OUT" ] \
   || { usage >&2; fail "missing required arguments"; }
 if [ -z "$SHORT_SHA" ]; then SHORT_SHA="$(printf '%s' "$REVISION" | cut -c1-7)"; fi
