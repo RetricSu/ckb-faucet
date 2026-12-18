@@ -83,6 +83,7 @@
       "addr.tooLong": "地址过长，请检查是否粘贴了多余内容",
       "addr.notTestnet": "这不是测试网地址（应以 ckt1 开头）",
       "addr.invalidChars": "地址包含无效字符，请使用小写 bech32/bech32m 地址",
+      "addr.incomplete": "地址不完整，请输入完整的测试网地址",
       "addr.invalidFormat": "测试网地址格式或校验和无效",
       "addr.cwbtcSecp256k1": "cWBTC 仅支持标准 secp256k1 锁地址",
       "rail.aria": "申请进度与结果",
@@ -220,6 +221,7 @@
       "addr.tooLong": "Address is too long. Check for extra pasted text.",
       "addr.notTestnet": "Not a Testnet address (must start with ckt1)",
       "addr.invalidChars": "Invalid characters. Use a lowercase bech32/bech32m address.",
+      "addr.incomplete": "Address is incomplete. Enter the full Testnet address.",
       "addr.invalidFormat": "Invalid Testnet address format or checksum",
       "addr.cwbtcSecp256k1": "cWBTC requires a standard secp256k1 lock address",
       "rail.aria": "Claim progress and status",
@@ -936,7 +938,7 @@
       addressInput.setAttribute("aria-invalid", "true");
       return;
     }
-    if (!/^ckt1[02-9ac-hj-np-z]+$/.test(val)) {
+    if (!/^ckt1[02-9ac-hj-np-z]*$/.test(val)) {
       addressFeedback.textContent = t("addr.invalidChars");
       addressFeedback.className = "field-feedback is-invalid";
       addressFeedback.hidden = false;
@@ -944,9 +946,12 @@
       return;
     }
     if (val.length < 40) {
-      addressFeedback.hidden = true;
-      addressFeedback.textContent = "";
-      addressInput.removeAttribute("aria-invalid");
+      const editing = document.activeElement === addressInput;
+      addressFeedback.hidden = editing;
+      addressFeedback.textContent = editing ? "" : t("addr.incomplete");
+      addressFeedback.classList.toggle("is-invalid", !editing);
+      if (editing) addressInput.removeAttribute("aria-invalid");
+      else addressInput.setAttribute("aria-invalid", "true");
       return;
     }
     const parsed = parseTestnetAddress(val);
@@ -974,6 +979,7 @@
     updateAddressFeedback();
     clearError();
   });
+  addressInput.addEventListener("blur", updateAddressFeedback);
 
   /* ---------- tabs & dynamic CTA ---------- */
 
@@ -1084,7 +1090,8 @@
 
   function showError(key, vars) {
     lastError = { key, vars };
-    const message = t(key, vars);
+    const messageVars = key === "err.rateLimit" ? { detail: formatRateLimitDetail(vars.detail) } : vars;
+    const message = t(key, messageVars);
     errorBox.innerHTML = `${ERROR_SVG}<span>${escapeHtml(message)}</span>`;
     errorBox.hidden = false;
   }
@@ -1760,7 +1767,7 @@
         } catch { /* ignore non-JSON body */ }
         if ([400, 409, 429].includes(res.status)) resolveSubmission();
         if (res.status === 429 && detail) {
-          showError("err.rateLimit", { detail: formatRateLimitDetail(detail) });
+          showError("err.rateLimit", { detail });
         } else if (res.status === 409 && detail) {
           showError("err.conflict", { detail });
         } else if (res.status === 400 && detail) {

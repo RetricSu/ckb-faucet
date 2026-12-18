@@ -93,7 +93,7 @@ fn sanitize_log_field(input: &str, max_chars: usize) -> String {
 }
 
 fn is_low_noise_path(path: &str) -> bool {
-    matches!(path, "/healthz" | "/app.css" | "/app.js" | "/favicon.ico")
+    matches!(path, "/healthz" | "/app.css" | "/app.js" | "/favicon.ico") || path.starts_with("/assets/")
 }
 
 async fn log_http_request(hops: u8, req: Request, next: Next) -> Response {
