@@ -10,6 +10,7 @@
   "use strict";
 
   const POLL_MS = 1500;
+  const CONTACT_GITHUB_URL = "https://github.com/RetricSu/ckb-faucet/issues";
   const HISTORY_PAGE_SIZE = 20;
   const HISTORY_REFRESH_MS = 20000;
   const ARCHIVE_AFTER_SEC = 600; // 已完结申请超过 10 分钟后下次访问自动归档到顶部记录
@@ -136,6 +137,8 @@
       "err.invalidAddress": "地址格式不正确：需要测试网地址（以 ckt1 开头的小写 bech32/bech32m）。",
       "err.cwbtcSecp256k1": "cWBTC 仅支持标准 secp256k1 锁地址。",
       "err.rateLimit": "{detail}",
+      "err.rateLimitContact": "因项目测试需要更多 CKB 或更高额度？可联系维护团队申请：",
+      "err.rateLimitGithub": "提交 GitHub Issue ↗",
       "err.conflict": "申请与之前记录冲突：{detail}。修改地址或数量后可重新提交。",
       "err.badRequest": "请求无效：{detail}。",
       "err.serverError": "服务暂时不可用，请稍后再试。",
@@ -170,6 +173,8 @@
       "faq.a4": 'cWBTC 是 CKB 测试网上的 xUDT 跨链 BTC 测试资产，可用于 Fiber 支付通道等场景。领取需使用标准 secp256k1 测试网地址（<code>ckt1…</code>），可通过 Fiber 节点、<code>ckb-cli</code> 或 Neuron 钱包生成（暂不支持 JoyID 与 Omnilock 地址）。详情可查阅 <a href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC 使用指南 ↗</a>。',
       "faq.q5": "刷新页面后申请进度会丢失吗？",
       "faq.a5": "不会。当前浏览器会自动记住最近的申请记录，刷新或重新打开页面后可继续查看确认进度与交易哈希。",
+      "faq.q6": "项目测试需要更多额度怎么办？",
+      "faq.a6": '若每月 300,000 CKB 或 IP 限额无法满足项目测试需求，请通过 <a href="https://github.com/RetricSu/ckb-faucet/issues" target="_blank" rel="noopener">GitHub Issue ↗</a> 联系维护团队，并附上收款地址与项目用途。',
       "footer.disclaimer": "测试网资产无真实价值 · 仅供开发测试使用",
       "footer.healthPrefix": "服务状态",
       "footer.healthOk": "正常",
@@ -274,6 +279,8 @@
       "err.invalidAddress": "Invalid address format: expected a Testnet address (lowercase bech32/bech32m starting with ckt1).",
       "err.cwbtcSecp256k1": "cWBTC requires a standard secp256k1 lock address.",
       "err.rateLimit": "{detail}",
+      "err.rateLimitContact": "Need more CKB or a higher quota for your project? Contact the maintainers:",
+      "err.rateLimitGithub": "Open a GitHub Issue ↗",
       "err.conflict": "Request conflicts with an existing claim: {detail}. Change address or amount to retry.",
       "err.badRequest": "Invalid request: {detail}.",
       "err.serverError": "Service temporarily unavailable. Please try again later.",
@@ -308,6 +315,8 @@
       "faq.a4": 'cWBTC is an xUDT bridged BTC test asset on CKB Testnet, used for Fiber payment channels and testing. Because it requires a standard secp256k1 Testnet address (<code>ckt1…</code>), you can generate one using a Fiber node, <code>ckb-cli</code>, or Neuron Wallet (JoyID and Omnilock addresses are not supported). See the <a href="https://www.fiber.world/docs/build/cwbtc-payment" target="_blank" rel="noopener">Fiber cWBTC Guide ↗</a>.',
       "faq.q5": "Will I lose my claim status if I refresh the page?",
       "faq.a5": "No. This browser remembers your recent claims automatically, so you can refresh or return later to check confirmation progress and the transaction hash.",
+      "faq.q6": "Need more quota for my project?",
+      "faq.a6": 'If the 300,000 CKB monthly address limit or IP quota is not enough for your project, open a <a href="https://github.com/RetricSu/ckb-faucet/issues" target="_blank" rel="noopener">GitHub Issue ↗</a> for the maintainers with your address and use case.',
       "footer.disclaimer": "Testnet assets have no real value · For development & testing only",
       "footer.healthPrefix": "Service",
       "footer.healthOk": "Operational",
@@ -1091,8 +1100,15 @@
   function showError(key, vars) {
     lastError = { key, vars };
     const messageVars = key === "err.rateLimit" ? { detail: formatRateLimitDetail(vars.detail) } : vars;
-    const message = t(key, messageVars);
-    errorBox.innerHTML = `${ERROR_SVG}<span>${escapeHtml(message)}</span>`;
+    const message = escapeHtml(t(key, messageVars));
+    let body = `<span>${message}</span>`;
+    if (key === "err.rateLimit") {
+      body += `<span class="error-contact">` +
+        `<span>${escapeHtml(t("err.rateLimitContact"))}</span>` +
+        `<a href="${CONTACT_GITHUB_URL}" target="_blank" rel="noopener">${escapeHtml(t("err.rateLimitGithub"))}</a>` +
+        `</span>`;
+    }
+    errorBox.innerHTML = `${ERROR_SVG}<div class="error-body">${body}</div>`;
     errorBox.hidden = false;
   }
 

@@ -891,6 +891,34 @@ fieldset.field {
   margin-top: 0;
 }
 
+.error-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.error-contact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  color: var(--text-2);
+}
+
+.error-contact a {
+  color: var(--text);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: var(--border-strong);
+}
+
+.error-contact a:hover {
+  color: var(--danger);
+  text-decoration-color: currentColor;
+}
+
 /* ---- buttons ---- */
 
 .submit-block {

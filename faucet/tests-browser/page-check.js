@@ -1,7 +1,7 @@
 /* 领取页浏览器验证 — 基础行为套件
  *
  * 覆盖：页面加载、默认 CKB Tab、?asset=cwbtc 深链、双资产金额展示、客户端
- * 基本检查、CKB 提交到 mock confirmed、模拟哈希可复制且无链上链接、429 展示、
+ * 基本检查、CKB 提交到 mock confirmed、模拟哈希可复制且无链上链接、429 展示及 Issue 联系方式链接、
  * 桌面双栏工作台与空闲态切换、四段进度完成、1024px/1023px 临界断点、
  * Tab 键盘操作（方向键 / End / Home、焦点与 aria-selected 一致）、切换保留地址、
  * URL 更新、刷新经 hash 恢复、同参数再次领取生成新申请、
@@ -205,10 +205,22 @@ async function checkCopy(page, button, expected, name) {
   await page.waitForSelector("#error:not([hidden])");
   const errText = await page.locator("#error").textContent();
   ok("429 quota message shown", (await cooldown).status() === 429 && errText.includes("每 10 分钟限领 1 笔 cWBTC"), errText.slice(0, 60));
+  const githubLink = page.locator('#error a[href="https://github.com/RetricSu/ckb-faucet/issues"]');
+  ok("429 shows GitHub issue contact link",
+    errText.includes("联系维护团队") && (await page.locator("#error a").count()) === 1
+      && (await githubLink.count()) === 1
+      && (await githubLink.getAttribute("target")) === "_blank"
+      && (await githubLink.getAttribute("rel")) === "noopener");
   await page.locator('[data-lang="en"]:visible').click();
-  ok("visible 429 switches to English", (await page.locator("#error").textContent()).includes("cWBTC per-address cooldown is 10 minutes."));
+  ok("visible 429 switches to English",
+    (await page.locator("#error").textContent()).includes("cWBTC per-address cooldown is 10 minutes.")
+      && (await page.locator("#error").textContent()).includes("Contact the maintainers")
+      && (await githubLink.isVisible()));
   await page.locator('[data-lang="zh"]:visible').click();
-  ok("visible 429 switches back to Chinese", (await page.locator("#error").textContent()).includes("每 10 分钟限领 1 笔 cWBTC"));
+  ok("visible 429 switches back to Chinese",
+    (await page.locator("#error").textContent()).includes("每 10 分钟限领 1 笔 cWBTC")
+      && (await page.locator("#error").textContent()).includes("联系维护团队")
+      && (await githubLink.isVisible()));
 
   // 7. 键盘操作 Tab：方向键 / End / Home 切换，焦点、aria-selected 与 roving tabindex
   // 一致，地址输入保留，URL 同步更新

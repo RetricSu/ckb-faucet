@@ -139,7 +139,7 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 | `GET /healthz` | 进程在线探针：固定 `200 {"status":"ok"}`，不访问数据库或节点 |
 
 - **幂等与冲突**：`request_id` 全局唯一；相同 `request_id` + 相同规范化参数返回原记录（`deduped:true`，不重复占额度）；参数不同返回 `409 request_conflict`。收款身份为规范化 lock script（legacy 短地址与 CKB2021 全地址共享额度）。
-- **错误码**：`400 invalid_request`、`409 request_conflict`、`429 quota_exceeded`、`503 asset_unavailable`、`404 not_found`。公共响应不返回 `source_ip`。
+- **错误码**：`400 invalid_request`、`409 request_conflict`、`429 quota_exceeded`、`503 asset_unavailable`、`404 not_found`。公共响应不返回 `source_ip`。返回 `429` 时页面错误提示下方会附带 GitHub Issue 链接，便于项目方联系维护团队申请更高测试额度。
 
 **默认额度**（[架构 §3](../docs/architecture.md)，接单即占额度，幂等重试不重复占用）：
 

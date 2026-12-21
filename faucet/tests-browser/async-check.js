@@ -364,7 +364,7 @@ const readStore = (page) =>
     const retry = page.locator("#retry-submission");
     const messages = {
       503: "服务暂时不可用，请稍后再试。",
-      429: "test rejection.",
+      429: "test rejection.因项目测试需要更多 CKB 或更高额度？可联系维护团队申请：提交 GitHub Issue ↗",
       400: "请求无效：test rejection。",
       409: "申请与之前记录冲突：test rejection。修改地址或数量后可重新提交。",
     };
