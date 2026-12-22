@@ -16,3 +16,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+
+  faucet-ops:
+    image: ${FAUCET_LOCAL_OPS_IMAGE:-faucet-ops:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.ops

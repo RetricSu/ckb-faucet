@@ -38,10 +38,11 @@ RUN mkdir src \
     && rm -r src
 
 COPY src ./src
+COPY examples/inventory_snapshot.rs ./examples/inventory_snapshot.rs
 
-# Build ONLY the ops binary and assert it starts; the service binary is not
+# Build the CLI and its read-only preflight helper. The service is not
 # shipped in this image.
-RUN cargo build --release --locked --bin faucet-ops \
+RUN cargo build --release --locked --bin faucet-ops --example inventory_snapshot \
     && cp /build/target/release/faucet-ops /usr/local/bin/faucet-ops \
     && /usr/local/bin/faucet-ops --help | grep -qi 'split UTXOs'
 
@@ -51,11 +52,13 @@ FROM ${RUNTIME_IMAGE} AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /build/target/release/examples/inventory_snapshot /usr/local/bin/inventory_snapshot
 COPY --from=builder /usr/local/bin/faucet-ops /usr/local/bin/faucet-ops
 # Runtime smoke: the binary must start and print its own help.
 RUN /usr/local/bin/faucet-ops --help | grep -qi 'split UTXOs'
 # Pre-create a writable evidence mount point owned by the runtime user.
 RUN mkdir -p /evidence && chown 10001:10001 /evidence
+ENV FAUCET_OPS_EVIDENCE_DIR=/evidence
 VOLUME ["/evidence"]
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/faucet-ops"]

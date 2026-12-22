@@ -25,7 +25,7 @@ GHCR 镜像提供真实 Pudge 领取页面、申请 API 和批量发送器。本
 | `FAUCET_CKB_SECRET_FILE` | **必填** | 原生 CKB 热钱包 JSON 的宿主绝对路径，权限 `0600` |
 | `FAUCET_CWBTC_SECRET_FILE` | 双资产**必填**（CKB-only 不需要） | 专用 cWBTC 热钱包 JSON 的宿主绝对路径，权限 `0600`，推导 lock 必须与 CKB 不同 |
 | `COMPOSE_FILE` | 否 | `.env.example` 默认 `compose.yaml:compose.dual-asset.yaml`；仅 CKB 时改为 `compose.yaml` 或直接在 CLI 传 `-f compose.yaml` |
-| `FAUCET_IMAGE` | 否 | 默认 `ghcr.io/retricsu/ckb-faucet:v0.1.6`；生产切流建议钉死为 `ghcr.io/retricsu/ckb-faucet@sha256:<digest>` |
+| `FAUCET_IMAGE` | 否 | 默认 `ghcr.io/retricsu/ckb-faucet:v0.1.7`；生产切流建议钉死为 `ghcr.io/retricsu/ckb-faucet@sha256:<digest>` |
 | `FAUCET_REAL_CWBTC` | 否 | 基础 `compose.yaml` 默认 `false`，双资产 overlay 默认 `true` |
 | `FAUCET_NO_SENDER` | 否（默认 `false`） | `true` 切换为真实只接单/停发模式 |
 | `FAUCET_PUDGE_RPC` / `FAUCET_PUDGE_INDEXER` | 否 | 默认 `https://testnet.ckb.dev` 与 `/indexer`；启动与每次广播前均校验 `chain=ckb_testnet` 与钉死创世哈希 |
@@ -103,6 +103,7 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 
 ## 6. 健康检查、验证与运维入口
 
+- 在已配置的部署目录执行 `docker compose run --rm faucet-ops cells --secrets /run/secrets/ckb-hot.json` 只读盘点。拆分、回收和重播前请先阅读 [faucet-ops 维护步骤](../docs/faucet-ops-cli.md)。
 - **健康检查**：`GET /healthz` 仅返回固定 `200 {"status":"ok"}`（liveness），不查 SQLite/钱包/节点、不触发发放、不暴露库存。`/api/config` 返回 `mode`（`pudge-real`）、`network`（`ckb_testnet`）、`assets`（`["ckb","cwbtc"]` 或 `["ckb"]`）与 `explorer`。**当前未实现 readiness 探针**：进程 healthy 不代表热钱包有余额或节点同步完成，可发状态请结合日志、浏览器状态轨与库存盘点判断。
 - **只读库存盘点与人工补仓**：值班直接执行步骤见 [双资产人工补仓值班 Runbook](../docs/dual-asset-replenishment-runbook.md)；字段与选币口径见 [库存盘点与人工补仓操作稿](../docs/inventory-and-manual-replenishment.md)。只读 CLI（不建库、不迁移、不写库，默认仅允许 loopback RPC）：
 

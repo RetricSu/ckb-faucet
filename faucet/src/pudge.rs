@@ -170,11 +170,9 @@ impl PudgeSecrets {
         &self.lock
     }
 
-    /// Signing access for the `faucet-ops` maintenance CLI (split / sweep).
-    /// Never log or serialize the returned key; the CLI only uses it in-memory
-    /// to sign transactions built from this wallet's own cells.
-    pub fn signing_key(&self) -> &SecretKey {
-        &self.key
+    /// Sign a transaction whose inputs all belong to this wallet.
+    pub fn sign(&self, tx: TransactionView) -> Result<TransactionView, PudgeError> {
+        sign_tx(tx, &self.key)
     }
 }
 
@@ -310,7 +308,7 @@ fn provisional_fee() -> u64 {
 /// empty; the recovered signature goes into the first input's witness and
 /// the other group witnesses stay empty.
 #[allow(deprecated)] // from_digest API churn; the verify tool signs the same way
-pub fn sign_tx(tx: TransactionView, key: &SecretKey) -> Result<TransactionView, PudgeError> {
+fn sign_tx(tx: TransactionView, key: &SecretKey) -> Result<TransactionView, PudgeError> {
     let input_count = tx.inputs().len();
     if input_count == 0 {
         return Err(PudgeError::Internal("cannot sign a tx with no inputs".into()));
@@ -716,7 +714,7 @@ pub(crate) fn select_fundable_run(
     None
 }
 
-pub fn estimate_cycles(client: &CkbRpcClient, tx: &TransactionView) -> Result<u64, PudgeError> {
+pub(crate) fn estimate_cycles(client: &CkbRpcClient, tx: &TransactionView) -> Result<u64, PudgeError> {
     let json_tx: json::Transaction = tx.data().into();
     let res = client
         .estimate_cycles(json_tx)

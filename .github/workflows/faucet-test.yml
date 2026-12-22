@@ -64,6 +64,25 @@ jobs:
             exit 1
           fi
 
+  ops-image:
+    name: Maintenance image (amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: faucet
+          file: faucet/Dockerfile.ops
+          platforms: linux/amd64
+          load: true
+          tags: faucet-ops-check:local
+          cache-from: type=gha,scope=faucet-ops-amd64
+          cache-to: type=gha,mode=max,scope=faucet-ops-amd64,ignore-error=true
+      - run: bash faucet/scripts/verify-ops-image.sh faucet-ops-check:local
+
   release-image-dry-run:
     name: Release image digest dry run
     if: github.event_name == 'pull_request'

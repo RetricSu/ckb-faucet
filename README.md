@@ -8,7 +8,7 @@ CKB Pudge 测试网水龙头，支持原生 CKB 和 cWBTC。一个 Rust/Axum 服
 
 ## 1. 从 GHCR 部署和运维
 
-Compose 默认使用 `ghcr.io/retricsu/ckb-faucet:v0.1.6`。部署机需要 Docker Engine / Docker Desktop、Compose v2、该镜像的拉取权限、Pudge RPC / 索引器，以及对应资产的热钱包。部署时使用已发布的版本标签或 digest。私有包先用有读取权限的账号登录 GHCR，生产部署可用发布工作流记录的 digest 固定镜像版本。具体权限和 digest 获取流程见 [GHCR 发布与接入指南](docs/pudge-release-ghcr.md)。
+Compose 默认使用 `ghcr.io/retricsu/ckb-faucet:v0.1.7`。部署机需要 Docker Engine / Docker Desktop、Compose v2、该镜像的拉取权限、Pudge RPC / 索引器，以及对应资产的热钱包。部署时使用已发布的版本标签或 digest。私有包先用有读取权限的账号登录 GHCR，生产部署可用发布工作流记录的 digest 固定镜像版本。具体权限和 digest 获取流程见 [GHCR 发布与接入指南](docs/pudge-release-ghcr.md)。
 
 在仓库根目录执行以下命令。已有 `faucet/.env` 时直接沿用并检查其中的配置。
 
@@ -29,6 +29,7 @@ docker compose logs --tail=50 faucet
 ```
 
 - `.env.example` 默认双资产并启用真实发放。仅 CKB 时设置 `COMPOSE_FILE=compose.yaml` 并保持 `FAUCET_REAL_CWBTC` 未设置或为 `false`，只填写 CKB 密钥路径。只接单时设置 `FAUCET_NO_SENDER=true`。
+- 拆分 UTXO、回收测试币和跟踪交易请使用独立的 [faucet-ops 运维镜像](docs/faucet-ops-cli.md)。
 - 密钥格式、容器用户权限、持久卷、停发与故障处理见 [GHCR 运维手册](faucet/README.md)。发版、升级与回滚见 [GHCR 发布与接入指南](docs/pudge-release-ghcr.md)，库存盘点和人工补仓见[值班 Runbook](docs/dual-asset-replenishment-runbook.md)。
 
 ## 2. 本地开发（原生启动）

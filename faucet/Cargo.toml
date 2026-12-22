@@ -1,6 +1,6 @@
 [package]
 name = "faucet"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 # Keep `cargo run --manifest-path faucet/Cargo.toml -- --help` working now that
 # a second binary (faucet-ops) exists in this package.
@@ -53,7 +53,7 @@ async-trait = "0.1"
 secp256k1 = { version = "0.30", features = ["rand", "recovery"] }
 # Maintenance CLI (`faucet-ops` bin): argument parsing only; the library and
 # the service binary do not use clap.
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 # faucet-ops: flock(2) advisory locks (via libc) for the pending occupancy
 # registry; kernel-released on process death instead of stale lock files.

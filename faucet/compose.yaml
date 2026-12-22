@@ -32,7 +32,7 @@ name: ${FAUCET_COMPOSE_PROJECT:-pudge-faucet}
 
 services:
   faucet:
-    image: ${FAUCET_IMAGE:-ghcr.io/retricsu/ckb-faucet:v0.1.6}
+    image: ${FAUCET_IMAGE:-ghcr.io/retricsu/ckb-faucet:v0.1.7}
     user: "${FAUCET_RUN_USER:-10001:10001}"
     ports:
       # Loopback-only by default; terminate TLS / auth at your ingress.
@@ -77,6 +77,27 @@ services:
     cap_drop:
       - ALL
 
+  faucet-ops:
+    profiles: ["ops"]
+    image: ${FAUCET_OPS_IMAGE:-ghcr.io/retricsu/ckb-faucet-ops:v0.1.7}
+    user: "${FAUCET_RUN_USER:-10001:10001}"
+    environment:
+      FAUCET_PUDGE_RPC: "${FAUCET_PUDGE_RPC:-https://testnet.ckb.dev}"
+      FAUCET_PUDGE_INDEXER: "${FAUCET_PUDGE_INDEXER:-https://testnet.ckb.dev/indexer}"
+      FAUCET_OPS_DB: /var/lib/faucet/pudge-dual.db
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - pudge-faucet-data:/var/lib/faucet:ro
+      - ops-evidence:/evidence
+    secrets:
+      - source: ckb-hot
+        target: /run/secrets/ckb-hot.json
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
 secrets:
   ckb-hot:
     file: ${FAUCET_CKB_SECRET_FILE:?set FAUCET_CKB_SECRET_FILE to a runtime 0600 CKB hot-wallet JSON file}
@@ -84,3 +105,5 @@ secrets:
 volumes:
   pudge-faucet-data:
     name: ${FAUCET_VOLUME_NAME:-pudge-faucet-data}
+  ops-evidence:
+    name: ${FAUCET_OPS_VOLUME_NAME:-pudge-faucet-ops-evidence}

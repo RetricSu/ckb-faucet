@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 """Two-phase immutable artifact verification and evidence capture for GHCR.
 
-Phase ``stage`` (after digest-only push, before the v0.1.6 tag is written):
+Phase ``stage`` (after digest-only push, before the v0.1.7 tag is written):
   * Verifies the registry index digest equals the build digest.
   * Requires exactly one runnable image manifest for linux/amd64.
   * Fetches its OCI config blob and asserts version/revision/
     source/created labels match the release coordinates.
-  * Asserts the official release tag (v0.1.6) does NOT exist yet.
+  * Asserts the official release tag (v0.1.7) does NOT exist yet.
   * Records per-platform manifest, config and layer digests to --evidence-out.
 
-Phase ``publish`` (after promoting the verified digest to v0.1.6):
-  * Asserts v0.1.6 resolves to the exact verified index digest.
+Phase ``publish`` (after promoting the verified digest to v0.1.7):
+  * Asserts v0.1.7 resolves to the exact verified index digest.
   * Re-verifies the index, platforms and OCI config labels.
   * If --stage-evidence is given, asserts every platform's manifest_digest,
     config_digest and layer digests are identical to the pre-promotion stage.
-  * Asserts :latest does not point to the v0.1.6 digest.
+  * Asserts :latest does not point to the v0.1.7 digest.
 
 Usage:
   GHCR_USER=<user> GHCR_TOKEN=<token> python3 faucet/scripts/verify_ghcr_manifest.py \
-    --phase stage --image ghcr.io/owner/ckb-faucet --tag v0.1.6 --digest sha256:... \
-    --version v0.1.6 --revision <40-char-sha> --source https://github.com/owner/repo \
+    --phase stage --image ghcr.io/owner/ckb-faucet --tag v0.1.7 --digest sha256:... \
+    --version v0.1.7 --revision <40-char-sha> --source https://github.com/owner/repo \
     --evidence-out stage-evidence.json
 """
 import argparse
@@ -153,8 +153,8 @@ def main() -> None:
     args = parser.parse_args()
 
     args.image = args.image.lower()
-    if args.tag != "v0.1.6" or args.version != "v0.1.6":
-        raise SystemExit("FAIL: only canonical v0.1.6 release is allowed")
+    if args.tag != "v0.1.7" or args.version != "v0.1.7":
+        raise SystemExit("FAIL: only canonical v0.1.7 release is allowed")
     if not re.match(r"^[0-9a-f]{40}$", args.revision):
         raise SystemExit("FAIL: --revision must be a full 40-char lowercase git SHA")
     if not SHA256_RE.match(args.digest):
@@ -230,7 +230,7 @@ def main() -> None:
 
     latest_digest = resolve_tag_digest(args.image, "latest")
     if latest_digest == args.digest:
-        raise SystemExit("FAIL: :latest points to the v0.1.6 release digest; publishing must not move :latest")
+        raise SystemExit("FAIL: :latest points to the v0.1.7 release digest; publishing must not move :latest")
 
     evidence = {
         "phase": args.phase,
