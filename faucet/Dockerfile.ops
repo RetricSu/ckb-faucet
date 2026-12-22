@@ -1,0 +1,61 @@
+# Reproducible build for the `faucet-ops` maintenance CLI (ops distribution).
+#
+# The runtime faucet image intentionally contains ONLY the `faucet` service
+# binary (see Dockerfile). This separate image ships the hot-wallet
+# maintenance CLI (split UTXOs / sweep test funds) so ops can run it anywhere
+# without a Rust toolchain:
+#
+#   docker build -f faucet/Dockerfile.ops -t faucet-ops:local faucet/
+#   docker run --rm -v "$PWD/keys:/keys:ro" faucet-ops:local \
+#     cells --secrets /keys/ckb-hot.json
+#
+# Private keys are mounted read-only at runtime; the image contains no keys,
+# DBs or .secrets material (see .dockerignore).
+
+ARG RUST_IMAGE=rust:1-slim-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
+WORKDIR /build
+
+# Native build prerequisites (libssl-sys, bundled sqlite3-sys + secp256k1 C).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates gcc make perl pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY migrations ./migrations
+COPY static ./static
+
+# Dependencies layer: compile the library (and its full dep tree) against a
+# placeholder crate, then clean only the faucet crate itself.
+RUN mkdir src \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && touch src/lib.rs \
+    && cargo build --release --locked --lib \
+    && cargo clean --release --package faucet \
+    && rm -r src
+
+COPY src ./src
+
+# Build ONLY the ops binary and assert it starts; the service binary is not
+# shipped in this image.
+RUN cargo build --release --locked --bin faucet-ops \
+    && cp /build/target/release/faucet-ops /usr/local/bin/faucet-ops \
+    && /usr/local/bin/faucet-ops --help | grep -qi 'split UTXOs'
+
+FROM ${RUNTIME_IMAGE} AS runtime
+# libssl3 is required by the native-tls chain used by ckb-sdk (same runtime
+# dependency set as the service image); ca-certificates for HTTPS RPC.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/local/bin/faucet-ops /usr/local/bin/faucet-ops
+# Runtime smoke: the binary must start and print its own help.
+RUN /usr/local/bin/faucet-ops --help | grep -qi 'split UTXOs'
+# Pre-create a writable evidence mount point owned by the runtime user.
+RUN mkdir -p /evidence && chown 10001:10001 /evidence
+VOLUME ["/evidence"]
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/faucet-ops"]

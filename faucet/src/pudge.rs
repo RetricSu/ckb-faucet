@@ -169,6 +169,13 @@ impl PudgeSecrets {
     pub fn lock_script(&self) -> &Script {
         &self.lock
     }
+
+    /// Signing access for the `faucet-ops` maintenance CLI (split / sweep).
+    /// Never log or serialize the returned key; the CLI only uses it in-memory
+    /// to sign transactions built from this wallet's own cells.
+    pub fn signing_key(&self) -> &SecretKey {
+        &self.key
+    }
 }
 
 // Never includes the key: secrets must stay out of logs, errors and reviews.
@@ -240,7 +247,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+pub fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         s.push_str(&format!("{b:02x}"));
@@ -303,7 +310,7 @@ fn provisional_fee() -> u64 {
 /// empty; the recovered signature goes into the first input's witness and
 /// the other group witnesses stay empty.
 #[allow(deprecated)] // from_digest API churn; the verify tool signs the same way
-fn sign_tx(tx: TransactionView, key: &SecretKey) -> Result<TransactionView, PudgeError> {
+pub fn sign_tx(tx: TransactionView, key: &SecretKey) -> Result<TransactionView, PudgeError> {
     let input_count = tx.inputs().len();
     if input_count == 0 {
         return Err(PudgeError::Internal("cannot sign a tx with no inputs".into()));
@@ -709,7 +716,7 @@ pub(crate) fn select_fundable_run(
     None
 }
 
-pub(crate) fn estimate_cycles(client: &CkbRpcClient, tx: &TransactionView) -> Result<u64, PudgeError> {
+pub fn estimate_cycles(client: &CkbRpcClient, tx: &TransactionView) -> Result<u64, PudgeError> {
     let json_tx: json::Transaction = tx.data().into();
     let res = client
         .estimate_cycles(json_tx)
@@ -717,7 +724,7 @@ pub(crate) fn estimate_cycles(client: &CkbRpcClient, tx: &TransactionView) -> Re
     Ok(res.cycles.value())
 }
 
-pub(crate) fn outpoint_id(op: &OutPoint) -> String {
+pub fn outpoint_id(op: &OutPoint) -> String {
     let idx: u32 = op.index().unpack();
     format!("{}:{}", hex_encode(op.tx_hash().as_slice()), idx)
 }
@@ -737,7 +744,7 @@ pub(crate) async fn occupied_outpoints(state: &FaucetState) -> std::collections:
 }
 
 /// Gate one RPC client: chain name and pinned genesis hash must match Pudge.
-pub(crate) fn verify_network(client: &CkbRpcClient) -> Result<(), PudgeError> {
+pub fn verify_network(client: &CkbRpcClient) -> Result<(), PudgeError> {
     let info = client
         .get_blockchain_info()
         .map_err(|e| PudgeError::NodeUnavailable(format!("get_blockchain_info failed: {e}")))?;
