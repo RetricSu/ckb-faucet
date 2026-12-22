@@ -14,6 +14,11 @@ services:
       - source: cwb-hot
         target: /run/secrets/cwbtc-hot.json
 
+  faucet-ops:
+    secrets:
+      - source: cwb-hot
+        target: /run/secrets/cwbtc-hot.json
+
 secrets:
   cwb-hot:
     file: ${FAUCET_CWBTC_SECRET_FILE:?set FAUCET_CWBTC_SECRET_FILE to a runtime 0600 cWBTC hot-wallet JSON file}

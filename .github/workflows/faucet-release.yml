@@ -1,7 +1,7 @@
 name: faucet-release
 
-# Publishes the official real-only Pudge v0.1.6 image to GitHub Container
-# Registry (ghcr.io/<owner>/ckb-faucet) for linux/amd64.
+# Publishes the official real-only Pudge v0.1.6 service and ops images to GitHub Container
+# Registry (ghcr.io/<owner>/ckb-faucet and ckb-faucet-ops) for linux/amd64.
 #
 # Release gate:
 #   * ONLY pushing the canonical annotated tag `v0.1.6` (matching
@@ -11,7 +11,7 @@ name: faucet-release
 #     peeled commit) and binds its dereferenced commit to github.sha and main.
 #   * No workflow_dispatch, no faucet-* tags, no :latest tag updates.
 #   * Existing remote tags (or any registry check failure) block the push.
-#   * The image is pushed by immutable digest ONLY (no release
+#   * Each image is pushed by immutable digest ONLY (no release
 #     tag); its manifest/config/layer digests and runtime checks
 #     are verified against that staged digest before v0.1.6 is promoted.
 # Runbook: docs/pudge-release-ghcr.md
@@ -189,7 +189,9 @@ jobs:
         shell: bash
         env:
           IMAGE: ${{ needs.gate.outputs.image }}
-        run: bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}:v0.1.6"
+        run: |
+          bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}:v0.1.6"
+          bash faucet/scripts/check-ghcr-tag-absent.sh "${IMAGE}-ops:v0.1.6"
 
       - name: Build loopback Pudge stub for staged artifact verification
         run: cargo build --locked --features local-mock --manifest-path faucet/Cargo.toml --example pudge_stub
@@ -251,6 +253,45 @@ jobs:
             --created "$CREATED" \
             --stub-bin faucet/target/debug/examples/pudge_stub
 
+      - name: Stage maintenance image by digest
+        id: ops_build
+        uses: docker/build-push-action@v6
+        with:
+          context: faucet
+          file: faucet/Dockerfile.ops
+          platforms: linux/amd64
+          labels: |
+            org.opencontainers.image.title=Pudge Faucet Operations
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ steps.buildmeta.outputs.created }}
+            org.opencontainers.image.source=${{ steps.buildmeta.outputs.source }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha,scope=faucet-ops-amd64
+          outputs: type=image,name=${{ needs.gate.outputs.image }}-ops,push=true,push-by-digest=true
+
+      - name: Verify and promote the staged maintenance image
+        shell: bash
+        env:
+          IMAGE: ${{ needs.gate.outputs.image }}-ops
+          DIGEST: ${{ steps.ops_build.outputs.digest }}
+          VERSION: ${{ github.ref_name }}
+          REVISION: ${{ github.sha }}
+          SOURCE_URL: ${{ steps.buildmeta.outputs.source }}
+          SHORT_SHA: ${{ steps.buildmeta.outputs.short_sha }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          args=(--image "$IMAGE" --tag "$VERSION" --digest "$DIGEST" --revision "$REVISION" --source "$SOURCE_URL")
+          python3 faucet/scripts/verify_ghcr_manifest.py "${args[@]}" --phase stage --version "$VERSION" \
+            --evidence-out ops-stage-evidence.json
+          platform_digest="$(jq -er '.platforms[] | select(.platform == "linux/amd64") | .manifest_digest' ops-stage-evidence.json)"
+          bash faucet/scripts/verify-ops-image.sh "${IMAGE}@${platform_digest}"
+          bash faucet/scripts/promote-ghcr-release.sh "${args[@]}" --short-sha "$SHORT_SHA" \
+            --stage-evidence ops-stage-evidence.json --evidence-out ops-release-evidence.json
+          echo "Maintenance image: ${IMAGE}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Promote verified immutable digest to v0.1.6 and bind publish digests
         shell: bash
         env:
@@ -279,6 +320,8 @@ jobs:
           path: |
             stage-evidence.json
             release-evidence.json
+            ops-stage-evidence.json
+            ops-release-evidence.json
           if-no-files-found: error
           retention-days: 90
 

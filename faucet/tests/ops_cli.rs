@@ -198,6 +198,10 @@ fn ops_split_and_sweep_against_stub() {
     assert!(out.contains("dry-run"), "expected dry-run marker:\n{out}");
     assert!(!ev("s1-dry.json").exists(), "dry-run must not write evidence");
 
+    let stats = http(port, "GET", "/__stats", None);
+    assert_eq!(stats["send_calls"], 0);
+    assert!(stats["rpc_calls"]["estimate_cycles"].is_null());
+
     // 5. split --send with a pause before broadcast: while the process is
     //    still running, the evidence file must already exist and parse.
     let args = with_common(&[
@@ -218,6 +222,19 @@ fn ops_split_and_sweep_against_stub() {
         + &String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "split --send failed:\n{text}");
     assert!(text.contains("已广播"), "expected broadcast marker:\n{text}");
+    // No explicit --evidence-dir: exercise the container environment default.
+    let status = |wait: &str| {
+        Command::new(ops_bin())
+            .env("FAUCET_OPS_EVIDENCE_DIR", &evidence)
+            .args(["status", "--tag", "s1", "--wait", wait])
+            .output().unwrap().status.code()
+    };
+    assert_eq!(status("0"), Some(3));
+    assert_eq!(status("1"), Some(3));
+    http(port, "POST", "/__control", Some(json!({"report_rejected": true})));
+    assert_eq!(status("60"), Some(4));
+    http(port, "POST", "/__control", Some(json!({"report_rejected": false})));
+
     // 6c. resend while the split tx is still pending: the pending occupancy
     //     binds the replay; stub accepts the same bytes and the CLI's hash
     //     comparison passes.
@@ -284,6 +301,7 @@ fn ops_split_and_sweep_against_stub() {
     // 9. Stub-side invariants: every recorded tx pays <= 0.01 CKB and the
     //    cWBTC tx conserves its token amount.
     let stats = http(port, "GET", "/__stats", None);
+    assert!(stats["rpc_calls"]["estimate_cycles"].is_null());
     let txs = stats["transactions"].as_array().expect("transactions");
     // The resend replayed the same bytes: 4 sends, and unique tx hashes are
     // still exactly the 3 constructed transactions.

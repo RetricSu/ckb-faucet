@@ -630,7 +630,18 @@ try:
     assert "--check-remote" in publish_steps[reval_idx]["run"], publish_steps[reval_idx]["run"]
     assert login_idx < reval_idx < stage_idx, "GHCR login must precede remote tag re-validation and staging"
     build_steps = [s for s in publish_steps if s.get("uses", "").startswith("docker/build-push-action@")]
-    assert build_steps == [build_step], build_steps
+    ops_idx = find_idx("Stage maintenance image")
+    ops_verify_idx = find_idx("Verify and promote the staged maintenance image")
+    assert runtime_idx < ops_idx < ops_verify_idx < promote_idx, names
+    assert build_steps == [build_step, publish_steps[ops_idx]], build_steps
+    ops = publish_steps[ops_idx]["with"]
+    assert ops["file"] == "faucet/Dockerfile.ops"
+    assert ops["outputs"] == expected_output.replace("}},push", "}}-ops,push")
+    assert "tags" not in ops and not ops.get("push")
+    assert ops["platforms"] == "linux/amd64" and ops["provenance"] and ops["sbom"]
+    assert "${IMAGE}-ops:" in publish_steps[find_idx("Confirm official version tag is absent")]["run"]
+    ops_run = publish_steps[ops_verify_idx]["run"]
+    assert ops_run.index("verify_ghcr_manifest.py") < ops_run.index("verify-ops-image.sh") < ops_run.index("promote-ghcr-release.sh")
 except ImportError:
     assert not re.search(r"^\s+workflow_dispatch:", text, re.M)
     assert '"v0.1.6"' in text and "cancel-in-progress: false" in text

@@ -4,6 +4,9 @@
 
 ## 1. 镜像坐标与交付物
 
+服务和[运维工具](faucet-ops-cli.md)分别发布到 `ghcr.io/retricsu/ckb-faucet` 与 `ghcr.io/retricsu/ckb-faucet-ops`，版本及源码提交一致，digest 各自独立。首次发布须分别检查两个包的可见性和部署机拉取权限。生产环境用 `FAUCET_IMAGE` 和 `FAUCET_OPS_IMAGE` 分别固定摘要。
+
+
 - **GHCR 镜像**：`ghcr.io/retricsu/ckb-faucet`
 - **当前版本**：`v0.1.6`（与 `faucet/Cargo.toml` 的 `version = "0.1.6"` 对齐）
 - **当前发行架构**：`linux/amd64`，OCI index 保留 provenance 和 SBOM。已发布的 `v0.1.2` 仍提供 `linux/amd64` 和 `linux/arm64`。
@@ -52,6 +55,8 @@ git push origin v0.1.6
    - **阶段 2：写入正式版本前验证将被发布的不可变制品**：
      - 运行 `verify_ghcr_manifest.py --phase stage`，校验注册表 index digest 等于构建 digest，提取 `linux/amd64` 的 manifest/config/layer digest，读取 OCI config 标签并确认正式标签尚不存在，写入 `stage-evidence.json`；
      - 用 `docker pull --platform linux/amd64 "<image>@<manifest_digest>"` 拉回暂存镜像，运行 `verify-release-image.sh --expected-repo-digest ...`，核对 `RepoDigests`、OCI 标签、real-only 与缺密钥拒绝启动行为，并通过 loopback `pudge_stub` 运行实模式启动冒烟；
+     - 使用 `Dockerfile.ops` 构建并按 digest 暂存运维镜像，复用相同的 manifest 校验，通过 `verify-ops-image.sh` 检查非 root 用户、只读盘点工具及证据卷。运维镜像的证据文件为 `ops-stage-evidence.json` 和 `ops-release-evidence.json`。
+   - 两个镜像均通过检查后先提升运维镜像，再提升服务镜像。跨包写入无法原子完成，若仅一个标签成功，暂停部署并核对两个包的摘要和 Actions 日志。保留已发布标签，按新版本重新走发布流程。
    - **阶段 3：提升已验证 digest**：`promote-ghcr-release.sh` 先在 `imagetools create` 之前校验输入 `stage-evidence.json` 存在且与临时重检结果的 digest/revision/逐平台 manifest/config/layer digest 完全一致，并再次确认 `v0.1.6` 缺席后，执行 `docker buildx imagetools create -t <image>:v0.1.6 -t <image>:sha-<short> <image>@<digest>`，**不重新构建**，将同一 manifest 字节提升为正式标签（**不创建/更新 `latest`**）；
    - **阶段 4：绑定复核与制品证据**：运行 `verify_ghcr_manifest.py --phase publish --stage-evidence stage-evidence.json`，确认正式标签指向已验证 digest，且 `linux/amd64` 的 manifest/config/layer digest 与暂存记录逐项一致。最终上传 `stage-evidence.json` 与 `release-evidence.json` 为 Actions Artifact（保留 90 天）。
 

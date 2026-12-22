@@ -29,6 +29,7 @@ docker compose logs --tail=50 faucet
 ```
 
 - `.env.example` 默认双资产并启用真实发放。仅 CKB 时设置 `COMPOSE_FILE=compose.yaml` 并保持 `FAUCET_REAL_CWBTC` 未设置或为 `false`，只填写 CKB 密钥路径。只接单时设置 `FAUCET_NO_SENDER=true`。
+- 拆分 UTXO、回收测试币和跟踪交易请使用独立的 [faucet-ops 运维镜像](docs/faucet-ops-cli.md)。
 - 密钥格式、容器用户权限、持久卷、停发与故障处理见 [GHCR 运维手册](faucet/README.md)。发版、升级与回滚见 [GHCR 发布与接入指南](docs/pudge-release-ghcr.md)，库存盘点和人工补仓见[值班 Runbook](docs/dual-asset-replenishment-runbook.md)。
 
 ## 2. 本地开发（原生启动）

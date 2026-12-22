@@ -65,6 +65,7 @@ struct StubState {
     ckb_lock: Script,
     cwbtc_lock: Script,
     auto_confirm: AtomicBool,
+    report_rejected: AtomicBool,
     indexer_lag: AtomicBool,
     lag_snapshot: Mutex<Option<Vec<CellTuple>>>,
     next_synth_prefix: Mutex<u8>,
@@ -389,7 +390,9 @@ async fn rpc_handler(
                     transaction: None,
                     cycles: None,
                     time_added_to_pool: Some(0x100u64.into()),
-                    tx_status: if auto {
+                    tx_status: if state.report_rejected.load(Ordering::SeqCst) {
+                        json::TxStatus::rejected("synthetic rejection".into())
+                    } else if auto {
                         json::TxStatus::committed(0x100u64.into(), H256::from([0x22u8; 32]), 0u32.into())
                     } else {
                         json::TxStatus::pending()
@@ -424,6 +427,9 @@ async fn control_handler(
     State(state): State<Arc<StubState>>,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
+    if let Some(v) = body.get("report_rejected").and_then(Value::as_bool) {
+        state.report_rejected.store(v, Ordering::SeqCst);
+    }
     if let Some(v) = body.get("auto_confirm").and_then(Value::as_bool) {
         state.auto_confirm.store(v, Ordering::SeqCst);
         if v {
@@ -667,6 +673,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ckb_lock,
         cwbtc_lock,
         auto_confirm: AtomicBool::new(auto_confirm),
+        report_rejected: AtomicBool::new(false),
         indexer_lag: AtomicBool::new(false),
         lag_snapshot: Mutex::new(None),
         next_synth_prefix: Mutex::new(0xdd),

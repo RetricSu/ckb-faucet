@@ -16,12 +16,12 @@
 //!   * Pudge gate on every run (chain name + pinned genesis hash).
 //!   * Default is dry-run: plan is printed, nothing is persisted or sent;
 //!     `--send` persists the signed tx + inputs atomically BEFORE broadcast.
-//!   * Two-phase fee: provisional assemble -> estimate_cycles -> exact
+//!   * Local fee: size with placeholder witnesses + cycle budget ->
 //!     weight fee taken from the LAST output (change side), capped at
 //!     `--max-fee-ckb` (default 0.01 CKB); outputs below 61/146 CKB refuse.
 //!   * Tags are immutable: an existing evidence file is never overwritten;
 //!     unclear responses are handled by `status`/`resend`, never by rebuild.
-//!   * Optional read-only `--db <faucet.db>` excludes in-flight batch inputs
+//!   * Optional read-only `--db <faucet.db>` excludes all reserved inputs
 //!     recorded in `input_occupancies`.
 //!   * Private keys never appear in logs, errors or evidence files.
 
@@ -45,7 +45,7 @@ use ckb_sdk::{
 use ckb_types::{
     bytes::Bytes,
     core::{BlockView, Capacity, ScriptHashType, TransactionBuilder, TransactionView},
-    packed::{Byte32, CellDep, CellInput, CellOutput, OutPoint, Script},
+    packed::{Byte32, CellDep, CellInput, CellOutput, OutPoint, Script, WitnessArgs},
     prelude::*,
     H256,
 };
@@ -57,8 +57,10 @@ use faucet::pudge::{
 use faucet::pudge_cwbtc::{cwbtc_cell_dep, cwbtc_type_script, token_amount};
 use serde::{Deserialize, Serialize};
 
-/// Lower-bound fee for the first assemble/sign pass; the two-phase build
-/// replaces it with the measured weight fee (same as the service engine).
+/// Local fee floor for a single sighash group with optional cWBTC transfer.
+/// This is a budget, not a VM measurement. Never submit signed drafts to RPC.
+const CYCLE_BUDGET: u64 = 10_000_000;
+/// Preliminary capacity check. The final fee is checked again after sizing.
 const PROVISIONAL_FEE_SHANNONS: u64 = 600;
 /// cWBTC token-change minimum occupied capacity.
 const CWBTC_MIN_TOKEN_CHANGE: u64 = 146 * CKB_SHANNONS;
@@ -74,28 +76,25 @@ struct Cli {
     cmd: Cmd,
 
     /// CKB node RPC (Pudge testnet only; genesis hash is pinned and checked).
-    #[arg(long, global = true, default_value = "https://testnet.ckb.dev")]
+    #[arg(long, global = true, env = "FAUCET_PUDGE_RPC", default_value = "https://testnet.ckb.dev")]
     rpc: String,
     /// CKB indexer RPC.
-    #[arg(long, global = true, default_value = "https://testnet.ckb.dev/indexer")]
+    #[arg(long, global = true, env = "FAUCET_PUDGE_INDEXER", default_value = "https://testnet.ckb.dev/indexer")]
     indexer: String,
     /// Required confirmations before an input may be spent.
     #[arg(long, global = true, default_value_t = 4)]
     min_confirmations: u64,
-    /// Optional faucet SQLite (read-only) to exclude in-flight batch inputs.
-    /// When set, spending commands require --sender-paused-ack: the CLI cannot
-    /// stop the sender itself, so the operator must pause and drain it first.
-    #[arg(long, global = true)]
+    /// Read-only faucet SQLite. Exclude all reservations, including rejected batches.
+    #[arg(long, global = true, env = "FAUCET_OPS_DB")]
     db: Option<PathBuf>,
-    /// Acknowledge that the faucet sender has been paused and drained before
-    /// spending against a --db-backed deployment (required with --db + --send).
+    /// Confirm the sender is paused and drained (required for --send and resend).
     #[arg(long, global = true)]
     sender_paused_ack: bool,
     /// Cached sighash cell dep JSON (skips the ~2.3MB genesis fetch).
     #[arg(long, global = true)]
     cell_dep_file: Option<PathBuf>,
     /// Evidence directory for signed transactions (created on demand).
-    #[arg(long, global = true, default_value = "faucet-ops-evidence")]
+    #[arg(long, global = true, env = "FAUCET_OPS_EVIDENCE_DIR", default_value = "faucet-ops-evidence")]
     evidence_dir: PathBuf,
 }
 
@@ -487,9 +486,7 @@ fn verify_input_node(client: &CkbRpcClient, cell: &RawCell, wallet_lock: &Script
     Ok(())
 }
 
-/// Read-only occupancy from the faucet DB: inputs held by non-rejected
-/// in-flight batches. Failure fails closed so an unreadable DB never silently
-/// skips the exclusion.
+/// Read every reservation. An unreadable DB must fail closed.
 fn occupied_from_db(db: &Path) -> Result<HashSet<String>, String> {
     use sqlx::Connection;
     let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
@@ -501,11 +498,8 @@ fn occupied_from_db(db: &Path) -> Result<HashSet<String>, String> {
         let mut conn = sqlx::SqliteConnection::connect_with(&opts)
             .await
             .map_err(|e| format!("read-only open {}: {e}", db.display()))?;
-        sqlx::query_as(
-            "SELECT i.tx_hash, i.output_index FROM input_occupancies i \
-             JOIN batches b ON b.id = i.batch_id \
-             WHERE b.status IN ('batched','broadcast') AND b.rejected_at IS NULL",
-        )
+        // Match the sender: even a rejected batch stays reserved until manual release.
+        sqlx::query_as("SELECT tx_hash, output_index FROM input_occupancies")
         .fetch_all(&mut conn)
         .await
         .map_err(|e| format!("query input_occupancies: {e}"))
@@ -594,7 +588,6 @@ fn assemble(
 struct BuiltTx {
     view: TransactionView,
     tx_hash: String,
-    tx_hex: String,
     fee: u64,
     /// Final outputs with the exact fee already deducted from the last one
     /// (what the evidence file and validators must use).
@@ -609,27 +602,29 @@ fn finalize(
     dest_lock: &Script,
     cwbtc: bool,
     sighash_dep: &CellDep,
-    client: &CkbRpcClient,
-    key: &secp256k1::SecretKey,
     max_fee: u64,
 ) -> Result<BuiltTx, String> {
     let build_with = |fee: u64| -> Result<TransactionView, String> {
         assemble(inputs, planned, self_lock, dest_lock, cwbtc, sighash_dep, fee)
     };
-    let v1 = pudge::sign_tx(build_with(PROVISIONAL_FEE_SHANNONS)?, key).map_err(|e| e.to_string())?;
-    let cycles = pudge::estimate_cycles(client, &v1).map_err(|e| e.to_string())?;
-    let fee = pudge::fee_for_weight(pudge::tx_weight(
-        v1.data().as_bytes().len(),
-        cycles,
-    )) + FEE_MARGIN_SHANNONS;
+    // Mirror sign_tx's one 65-byte lock and empty trailing group witnesses.
+    // Capacity is fixed-width, so changing the fee cannot change this size.
+    let draft = build_with(PROVISIONAL_FEE_SHANNONS)?;
+    let first = WitnessArgs::new_builder()
+        .lock(Some(Bytes::from(vec![0u8; 65])).pack())
+        .build();
+    let mut witnesses = vec![first.as_bytes().pack()];
+    witnesses.resize(inputs.len(), Bytes::new().pack());
+    let sized = draft.as_advanced_builder().set_witnesses(witnesses).build();
+    let weight = pudge::tx_weight(sized.data().as_bytes().len(), CYCLE_BUDGET);
+    let fee = pudge::fee_for_weight(weight) + FEE_MARGIN_SHANNONS;
     if fee > max_fee {
         return Err(format!(
             "计算手续费 {fee} shannons 超过上限 {max_fee}；已中止，未广播"
         ));
     }
-    let v2 = pudge::sign_tx(build_with(fee)?, key).map_err(|e| e.to_string())?;
-    let tx_hash = format!("0x{}", hex_encode(v2.hash().as_slice()));
-    let tx_hex = format!("0x{}", hex_encode(&v2.data().as_bytes()));
+    let view = build_with(fee)?;
+    let tx_hash = format!("0x{}", hex_encode(view.hash().as_slice()));
     // Recompute the final outputs (last one reduced by the exact fee).
     let total_in: u64 = inputs.iter().map(|c| c.capacity).sum();
     let head_sum: u64 = planned[..planned.len() - 1].iter().map(|p| p.capacity).sum();
@@ -666,7 +661,7 @@ fn finalize(
             ));
         }
     }
-    Ok(BuiltTx { view: v2, tx_hash, tx_hex, fee, final_outputs })
+    Ok(BuiltTx { view, tx_hash, fee, final_outputs })
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,8 +1213,6 @@ fn execute(
         &dest_lock,
         asset == AssetArg::Cwbtc,
         &gate.sighash_dep,
-        &gate.client,
-        wallet.signing_key(),
         max_fee,
     )?;
     if asset == AssetArg::Cwbtc {
@@ -1227,7 +1220,7 @@ fn execute(
     }
     print_plan(kind, inputs, &built.final_outputs, dest_addr.as_deref());
     println!("  预计手续费: {} shannons ({:.8} CKB)", built.fee, built.fee as f64 / CKB_SHANNONS as f64);
-    println!("  tx_hash(预签): {}", built.tx_hash);
+    println!("  tx_hash: {}", built.tx_hash);
     if !send {
         println!("dry-run：未保存证据、未广播。确认无误后加 --send 执行。");
         return Ok(());
@@ -1238,6 +1231,7 @@ fn execute(
             "spending 需要显式维护确认：请先暂停并排空发送器（`FAUCET_NO_SENDER=true docker compose up -d --no-deps faucet`，核对 `inventory_snapshot` 无在途批次），再加 --sender-paused-ack".into(),
         );
     }
+    let signed = wallet.sign(built.view).map_err(|e| e.to_string())?;
     let ev = TxEvidence {
         tag: tag.to_string(),
         kind: kind.to_string(),
@@ -1267,7 +1261,7 @@ fn execute(
             .collect(),
         fee_shannons: built.fee,
         tx_hash: built.tx_hash.clone(),
-        tx_hex: built.tx_hex.clone(),
+        tx_hex: format!("0x{}", hex_encode(&signed.data().as_bytes())),
         created_at_unix: now_unix(),
         sent: false,
         sent_at_unix: None,
@@ -1291,7 +1285,7 @@ fn execute(
                 }
             }
         }
-        let json_tx: json::Transaction = built.view.data().into();
+        let json_tx: json::Transaction = signed.data().into();
         gate.client
             .send_transaction(json_tx, Some(json::OutputsValidator::Passthrough))
             .map(|h| format!("{h}"))
@@ -1407,11 +1401,12 @@ fn tx_status(client: &CkbRpcClient, tx_hash: &str) -> Result<String, String> {
     }
 }
 
-fn cmd_status(cli: &Cli, tag: &str, wait: u64) -> Result<(), String> {
+fn cmd_status(cli: &Cli, tag: &str, wait: u64) -> Result<u8, String> {
+    use std::time::{Duration, Instant};
     let mut ev = load_evidence(&cli.evidence_dir, tag)?;
     let client = CkbRpcClient::new(ev.rpc.as_str());
     pudge::verify_network(&client).map_err(|e| e.to_string())?;
-    let deadline = now_unix() + wait as i64;
+    let start = Instant::now();
     loop {
         let st = tx_status(&client, &ev.tx_hash)?;
         ev.last_status = Some(st.clone());
@@ -1420,14 +1415,19 @@ fn cmd_status(cli: &Cli, tag: &str, wait: u64) -> Result<(), String> {
         if st == "Committed" {
             // Terminal: inputs are spent on-chain; free the pending registry.
             clear_pending_tag(&cli.evidence_dir, &ev.wallet_address, tag)?;
-            break;
+            return Ok(0);
         }
-        if wait == 0 || now_unix() >= deadline {
-            break;
+        if st == "Rejected" {
+            eprintln!("交易被拒绝，保留输入占用，请人工核查");
+            return Ok(4);
         }
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        let remaining = Duration::from_secs(wait).saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            eprintln!("交易尚未确认，保留输入占用");
+            return Ok(3);
+        }
+        std::thread::sleep(remaining.min(Duration::from_secs(5)));
     }
-    Ok(())
 }
 
 fn cmd_resend(cli: &Cli, tag: &str) -> Result<(), String> {
@@ -1471,6 +1471,12 @@ fn cmd_resend(cli: &Cli, tag: &str) -> Result<(), String> {
     let mut unique = std::collections::HashSet::new();
     if ids.iter().any(|id| !unique.insert(id.clone())) {
         return Err("存盘交易包含重复输入 outpoint；拒绝重播".into());
+    }
+    if let Some(db) = &cli.db {
+        let occupied = occupied_from_db(db)?;
+        if ids.iter().any(|id| occupied.contains(id)) {
+            return Err("存盘交易输入仍被 input_occupancies 占用，拒绝重播".into());
+        }
     }
     // Assert and replay under ONE wallet lock so a release cannot slip
     // between the check and the broadcast.
@@ -1535,7 +1541,10 @@ fn main() {
         Cmd::Sweep { secrets, to, asset, tag, max_fee_ckb, send } => {
             cmd_sweep(&cli, secrets, to, *asset, tag, max_fee_ckb, *send)
         }
-        Cmd::Status { tag, wait } => cmd_status(&cli, tag, *wait),
+        Cmd::Status { tag, wait } => match cmd_status(&cli, tag, *wait) {
+            Ok(code) => std::process::exit(code.into()),
+            Err(e) => Err(e),
+        },
         Cmd::Resend { tag } => cmd_resend(&cli, tag),
         Cmd::Release { tag, confirm } => cmd_release(&cli, tag, *confirm),
     };
@@ -1720,7 +1729,7 @@ mod tests {
     }
 
     #[test]
-    fn occupied_from_db_reads_in_flight_batches() {
+    fn occupied_from_db_keeps_every_reservation_until_deleted() {
         let dir = std::env::temp_dir().join(format!("faucet-ops-db-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1738,14 +1747,14 @@ mod tests {
                 .execute(&mut conn).await.unwrap();
             sqlx::query("CREATE TABLE input_occupancies (batch_id INTEGER, tx_hash BLOB, output_index INTEGER, created_at INTEGER, PRIMARY KEY (tx_hash, output_index))")
                 .execute(&mut conn).await.unwrap();
-            sqlx::query("INSERT INTO batches (id, status) VALUES (1, 'broadcast'), (2, 'confirmed'), (3, 'broadcast')")
+            sqlx::query("INSERT INTO batches (id, status, rejected_at) VALUES (1, 'broadcast', NULL), (2, 'broadcast', 123), (3, 'batched', NULL)")
                 .execute(&mut conn).await.unwrap();
             sqlx::query("INSERT INTO input_occupancies VALUES (1, x'aa', 0, 0), (2, x'bb', 1, 0), (3, x'cc', 2, 0)")
                 .execute(&mut conn).await.unwrap();
         });
         let occ = occupied_from_db(&db).unwrap();
         assert!(occ.contains(&format!("{}:0", hex_encode(&[0xaau8]))));
-        assert!(!occ.contains(&format!("{}:1", hex_encode(&[0xbbu8]))), "confirmed batch must not occupy");
+        assert!(occ.contains("bb:1"), "rejected batch remains reserved");
         assert!(occ.contains(&format!("{}:2", hex_encode(&[0xccu8]))));
         fs::remove_dir_all(&dir).unwrap();
     }
