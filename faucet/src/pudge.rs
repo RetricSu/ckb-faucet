@@ -37,6 +37,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ckb_hash::new_blake2b;
 use ckb_jsonrpc_types as json;
@@ -58,6 +59,7 @@ use ckb_types::{
 };
 use secp256k1::{Message, SecretKey};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::engine::{BuiltTx, EngineError, OccupiedInput, TxEngine};
 use crate::sender::{MockNode, RpcOutcome};
@@ -79,6 +81,18 @@ pub const PUDGE_CHAIN_NAME: &str = "ckb_testnet";
 /// `https://testnet.ckb.dev` (get_block_hash 0) on 2026-12-09.
 pub const PUDGE_GENESIS_HASH: &str =
     "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
+
+/// TCP connect timeout for all node/indexer HTTP clients.
+pub const RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total per-call timeout for routine node/indexer RPC calls (bounds any
+/// half-open connection so a stalled node cannot hang a worker forever).
+pub const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longer total timeout for the one-off cold-start genesis block download
+/// (public RPC has been measured taking 50-68s for the ~2.3 MB JSON).
+pub const GENESIS_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+/// Abort candidate liveness scans after this many consecutive transport/RPC
+/// failures so an unreachable node fails fast instead of timing out per cell.
+pub(crate) const MAX_CONSECUTIVE_LIVENESS_RPC_ERRORS: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Configuration and errors
@@ -410,6 +424,8 @@ struct LiveCell {
 struct PudgeInner {
     rpc: String,
     indexer: String,
+    client: CkbRpcClient,
+    indexer_client: IndexerRpcClient,
     key: SecretKey,
     lock: Script,
     cell_dep: CellDep,
@@ -417,31 +433,103 @@ struct PudgeInner {
     min_confirmations: u64,
 }
 
+/// Build a pooled HTTP RPC client with explicit connect and total timeouts.
+pub(crate) fn new_rpc_client(url: &str, timeout: Duration) -> Result<CkbRpcClient, PudgeError> {
+    CkbRpcClient::with_builder(url, |b| b.connect_timeout(RPC_CONNECT_TIMEOUT).timeout(timeout))
+        .map_err(|e| PudgeError::NodeUnavailable(format!("build RPC client for {url}: {e}")))
+}
+
+/// Build a pooled HTTP indexer client with explicit connect and total timeouts.
+pub(crate) fn new_indexer_client(
+    url: &str,
+    timeout: Duration,
+) -> Result<IndexerRpcClient, PudgeError> {
+    IndexerRpcClient::with_builder(url, |b| b.connect_timeout(RPC_CONNECT_TIMEOUT).timeout(timeout))
+        .map_err(|e| PudgeError::NodeUnavailable(format!("build indexer client for {url}: {e}")))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedCellDep {
+    genesis_hash: String,
+    cell_dep: json::CellDep,
+}
+
+/// Resolve the Pudge sighash `cell_dep`. When `cache_path` is supplied, a
+/// previously resolved dep keyed to the pinned `PUDGE_GENESIS_HASH` is reused
+/// so warm restarts skip downloading the ~2.3 MB genesis block JSON. The node
+/// itself is still verified live by `verify_network` before this runs.
+fn resolve_sighash_cell_dep(
+    rpc_url: &str,
+    cache_path: Option<&Path>,
+) -> Result<CellDep, PudgeError> {
+    if let Some(path) = cache_path {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(cached) = serde_json::from_str::<CachedCellDep>(&text) {
+                if cached.genesis_hash.eq_ignore_ascii_case(PUDGE_GENESIS_HASH) {
+                    return Ok(CellDep::from(cached.cell_dep));
+                }
+            }
+        }
+    }
+    // Cold fetch gets a longer total timeout than routine RPCs because public
+    // Pudge endpoints have taken 50-68s to serve the full genesis block JSON.
+    let genesis_client = new_rpc_client(rpc_url, GENESIS_RPC_TIMEOUT)?;
+    let genesis_json = genesis_client
+        .get_block_by_number(0.into())
+        .map_err(|e| PudgeError::NodeUnavailable(format!("get_block_by_number failed: {e}")))?
+        .ok_or_else(|| PudgeError::NodeUnavailable("genesis block unavailable".into()))?;
+    let genesis = BlockView::from(genesis_json);
+    let resolver = DefaultCellDepResolver::from_genesis(&genesis)
+        .map_err(|e| PudgeError::Internal(format!("cannot resolve system scripts from genesis: {e}")))?;
+    let script_id = ScriptId::new_type(SIGHASH_TYPE_HASH);
+    let (dep, _name) = resolver
+        .get(&script_id)
+        .ok_or_else(|| PudgeError::Internal("sighash cell dep missing from genesis".into()))?;
+
+    if let Some(path) = cache_path {
+        let write_result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let payload = serde_json::to_vec_pretty(&CachedCellDep {
+                genesis_hash: PUDGE_GENESIS_HASH.to_string(),
+                cell_dep: json::CellDep::from(dep.clone()),
+            })?;
+            let tmp = path.with_file_name(format!(
+                ".{}.tmp-{}",
+                path.file_name().and_then(|s| s.to_str()).unwrap_or("cell-dep"),
+                std::process::id()
+            ));
+            fs::write(&tmp, payload)?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            // Cache is only a startup accelerator; never fail startup on it.
+            warn!(path = %path.display(), error = %e, "failed to write Pudge cell-dep cache");
+        }
+    }
+    Ok(dep.clone())
+}
+
 impl PudgeInner {
     /// Connect and gate: the RPC must be Pudge by network name AND trusted
     /// genesis hash; the sighash cell dep is resolved from that verified
-    /// genesis block.
-    fn connect(cfg: &PudgeConfig) -> Result<Self, PudgeError> {
-        let client = CkbRpcClient::new(cfg.rpc.as_str());
+    /// genesis block (or its pinned-genesis cache).
+    fn connect_with_cache(
+        cfg: &PudgeConfig,
+        cache_path: Option<&Path>,
+    ) -> Result<Self, PudgeError> {
+        let client = new_rpc_client(&cfg.rpc, RPC_TIMEOUT)?;
         verify_network(&client)?;
-        let genesis_json = client
-            .get_block_by_number(0.into())
-            .map_err(|e| PudgeError::NodeUnavailable(format!("get_block_by_number failed: {e}")))?
-            .ok_or_else(|| PudgeError::NodeUnavailable("genesis block unavailable".into()))?;
-        let genesis = BlockView::from(genesis_json);
-        let resolver = DefaultCellDepResolver::from_genesis(&genesis)
-            .map_err(|e| PudgeError::Internal(format!("cannot resolve system scripts from genesis: {e}")))?;
-        let script_id = ScriptId::new_type(SIGHASH_TYPE_HASH);
-        let (dep, _name) = resolver
-            .get(&script_id)
-            .ok_or_else(|| PudgeError::Internal("sighash cell dep missing from genesis".into()))?;
+        let indexer_client = new_indexer_client(&cfg.indexer, RPC_TIMEOUT)?;
+        let dep = resolve_sighash_cell_dep(&cfg.rpc, cache_path)?;
         let secrets = load_secrets(&cfg.secrets_path)?;
         Ok(Self {
             rpc: cfg.rpc.clone(),
             indexer: cfg.indexer.clone(),
+            client,
+            indexer_client,
             key: secrets.key,
             lock: secrets.lock,
-            cell_dep: dep.clone(),
+            cell_dep: dep,
             max_fee_shannons: cfg.max_fee_shannons,
             min_confirmations: cfg.min_confirmations,
         })
@@ -451,7 +539,7 @@ impl PudgeInner {
     /// first. `occupied` is the set of outpoint ids already recorded in
     /// `input_occupancies`.
     fn live_cells(&self, occupied: &std::collections::HashSet<String>) -> Result<Vec<LiveCell>, PudgeError> {
-        let indexer = IndexerRpcClient::new(self.indexer.as_str());
+        let indexer = &self.indexer_client;
         let tip = indexer
             .get_indexer_tip()
             .map_err(|e| PudgeError::NodeUnavailable(format!("get_indexer_tip failed: {e}")))?
@@ -516,8 +604,8 @@ impl PudgeInner {
     /// Node-side liveness + lock re-check for one candidate input: it must be
     /// a confirmed live cell owned exactly by this wallet.
     fn verify_input_live(&self, cell: &LiveCell) -> Result<(), PudgeError> {
-        let client = CkbRpcClient::new(self.rpc.as_str());
-        let status = client
+        let status = self
+            .client
             .get_live_cell(json::OutPoint::from(cell.outpoint.clone()), false)
             .map_err(|e| PudgeError::NodeUnavailable(format!("get_live_cell failed: {e}")))?;
         if status.status == "live" {
@@ -555,9 +643,25 @@ impl PudgeInner {
         // of aborting the whole build (review finding); a stale indexer
         // entry simply stops being a candidate.
         let mut verified = Vec::new();
+        let mut consecutive_rpc_errors = 0u32;
         for cell in &cells {
-            if self.verify_input_live(cell).is_ok() {
-                verified.push(cell.clone());
+            match self.verify_input_live(cell) {
+                Ok(()) => {
+                    verified.push(cell.clone());
+                    consecutive_rpc_errors = 0;
+                }
+                // Genuinely stale/dead or non-wallet candidate: skip without
+                // counting as an RPC transport outage.
+                Err(PudgeError::InsufficientFunds(_)) => {}
+                Err(e) => {
+                    consecutive_rpc_errors += 1;
+                    if consecutive_rpc_errors >= MAX_CONSECUTIVE_LIVENESS_RPC_ERRORS {
+                        return Err(PudgeError::NodeUnavailable(format!(
+                            "{consecutive_rpc_errors} consecutive get_live_cell RPC failures \
+                             (last: {e}); aborting candidate scan early"
+                        )));
+                    }
+                }
             }
         }
         // Every candidate failed node verification: this looks like a node
@@ -634,8 +738,7 @@ impl PudgeInner {
         // Phase 1: provisional fee -> sign -> measure cycles.
         let (tx_v1, _) = assemble(provisional_fee())?;
         let tx_v1 = sign_tx(tx_v1, &self.key)?;
-        let client = CkbRpcClient::new(self.rpc.as_str());
-        let cycles = estimate_cycles(&client, &tx_v1)?;
+        let cycles = estimate_cycles(&self.client, &tx_v1)?;
         let final_fee = fee_for_weight(tx_weight(tx_v1.data().as_bytes().len(), cycles))
             + FEE_MARGIN_SHANNONS;
         if final_fee > self.max_fee_shannons {
@@ -728,14 +831,23 @@ pub fn outpoint_id(op: &OutPoint) -> String {
 }
 
 pub(crate) async fn occupied_outpoints(state: &FaucetState) -> std::collections::HashSet<String> {
-    // Best-effort read; a failure yields an empty set, and the PRIMARY KEY on
-    // input_occupancies still backstops double occupancy at persist time.
-    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+    // Keep ALL recorded occupancies (including confirmed batches) as a
+    // deliberate defence-in-depth against indexer lag / chain reorgs ever
+    // offering an already-occupied outpoint again. Best-effort read; a
+    // failure yields an empty set and the PRIMARY KEY on input_occupancies
+    // still backstops double occupancy at persist time.
+    let rows: Vec<(Vec<u8>, i64)> = match sqlx::query_as(
         "SELECT tx_hash, output_index FROM input_occupancies",
     )
     .fetch_all(&state.pool)
     .await
-    .unwrap_or_default();
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(error = %e, "failed to read input occupancies; relying on PK backstop");
+            Vec::new()
+        }
+    };
     rows.iter()
         .map(|(h, i)| format!("{}:{}", hex_encode(h), i))
         .collect()
@@ -786,8 +898,17 @@ impl fmt::Debug for PudgeEngine {
 
 impl PudgeEngine {
     pub fn connect(cfg: &PudgeConfig) -> Result<Self, PudgeError> {
+        Self::connect_with_cell_dep_cache(cfg, None)
+    }
+
+    /// Like `connect`, optionally caching the resolved sighash cell dep on
+    /// local disk so warm restarts skip re-downloading the genesis block.
+    pub fn connect_with_cell_dep_cache(
+        cfg: &PudgeConfig,
+        cache_path: Option<&Path>,
+    ) -> Result<Self, PudgeError> {
         Ok(Self {
-            inner: Arc::new(PudgeInner::connect(cfg)?),
+            inner: Arc::new(PudgeInner::connect_with_cache(cfg, cache_path)?),
         })
     }
 
@@ -834,27 +955,31 @@ impl TxEngine for PudgeEngine {
 /// JSON-RPC error is a definite rejection unless the node already knows the
 /// transaction (Duplicate / already in pool or chain -> Accepted).
 pub struct PudgeNode {
-    rpc: String,
+    client: CkbRpcClient,
 }
 
 impl PudgeNode {
     pub fn new(engine: &PudgeEngine) -> Self {
         Self {
-            rpc: engine.inner.rpc.clone(),
+            client: engine.inner.client.clone(),
         }
     }
 
     /// Shared node adapter for any asset built on the same gated Pudge RPC
     /// (native CKB and cWBTC batches share the exact same broadcast /
-    /// status-by-hash semantics).
+    /// status-by-hash semantics). Reuses one pooled HTTP client with explicit
+    /// connect/total timeouts across calls.
     pub fn from_rpc(rpc: String) -> Self {
-        Self { rpc }
+        Self {
+            client: new_rpc_client(&rpc, RPC_TIMEOUT)
+                .unwrap_or_else(|_| CkbRpcClient::new(rpc.as_str())),
+        }
     }
 }
 
 impl MockNode for PudgeNode {
     fn send_transaction(&self, tx_hash: &str, tx_hex: &[u8]) -> RpcOutcome {
-        if let Err(e) = verify_network(&CkbRpcClient::new(self.rpc.as_str())) {
+        if let Err(e) = verify_network(&self.client) {
             // Definite mismatch: never broadcast to a non-Pudge endpoint.
             return map_gate_error(&e);
         }
@@ -864,10 +989,10 @@ impl MockNode for PudgeNode {
                 return RpcOutcome::Rejected(format!("persisted bytes are not a CKB transaction: {e}"))
             }
         };
-        let client = CkbRpcClient::new(self.rpc.as_str());
         let json_tx = json::Transaction::from(tx);
         map_send_result(
-            client.send_transaction(json_tx, Some(json::OutputsValidator::Passthrough)),
+            self.client
+                .send_transaction(json_tx, Some(json::OutputsValidator::Passthrough)),
             tx_hash,
         )
     }
@@ -877,8 +1002,7 @@ impl MockNode for PudgeNode {
             Ok(h) => h,
             Err(e) => return RpcOutcome::Unclear(format!("bad persisted hash: {e}")),
         };
-        let client = CkbRpcClient::new(self.rpc.as_str());
-        map_status_result(client.get_transaction(hash))
+        map_status_result(self.client.get_transaction(hash))
     }
 }
 
@@ -1116,5 +1240,41 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_client_total_timeout_aborts_hung_http_response() {
+        use axum::{routing::post, Json, Router};
+        use std::time::Instant;
+
+        // Handler sleeps 600ms before responding; client total timeout is 150ms.
+        let app = Router::new().route(
+            "/",
+            post(|Json(req): Json<serde_json::Value>| async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Json(serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":{}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = new_rpc_client(&format!("http://{addr}"), Duration::from_millis(150)).unwrap();
+        let t0 = Instant::now();
+        let res = tokio::task::spawn_blocking(move || verify_network(&client))
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "hung RPC call must fail rather than hang");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "RPC timeout did not abort hung call promptly: {elapsed:?}"
+        );
+
+        // Invalid URL returns a typed error instead of panicking.
+        assert!(new_rpc_client("not a url", RPC_TIMEOUT).is_err());
+        handle.abort();
     }
 }

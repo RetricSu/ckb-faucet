@@ -281,9 +281,32 @@ pub async fn connect(db: &str) -> Result<SqlitePool, sqlx::Error> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
         .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = SqlitePoolOptions::new().connect_with(opts).await?;
+    let pool = SqlitePoolOptions::new()
+        // Headroom over sqlx's default 10: a burst of writers holding pooled
+        // connections while waiting on SQLite's single writer lock must not
+        // starve WAL read-only GETs of pooled connections. SQLite still runs
+        // at most one writer at a time.
+        .max_connections(32)
+        // Fail fast instead of sqlx's default 30s pool queue when overloaded.
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        .connect_with(opts)
+        .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     Ok(pool)
+}
+
+/// IP identity used for per-IP quotas and `source_ip` persistence. IPv4 is
+/// stored as its canonical address; IPv6 is aggregated to its /64 network
+/// prefix so one subscriber prefix cannot mint billions of per-IP buckets
+/// (and stored rows keep less precise location data).
+pub fn quota_ip_key(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4).to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).to_string()
+        }
+    }
 }
 
 impl FaucetState {
@@ -427,11 +450,12 @@ pub async fn submit_claim(
     claim: NewClaim,
 ) -> SubmitResult<(ClaimRow, bool)> {
     let now = (state.now)();
+    let source_key = quota_ip_key(source);
     let mut tx = WriteTx::begin(&state.pool).await?;
     let result = claim_work(
         &mut tx,
         &claim,
-        source,
+        &source_key,
         now,
         &state.quotas,
         state.mode,
@@ -455,7 +479,7 @@ pub async fn submit_claim(
 async fn claim_work(
     tx: &mut WriteTx,
     claim: &NewClaim,
-    source: IpAddr,
+    source_key: &str,
     now: i64,
     quotas: &QuotaConfig,
     mode: ServiceMode,
@@ -491,7 +515,7 @@ async fn claim_work(
     }
 
     // 2. Quota checks inside the same write transaction (occupation is immediate).
-    check_quota(tx, claim, source, now, quotas).await?;
+    check_quota(tx, claim, source_key, now, quotas).await?;
 
     // 3. Insert; the UNIQUE index on request_id is the backstop against
     //    duplicate queueing if a retry races past step 1.
@@ -507,7 +531,7 @@ async fn claim_work(
     .bind(claim.lock.hash_type as i64)
     .bind(&claim.lock.args[..])
     .bind(claim.amount_base)
-    .bind(source.to_string())
+    .bind(source_key)
     .bind(now)
     .execute(&mut **tx)
     .await?
@@ -529,7 +553,7 @@ const FIND_BY_ID: &str =
 async fn check_quota(
     tx: &mut WriteTx,
     claim: &NewClaim,
-    source: IpAddr,
+    source_key: &str,
     now: i64,
     q: &QuotaConfig,
 ) -> SubmitResult<()> {
@@ -560,7 +584,7 @@ async fn check_quota(
                 "SELECT COALESCE(SUM(amount_base), 0) FROM claims \
                  WHERE asset = 'ckb' AND source_ip = ? AND created_at > ?",
             )
-            .bind(source.to_string())
+            .bind(source_key)
             .bind(now - DAY)
             .fetch_one(&mut **tx)
             .await?
@@ -595,7 +619,7 @@ async fn check_quota(
             let recent_ip: i64 = sqlx::query(
                 "SELECT COUNT(*) FROM claims WHERE asset = 'cwbtc' AND source_ip = ? AND created_at > ?",
             )
-            .bind(source.to_string())
+            .bind(source_key)
             .bind(now - q.cwbtc_ip_cooldown)
             .fetch_one(&mut **tx)
             .await?
@@ -623,7 +647,7 @@ async fn check_quota(
             let ip_24h: i64 = sqlx::query(
                 "SELECT COUNT(*) FROM claims WHERE asset = 'cwbtc' AND source_ip = ? AND created_at > ?",
             )
-            .bind(source.to_string())
+            .bind(source_key)
             .bind(now - DAY)
             .fetch_one(&mut **tx)
             .await?

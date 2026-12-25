@@ -7,6 +7,48 @@
 
 ---
 
+## 修复落地状态（后续 PR 更新）
+
+> 下文 §0–§5 保留的是审计基线 `c7a07cf` 的原始发现与压测数字（历史记录，其中代码行号/行为描述对应修复前）。**当前 PR 已落地修复如下**；修复后对比证据见 [`../evidence/task-6a3f7029a8-api-hardening-after-bench.json`](../evidence/task-6a3f7029a8-api-hardening-after-bench.json)（同一压测脚本 `faucet/scripts/api_security_bench.py`、同一台 macOS arm64 8 核机器、同口径 release `local-mock` 二进制）。
+
+| 审计项 | 本 PR 处理 | 状态 |
+| --- | --- | --- |
+| §2.1 日志洪峰 + Docker 无日志轮转 | `compose.yaml` 内置 `json-file` `max-size: 50m, max-file: 3`（单容器日志上限 ~150 MB）；4xx 改为中间件单行 `info`（5xx 仍 `error`），handler 拒绝明细与 XFF 400 降为 `debug`；`/api/claims/{id}`、`/api/claims/history`、`/api/stats` 纳入低噪声路径 | **代码已修** |
+| §2.1 `/api/stats` 无访问日志/安全头 | `/api/stats` 拆成独立子路由挂同一 `log_http_request` 中间件后 `merge`（不重复包装其他路由），`Cache-Control: no-store`、安全头与 debug 级访问日志齐全 | **代码已修** |
+| §2.6 500 `detail` 泄露 sqlx 错误、`detail` 无界回显 | `Internal` 的 `detail` 固定 `"internal error"`；其余 `detail` 经 `sanitize_log_field(..., 256)` 限长并转义控制字符 | **代码已修** |
+| §2.7 安全头与动态接口缓存头缺失 | 中间件统一给全部响应加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: strict-origin-when-cross-origin`；`/api/*` 与 `/healthz` 加 `Cache-Control: no-store`（HTML 保持 `no-cache`、hash 资源保持 `immutable`） | **代码已修** |
+| 请求体默认 2 MiB 偏大 | `POST /api/claims` 显式 `DefaultBodyLimit` 16 KiB，超限在进 handler 前返回 413 | **代码已修** |
+| §2.2 写入洪峰下只读被池耗尽 / 30s 排队 | `connect()` 连接池 `max_connections=32`、`acquire_timeout=10s`（写者仍由 `BEGIN IMMEDIATE` 串行） | **代码已修** |
+| §2.3 IPv6 `/64` 轮换绕过单 IP 额度 | 新增 `quota_ip_key`：IPv6 按 `/64` 网络地址计额与存 `source_ip`，IPv4 与 IPv4-mapped IPv6 按规范地址；含 HTTP 层 `/64` 共享配额与跨 `/64` 隔离测试 | **代码已修**（注意：升级切换前已存的历史 IPv6 完整地址行不会重写，切换瞬间旧 IPv6 行的当窗计数不并入新 `/64` key） |
+| §2.4 RPC 无超时、每次新建 client、无界串行故障扫描、跨资产 `?` 连坐、串行 reconcile、无 tick 超时/追发 | 节点与索引器全部改用 `with_builder` 复用连接池 client（connect 10s、常规调用总超时 30s、冷启动创世块 120s）；CKB 与 cWBTC 候选 cell 扫描区分 RPC 故障与 cell 失效，连续 3 次 RPC 故障即早停报错；`build_batch` 错误按资产隔离记日志继续；`reconcile` 以最多 5 路并发查 `get_transaction`、按 id 顺序串行落库；`run` 包 180s `timeout` 并设 `MissedTickBehavior::Skip` | **代码已修** |
+| §2.5 热重启重复拉 2.3MB 创世块 + 无优雅停机 | 新增 `<db>.pudge-cell-dep.json` 持久卷缓存（按钉死 `PUDGE_GENESIS_HASH` 键控、原子写、失败仅告警不回退失败；启动仍实时 `verify_network` 校验 chain+genesis）；`main.rs` 接 `with_graceful_shutdown` 监听 SIGINT/SIGTERM | **代码已修**（首次冷启动仍需拉一次创世块；二进制级测试覆盖冷启动→SIGTERM 0 退出→热启动零 `get_block_by_number`→篡改缓存 `genesis_hash` 强制回源） |
+| A3 `/api/stats` 公网防呆 | 默认仍为 `false`；新增 `faucet/deploy/nginx.conf.example` 在公网入口显式 `location = /api/stats { return 404; }` 并写清内网抓取方式（`MONITORING.md`） | **默认关闭 + 入口配置样例** |
+| A2 / A4 ingress 限流、超时、连接数上限、TLS、XFF 覆盖、防火墙防直连 | 新增可直接套用的完整 `faucet/deploy/nginx.conf.example`：`POST /api/claims` 10 r/s（burst 20）与 `/api/` 30 r/s（burst 60）限流、`limit_conn` 40、header/body 超时 10s、`X-Forwarded-For $remote_addr` 覆盖防伪造、upstream keep-alive；README 与 `.env.example` 写明配套 `FAUCET_TRUSTED_PROXY_HOPS=1` 与防火墙要求 | **提供仓库内配置样例，线上部署需运维套用** |
+| 应用内是否加 IP 令牌桶限流 | **刻意不加在 Axum 进程内**：限流放在 ingress 后，4xx 在到达 Axum/SQLite 前就被拦下且不消耗池连接；进程内再维护一份 IP 限流状态反而增加内存面与代理口径耦合 | **由 nginx 样例承担** |
+
+**刻意不改、保持兼容的项（说明理由）**：
+- `GET /api/claims/{id}` 响应保留 `request_id`：它是 `faucet/README.md` 已公开文档化字段，外部脚本可能用它对账；审计已分析 UUIDv4 不可猜、已建单后重放不改状态不重复发币，泄露风险可忽略，删字段的兼容代价大于收益。`rejection_reason` 同理保留（前端失败原因展示依赖 `app.js:1358`，且已做 `escapeHtml`）。
+- `occupied_outpoints` **未按批次状态过滤**：实施时发现 `tests/pudge_cwbtc.rs` 专门锁定“即便批次 `confirmed` 且索引器仍列出该 cell，`input_occupancies` 有占用记录就绝不复用”——这是防索引滞后与链重组重花的刻意防线，保留全量占用记录（仅补了查询失败时的 `warn!` 可见性，主键兜底不变）。
+- CKB 全局额度策略未改默认值：是否增设 CKB 全局 24h 硬顶属于产品策略变更（会影响活动高峰正常开发者），本次只修掉 IPv6 轮换绕过与入口请求速率限制；若后续要防“多源薅空测试 CKB 热钱包”，产品确认后再加一个全局 24h 上限参数即可。
+
+**修复前后本地同口径对比（单台共享开发机，含客户端 GIL 波动，供方向参考）**：
+
+| 指标 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 429 洪峰日志行数 / 请求 | 2.0（两行 WARN） | **1.0**（一行 INFO） |
+| 400 洪峰日志行数 / 请求 | 2.0（两行 WARN） | **1.0**（一行 INFO） |
+| 400 洪峰单请求平均日志字节（`RUST_LOG=faucet=info`） | 359.0 B/req | **158.0 B/req**（-56%） |
+| 4xx 洪峰在 `RUST_LOG=faucet=warn` 下的日志字节 | 全量 2 行 WARN/req | **0 字节** |
+| `GET /api/claims/history`（默认）c20 RPS（p95） | 3,968（7.7ms） | **5,329**（5.8ms） |
+| `GET /api/claims/{id}` c20 RPS（p95） | 9,434（4.8ms） | **12,506**（3.5ms） |
+| `POST /api/claims` 多源并发（c25–c500）错误率 | 0%（全 200） | **0%（全 200，0 个 5xx）** |
+| `/api/config` 等动态 GET 的 `Cache-Control` | `null` | `no-store` |
+| 500 `detail` | 原始 sqlx 错误文本 | `"internal error"` |
+
+（注：修复前报告中的 3 MiB body 413 在修复后仍返回 413，但因服务端在收满 body 前即拒绝并关闭连接，超大包发送端可能观察到 BrokenPipe/early close——这是早拒绝的正常现象；16 KiB 边界已由 Rust 集成测试用 32 KiB body 精确断言 413。）
+
+---
+
 ## 0. 结论速览
 
 1. **整体安全底子不错，API 面小且收敛**：默认只有 5 个 HTTP 路由（`POST /api/claims`、`GET /api/claims/history`、`GET /api/claims/{id}`、`GET /api/config`、`GET /healthz`）+ 静态页；`/api/stats` 默认关闭。SQL 全参数化、`source_ip` 不外泄、日志字段做了控制字符转义与截断、JSON body 默认上限 2 MiB、无 CORS 放行、无 Cookie 鉴权（CSRF 无借力点）、容器默认绑 `127.0.0.1` 且非 root + `cap_drop: ALL` + `no-new-privileges`、私钥只从 0600 文件挂载且不写日志、SQLite 写事务做了取消安全处理（`WriteTx`）。

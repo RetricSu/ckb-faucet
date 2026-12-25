@@ -1,5 +1,5 @@
 //! Optional cached queue statistics on the existing HTTP router.
-use axum::{routing::get, Json, Router};
+use axum::{middleware, routing::get, Json, Router};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ async fn queue(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
     Ok(json!({"updated_at": now(), "claims": counts}))
 }
 
-pub fn attach(app: Router, pool: SqlitePool, enabled: bool) -> Router {
+pub fn attach(app: Router, pool: SqlitePool, enabled: bool, hops: u8) -> Router {
     if !enabled {
         return app;
     }
@@ -39,13 +39,20 @@ pub fn attach(app: Router, pool: SqlitePool, enabled: bool) -> Router {
         "version": 1, "queue": null
     })));
     let read = cache.clone();
-    let app = app.route("/api/stats", get(move || {
-        let read = read.clone();
-        async move {
-            let snapshot = read.read().await.clone();
-            ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(snapshot))
-        }
-    }));
+    // Build a sub-router with its own logging/security-header layer so merging
+    // never double-applies the middleware to routes already in `app`.
+    let stats = Router::new()
+        .route("/api/stats", get(move || {
+            let read = read.clone();
+            async move {
+                let snapshot = read.read().await.clone();
+                ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(snapshot))
+            }
+        }))
+        .layer(middleware::from_fn(move |req, next| {
+            faucet::routes::log_http_request(hops, req, next)
+        }));
+    let app = app.merge(stats);
     tokio::spawn(async move {
         loop {
             let result = queue(&pool).await.unwrap_or(Value::Null);
@@ -89,7 +96,7 @@ mod tests {
             cwbtc_real: true,
         });
         for enabled in [false, true] {
-            let app = attach(faucet::routes::router(state.clone()), pool.clone(), enabled);
+            let app = attach(faucet::routes::router(state.clone()), pool.clone(), enabled, 0);
             let get = |path: &'static str| Request::builder().uri(path).body(Body::empty()).unwrap();
             let health = app.clone().oneshot(get("/healthz")).await.unwrap();
             assert_eq!(health.status(), 200);
@@ -97,6 +104,8 @@ mod tests {
             if enabled {
                 assert_eq!(stats.status(), 200);
                 assert_eq!(stats.headers()["cache-control"], "no-store");
+                // Proves the route passes through shared access/security middleware.
+                assert_eq!(stats.headers()["x-content-type-options"], "nosniff");
             } else {
                 assert_eq!(stats.status(), 404);
             }

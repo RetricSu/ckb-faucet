@@ -5,6 +5,7 @@
 /faucet/target
 /faucet/*.db
 /faucet/*.db-*
+/faucet/*.pudge-cell-dep.json
 /faucet/.env
 /faucet/.env.local
 # 本任务（CKB 批量验证）：本地秘密配置、工具 target、临时/复跑证据目录

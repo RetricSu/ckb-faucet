@@ -989,3 +989,173 @@ async fn definite_rejection_and_input_conflict_are_terminal() {
         std::fs::remove_file(&db).ok();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Fault isolation and bounded concurrent reconciliation
+// ---------------------------------------------------------------------------
+
+struct CkbFailingEngine {
+    inner: MockEngine,
+    fail_ckb: AtomicBool,
+}
+
+impl faucet::engine::TxEngine for CkbFailingEngine {
+    fn supports(&self, asset: faucet::Asset) -> bool {
+        faucet::engine::TxEngine::supports(&self.inner, asset)
+    }
+
+    fn build_tx<'a>(
+        &'a self,
+        state: &'a FaucetState,
+        claims: &'a [faucet::ClaimRow],
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<faucet::engine::BuiltTx>, faucet::engine::EngineError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        if self.fail_ckb.load(Ordering::SeqCst)
+            && claims.first().map(|c| c.asset.as_str()) == Some("ckb")
+        {
+            Box::pin(async {
+                Err(faucet::engine::EngineError::Message(
+                    "injected CKB build failure".into(),
+                ))
+            })
+        } else {
+            faucet::engine::TxEngine::build_tx(&self.inner, state, claims)
+        }
+    }
+}
+
+#[tokio::test]
+async fn ckb_build_error_does_not_block_cwbtc_batch_in_same_tick() {
+    let db = temp_db("asset-isolation");
+    let state = test_state(&db).await;
+    seed_mock_inputs(&state, "asset-isolation", 4, 4).await.unwrap();
+    let app = build_app(state.clone());
+
+    let (s1, b1) = post_claim(
+        &app,
+        ip(11),
+        ckb_req("iso-ckb", &LockScript::short_address(&[0x61; 20]), 10_000),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    let (s2, b2) = post_claim(
+        &app,
+        ip(12),
+        cwbtc_req("iso-cwbtc", &LockScript::short_address(&[0x62; 20])),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+
+    let engine = Arc::new(CkbFailingEngine {
+        inner: MockEngine::new(),
+        fail_ckb: AtomicBool::new(true),
+    });
+    let sender = Sender::new(
+        state.clone(),
+        Arc::new(LocalNode::new(Duration::ZERO)),
+        engine.clone(),
+        SenderConfig {
+            max_recipients: 100,
+            poll_interval: Duration::from_millis(50),
+            confirm_after: Duration::ZERO,
+            replay_base: Duration::from_secs(2),
+            replay_max: Duration::from_secs(10),
+        },
+    );
+
+    // Tick 1: CKB build fails, cWBTC must still build and broadcast in the same tick.
+    let r1 = sender.tick().await.unwrap();
+    assert_eq!(r1.batches_created, 1, "cWBTC batch built despite CKB failure");
+    let ckb_id = b1["id"].as_i64().unwrap();
+    let cwbtc_id = b2["id"].as_i64().unwrap();
+    let (_, ckb_body) = get_claim(&app, ckb_id).await;
+    let (_, cwbtc_body) = get_claim(&app, cwbtc_id).await;
+    assert_eq!(ckb_body["status"], "queued", "failed CKB stays queued, not failed");
+    assert_eq!(cwbtc_body["status"], "broadcast", "cWBTC was batched and broadcast");
+
+    // Tick 2: once CKB recovers it is also batched and broadcast.
+    engine.fail_ckb.store(false, Ordering::SeqCst);
+    let r2 = sender.tick().await.unwrap();
+    assert_eq!(r2.batches_created, 1, "recovered CKB batches on next tick");
+    let (_, ckb_body2) = get_claim(&app, ckb_id).await;
+    assert_eq!(ckb_body2["status"], "broadcast");
+
+    drop(sender);
+    state.pool.close().await;
+    std::fs::remove_file(&db).ok();
+    for suffix in ["-wal", "-shm"] {
+        std::fs::remove_file(format!("{db}{suffix}")).ok();
+    }
+}
+
+struct SlowStatusNode {
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_seen: std::sync::atomic::AtomicUsize,
+}
+
+impl MockNode for SlowStatusNode {
+    fn send_transaction(&self, _tx_hash: &str, _tx_hex: &[u8]) -> RpcOutcome {
+        RpcOutcome::Accepted
+    }
+
+    fn tx_status(&self, _tx_hash: &str) -> RpcOutcome {
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_seen.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(60));
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        RpcOutcome::Accepted
+    }
+}
+
+#[tokio::test]
+async fn reconcile_status_lookups_run_concurrently_with_bound() {
+    let db = temp_db("reconcile-concurrency");
+    let state = test_state(&db).await;
+    // 10 in-flight broadcast batches for reconcile to check by hash.
+    for i in 0..10u8 {
+        sqlx::query(
+            "INSERT INTO batches (asset, tx_hash, tx_hex, status, created_at) \
+             VALUES ('ckb', ?, x'00', 'broadcast', 1)",
+        )
+        .bind(format!("0x{}", format!("{:02}", i).repeat(32)))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    let node = Arc::new(SlowStatusNode {
+        in_flight: std::sync::atomic::AtomicUsize::new(0),
+        max_seen: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(MockEngine::new()),
+        SenderConfig {
+            max_recipients: 100,
+            poll_interval: Duration::from_millis(50),
+            confirm_after: Duration::ZERO,
+            replay_base: Duration::from_secs(2),
+            replay_max: Duration::from_secs(10),
+        },
+    );
+
+    let r = sender.tick().await.unwrap();
+    assert_eq!(r.batches_created, 0, "no queued claims to build");
+    let max_seen = node.max_seen.load(Ordering::SeqCst);
+    assert!(
+        (2..=5).contains(&max_seen),
+        "status lookups should run concurrently but bounded at 5, observed max_in_flight={max_seen}"
+    );
+
+    drop(sender);
+    state.pool.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::remove_file(format!("{db}{suffix}")).ok();
+    }
+}

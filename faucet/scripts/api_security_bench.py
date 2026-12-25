@@ -343,13 +343,17 @@ def main():
         out["stats_endpoint"] = {
             "enabled_status": st,
             "cache_control": hdrs.get("cache-control"),
-            "logged_in_access_log": "/api/stats" in new_log,
+            "logged_in_info_log": "/api/stats" in new_log,
+            "x_content_type_options": hdrs.get("x-content-type-options"),
             "sample_keys": list(json.loads(body_b).keys()),
         }
         # Confirm /api/stats 404 when disabled is covered by Rust tests; test CORS & body limits here:
         st_txt, hdrs_txt, _, _ = req_once(port, "POST", "/api/claims", '{"asset":"ckb"}', ip="203.0.113.1", content_type="text/plain")
-        big_body = json.dumps({"asset": "ckb", "address": "x", "amount": 10000, "request_id": "z" * (3 * 1024 * 1024)})
-        st_big, _, _, _ = req_once(port, "POST", "/api/claims", big_body, ip="203.0.113.2")
+        big_body = json.dumps({"asset": "ckb", "address": "x", "amount": 10000, "request_id": "z" * 20_000})
+        try:
+            st_big, _, _, _ = req_once(port, "POST", "/api/claims", big_body, ip="203.0.113.2")
+        except Exception as e:
+            st_big = "early_close:" + type(e).__name__
         st_opt, hdrs_opt, _, _ = req_once(port, "OPTIONS", "/api/claims", None, ip="203.0.113.3")
         st_orig, hdrs_orig, _, _ = req_once(port, "GET", "/api/claims/history", None, ip="203.0.113.4")
         acao = [k for k in hdrs_orig if k.lower() == "access-control-allow-origin"]
@@ -507,7 +511,7 @@ def main():
 
         # 400 invalid-request flood: default info logging vs RUST_LOG=error (suppressing warn logs)
         out["invalid_400_flood_logging_impact"] = {}
-        for label, rlog in [("faucet_info_default", "faucet=info"), ("faucet_error_no_warn", "faucet=error")]:
+        for label, rlog in [("faucet_info_default", "faucet=info"), ("faucet_warn_no_info", "faucet=warn")]:
             db2 = os.path.join(tmp, "bench400_%s.db" % label)
             lp = os.path.join(tmp, "log400_%s.log" % label)
             p2, lf2, port2 = start_server(db2, lp, rust_log=rlog, sender=False)

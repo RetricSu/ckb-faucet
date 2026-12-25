@@ -31,6 +31,7 @@
 mod monitor_api;
 
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use faucet::config::{usage, FaucetConfig};
@@ -123,9 +124,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Connect + gate the node and load key file(s) up front so wallet
         // separation (cWBTC wallet != CKB wallet) and 0600 permissions are
         // enforced even in intake-only (--no-sender) real mode.
-        let engine = PudgeRealEngine::connect(
+        // Cache the resolved sighash cell dep next to the DB on the persistent
+        // volume so warm restarts skip re-downloading the ~2.3 MB genesis block.
+        let cell_dep_cache = PathBuf::from(format!("{db}.pudge-cell-dep.json"));
+        let engine = PudgeRealEngine::connect_with_cell_dep_cache(
             pudge,
             if real_cwbtc { Some(&cwbtc_pudge) } else { None },
+            Some(&cell_dep_cache),
         )
         .map_err(|e| format!("real Pudge mode: cannot connect/gate node: {e}"))?;
         // Claim the dedicated DB for real Pudge mode even under --no-sender,
@@ -210,7 +215,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let app = router_with_proxy_hops(state.clone(), resolved.trusted_proxy_hops);
-    let app = monitor_api::attach(app, state.pool.clone(), resolved.stats_enabled);
+    let app = monitor_api::attach(app, state.pool.clone(), resolved.stats_enabled, resolved.trusted_proxy_hops);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!(
         addr = %addr,
@@ -222,8 +227,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+/// Resolve on SIGINT (Ctrl+C) or SIGTERM (`docker compose stop`) so in-flight
+/// short HTTP requests can finish before the process exits (within Compose's
+/// `stop_grace_period: 30s`).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    info!("faucet shutdown signal received; draining in-flight HTTP requests");
 }
 
 #[cfg(test)]

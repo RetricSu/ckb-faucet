@@ -1202,3 +1202,139 @@ async fn failed_persistence_never_broadcasts() {
     assert_eq!(count(&state, "SELECT COUNT(*) FROM input_occupancies").await, 0);
     std::fs::remove_file(&db).ok();
 }
+
+// ---------------------------------------------------------------------------
+// Candidate liveness RPC failure circuit breaker (offline stub)
+// ---------------------------------------------------------------------------
+
+fn liveness_stub_genesis() -> Value {
+    let script =
+        json!({"code_hash": format!("0x{}", "00".repeat(32)), "hash_type": "type", "args": "0x"});
+    let cell = |t: Value| json!({"capacity": "0x0", "lock": script, "type": t});
+    let tx = |outputs: Vec<Value>| {
+        let n = outputs.len();
+        let data = vec!["0x"; n];
+        json!({
+            "hash": format!("0x{}", "55".repeat(32)), "version": "0x0", "cell_deps": [], "header_deps": [],
+            "inputs": [{"previous_output": {"tx_hash": format!("0x{}", "00".repeat(32)), "index": "0xffffffff"}, "since": "0x0"}],
+            "outputs": outputs, "outputs_data": data, "witnesses": []
+        })
+    };
+    json!({
+        "header": {
+            "hash": format!("0x{}", "44".repeat(32)), "version": "0x0", "compact_target": "0x1", "timestamp": "0x0", "number": "0x0",
+            "epoch": "0x0", "parent_hash": format!("0x{}", "00".repeat(32)),
+            "extra_hash": format!("0x{}", "00".repeat(32)),
+            "dao": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "transactions_root": format!("0x{}", "00".repeat(32)),
+            "witnesses_root": format!("0x{}", "00".repeat(32)),
+            "uncles_root": format!("0x{}", "00".repeat(32)),
+            "proposals_hash": format!("0x{}", "00".repeat(32)),
+            "nonce": "0x0", "uncles_count": "0x0", "proposals_count": "0x0"
+        },
+        "uncles": [], "proposals": [],
+        "transactions": [
+            tx(vec![
+                cell(Value::Null),
+                cell(json!({"code_hash": "0x00000000000000000000000000000000000000000000000000545950455f4944", "hash_type": "type", "args": "0x8536c9d5d908bd89fc70099e4284870708b6632356aad98734fcf43f6f71c304"})),
+                cell(json!({"code_hash": format!("0x{}", "22".repeat(32)), "hash_type": "type", "args": "0x"})),
+                cell(Value::Null),
+                cell(json!({"code_hash": format!("0x{}", "33".repeat(32)), "hash_type": "type", "args": "0x"})),
+            ]),
+            tx(vec![cell(Value::Null), cell(Value::Null)])
+        ]
+    })
+}
+
+#[tokio::test]
+async fn engine_aborts_candidate_scan_after_consecutive_rpc_failures() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone)]
+    struct FailLiveCellStub {
+        live_cell_calls: Arc<AtomicUsize>,
+    }
+
+    async fn handler(State(stub): State<FailLiveCellStub>, Json(req): Json<Value>) -> Json<Value> {
+        let method = req["method"].as_str().unwrap_or("");
+        let params = req["params"].as_array().cloned().unwrap_or_default();
+        match method {
+            "get_blockchain_info" => Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{
+                "chain": faucet::pudge::PUDGE_CHAIN_NAME, "alerts": [], "difficulty": "0x1", "epoch": "0x1",
+                "is_initial_block_download": false, "median_time": "0x1"
+            }})),
+            "get_block_hash" => Json(json!({"jsonrpc":"2.0","id":req["id"],"result": faucet::pudge::PUDGE_GENESIS_HASH})),
+            "get_block_by_number" => Json(json!({"jsonrpc":"2.0","id":req["id"],"result": liveness_stub_genesis()})),
+            "get_indexer_tip" => Json(json!({"jsonrpc":"2.0","id":req["id"],"result": {
+                "block_hash": format!("0x{}", "11".repeat(32)), "block_number": "0x1000"
+            }})),
+            "get_cells" => {
+                // 10 confirmed-looking candidate cells owned by the queried lock.
+                let lock_script = params[0]["script"].clone();
+                let objects: Vec<Value> = (0..10u8)
+                    .map(|i| json!({
+                        "block_number": "0x10",
+                        "out_point": {"index": "0x0", "tx_hash": format!("0x{}", format!("{:02}", i + 1).repeat(32))},
+                        "output": {
+                            "capacity": format!("0x{:x}", 100_000u64 * CKB_SHANNONS),
+                            "lock": lock_script,
+                            "type": null
+                        },
+                        "output_data": "0x",
+                        "tx_index": "0x0"
+                    }))
+                    .collect();
+                Json(json!({"jsonrpc":"2.0","id":req["id"],"result": {"last_cursor": "0x", "objects": objects}}))
+            }
+            "get_live_cell" => {
+                stub.live_cell_calls.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"jsonrpc":"2.0","id":req["id"],"error": {"code": -32000, "message": "simulated node outage"}}))
+            }
+            _ => Json(json!({"jsonrpc":"2.0","id":req["id"],"error": {"code": -32601, "message": "unknown method"}})),
+        }
+    }
+
+    let stub_state = FailLiveCellStub { live_cell_calls: Arc::new(AtomicUsize::new(0)) };
+    let app = Router::new().route("/", post(handler)).with_state(stub_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    let dir = std::env::temp_dir().join(format!("faucet-liveness-breaker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secrets = write_secrets(
+        &dir,
+        "ckb.json",
+        0o600,
+        &json!({"private_key": format!("0x{}", "42".repeat(32)), "address": ""}).to_string(),
+    );
+    let cfg = faucet::pudge::PudgeConfig {
+        rpc: format!("http://{addr}"),
+        indexer: format!("http://{addr}"),
+        secrets_path: secrets,
+        ..Default::default()
+    };
+    let engine = tokio::task::spawn_blocking(move || PudgeEngine::connect(&cfg))
+        .await
+        .unwrap()
+        .unwrap();
+    let db = temp_db("liveness-breaker");
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    let claims = vec![claim_row(1, "ckb", 10_000, &[0x11; 20])];
+
+    let err = engine.build_tx(&state, &claims).await.unwrap_err();
+    assert!(
+        err.to_string().contains("consecutive get_live_cell RPC failures"),
+        "expected early circuit-break error, got: {err}"
+    );
+    assert_eq!(
+        stub_state.live_cell_calls.load(Ordering::SeqCst),
+        3,
+        "must abort after 3 consecutive RPC failures instead of scanning all 10 cells"
+    );
+
+    handle.abort();
+    state.pool.close().await;
+    std::fs::remove_file(&db).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}

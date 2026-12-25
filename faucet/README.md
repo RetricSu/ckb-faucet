@@ -68,7 +68,9 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 
 ## 4. 持久 SQLite 卷、迁移先行与单发送器约束
 
-- **持久化**：容器内数据库固定为 `/var/lib/faucet/pudge-dual.db`，挂载命名卷 `pudge-faucet-data`；WAL + `synchronous=FULL` + `busy_timeout(5s)`。`input_occupancies` 主键是防止同一 outpoint 被两批双花的最后防线。
+- **持久化与连接池**：容器内数据库固定为 `/var/lib/faucet/pudge-dual.db`，挂载命名卷 `pudge-faucet-data`；WAL + `synchronous=FULL` + `busy_timeout(5s)`；SQLite 连接池 `max_connections=32`、`acquire_timeout=10s`（写者仍由 `BEGIN IMMEDIATE` 串行，更大池子避免写请求排队时饿死只读 GET）。`input_occupancies` 主键是防止同一 outpoint 被两批双花的最后防线（含已确认批次在内的全部占用记录都会保留用于选币排除，防索引滞后/重组重花）。
+- **启动加速（cell dep 缓存）**：实模式启动会把经节点门禁校验后解析出的 sighash `cell_dep` 缓存在同目录的 `<FAUCET_DB>.pudge-cell-dep.json`（容器内 `/var/lib/faucet/pudge-dual.db.pudge-cell-dep.json`，位于持久卷）。热重启不再重复下载约 2.3 MB 创世块；首次冷启动仍需拉取一次（120s 超时），此后每次重启仍会实时校验节点 chain 与创世哈希。缓存文件记录的 `genesis_hash` 不等于钉死的 `PUDGE_GENESIS_HASH` 时自动忽略回源重拉；缓存写失败不影响启动。
+- **优雅停机**：进程监听 `SIGINT`/`SIGTERM`（如 `docker compose stop`），收到信号后停止接新连接并让在途短 HTTP 请求收尾，正常退出码为 `0`（配合默认 `stop_grace_period: 30s`）。
 - **迁移先行与多实例启动**：`connect()` 启动时自动执行 `sqlx::migrate!("./migrations")`。多进程同库启动时（见 [吞吐实测](../docs/pudge-concurrency-throughput-benchmark.md)），**先启动一个实例完成建库/迁移并健康检查，再启动其余只接单副本**，避免空库并发迁移竞态。已应用迁移（`0001`–`0004`）绝不修改或重算 checksum；新表结构只追加新序号迁移。
 - **旧 mock 库拒绝混用**：`meta.sender_mode` 标记互斥；无标记但含 `mock_inputs` 行或已有申请/批次行的旧库，在实模式启动时直接报错退出。运维切换前请使用全新专用库，不要复用历史 mock `faucet.db`。
 - **单发送器约束**：同一 SQLite 库同一时刻只允许 **1 个**启用发送器的进程。可以在同一主机运行多个 `--no-sender` 接单实例 + 1 个发送实例共享同一库；**禁止**跨主机共享网络盘 SQLite 或启动第二个发送器。
@@ -89,15 +91,19 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 | `FAUCET_PUDGE_CONFIRMATIONS` | `--pudge-confirmations` | `4`（最小钳制为 1）；输入所需最小确认深度 |
 | `FAUCET_SENDER_MAX_RECIPIENTS` | `--sender-max-recipients` | `100`；每批每资产最多收款人数 |
 | `FAUCET_SENDER_POLL_MS` | `--sender-poll-ms` | 未显式设置时实模式默认 `10000` ms（10 秒） |
-| `RUST_LOG` | — | 默认 `faucet=info`；支持 `tracing` 过滤语法（如 `faucet=debug` 可额外输出 `/healthz` 探针日志） |
+| `RUST_LOG` | — | 默认 `faucet=info`；支持 `tracing` 过滤语法（如 `faucet=debug` 可额外输出 `/healthz` 与轮询路径访问日志、4xx 拒绝详细原因） |
 
 优先级：**CLI 参数 > 环境变量 > 默认值**（`src/config.rs`）。
 
 ### 固定反向代理链下的 IP 额度
 
-默认 `FAUCET_TRUSTED_PROXY_HOPS=0`。启用前，必须保证所有领取请求都经过相同数量的可信代理，每层将其直接对端 IP 追加到 `X-Forwarded-For`。层数本身无法验证代理身份。若存在更短的访问路径，客户端可能伪造计额 IP。
+默认 `FAUCET_TRUSTED_PROXY_HOPS=0`。启用前，必须保证所有领取请求都经过相同数量的可信代理，每层将其直接对端 IP 追加到 `X-Forwarded-For`。层数本身无法验证代理身份（程序不校验 `peer` 是否为代理网段）。若存在更短的访问路径，客户端可能伪造计额 IP。
 
 例如用户 → Cloudflare → ALB → Faucet，先验证 Cloudflare 回源身份，禁止绕过 Cloudflare 直连 ALB，并限制 Faucet 仅接受来自 ALB 的业务流量。确认 ALB 使用 `append` 后，可配置 `FAUCET_TRUSTED_PROXY_HOPS=2`。对于 `X-Forwarded-For: 203.0.113.9, 192.0.2.10`，程序从右数第二项，按 `203.0.113.9` 计额。更左侧的内容不参与计额。单层代理追加客户端地址时设为 `1`。
+
+若只有一层 nginx 直接面向客户端，可直接使用仓库附带的 [`deploy/nginx.conf.example`](deploy/nginx.conf.example)：它在边缘**覆盖**（而非追加）`X-Forwarded-For: $remote_addr`，丢弃客户端自带 XFF，并把单 IP 限流、连接数上限、`/api/stats` 公网拒绝和慢连接超时都放在入口层完成；此时设置 `FAUCET_TRUSTED_PROXY_HOPS=1`，并用宿主机防火墙确保外部只能访问 nginx、不能直连容器/宿主机后端端口。
+
+**IPv6 按 `/64` 计额**：IP 限额（以及写入 `claims.source_ip` 的值）对 IPv6 统一归一到 `/64` 前缀网络地址（如 `2001:db8:1:2::`），防止一个 `/64` 轮换 IPv6 后缀绕过单 IP 冷却和 24h 限额，同时也减少精确 IP 留存；IPv4 仍按规范单地址计额与存储（IPv4-mapped IPv6 会先归一为 IPv4）。历史已存 IPv6 完整地址行不改写。
 
 仅 `POST /api/claims` 解析该头。启用后，缺失、重复、层数不足或所需地址格式错误均返回 HTTP 400，且不写入申请。支持 IPv4、IPv6 以及带端口的 `IPv4:port` 和 `[IPv6]:port`。切换策略不会重写历史申请的 IP。
 
@@ -118,7 +124,8 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 
 ## 7. 已知边界与人工处置
 
-- **安全边界**：容器默认仅绑定 loopback，未内置 TLS、访问鉴权或限流 WAF；对外发布须在 ingress/反向代理层终止 TLS 并配置访问控制。默认忽略转发头，按连接对端 IP 计额。
+- **安全边界**：容器默认仅绑定 loopback（`127.0.0.1`），非 root 运行、`cap_drop: ALL`、`no-new-privileges`；Compose 已内置 `json-file` 日志轮转（`max-size: 50m`、`max-file: 3`），单容器日志上限约 150 MB。服务自身提供 16 KiB 申请体上限、安全响应头、动态 API `no-store` 与低噪声日志，但**未内置 TLS、访问鉴权或按 IP 的请求速率限制**：公网发布须在 ingress/反向代理层终止 TLS 并配置限流（可直接参考 [`deploy/nginx.conf.example`](deploy/nginx.conf.example)），并用防火墙阻止绕过 ingress 直连后端端口。默认忽略转发头，按连接对端 IP 计额。
+- **访问日志策略**：5xx 记 `error`；非低噪声路径 4xx（含 400/404/409/429）只记**单行 `info`** 访问日志（字段长度受限）；`/api/claims` 校验失败、配额拒绝与 XFF 错误的详细原因降为 `debug`（排障时设 `RUST_LOG=faucet=debug` 可见）。`/healthz`、`/api/stats`、`/api/claims/history`、`/api/claims/{id}` 与静态资源归为低噪声路径，仅 `debug` 输出；正常受理申请仍保留一条 `info` 级 `claim accepted` 审计日志。避免扫描器或超额洪峰刷爆磁盘，同时日志也不替代轮转。
 - **终态拒绝批次的输入占用**：被节点明确拒绝/输入冲突的批次保留 `rejected_at`、原因、原哈希、原字节与 `input_occupancies`，成员标记 `failed` 且绝不重新组批。**不能**仅凭单个节点查无就删除占用；本仓库不提供自动释放 SQL。只有在人工完成以下全部核查后，才可由运维在受控会话中个案释放（释放前先把核查证据写入批次 `last_rpc_outcome`）：
   1. 不止一个独立节点/浏览器按哈希查无，且交易已过合理重组窗口；
   2. 该批每个输入 `get_live_cell` 仍返回 `live` 且仍属本热钱包（未被任何交易花掉）；
@@ -133,16 +140,16 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `POST /api/claims` | 提交 `{asset, address, amount, request_id}`；成功返回 `{id, status:"queued", deduped}` |
+| `POST /api/claims` | 提交 `{asset, address, amount, request_id}`（请求体上限 16 KiB，超出返回 413）；成功返回 `{id, status:"queued", deduped}` |
 | `GET /api/claims/{id}` | 查询申请，返回资产、地址、金额（`amount` 为提交单位精确整数，`amount_base` 为库存单位）、状态、`request_id`、`created_at`；已分批时附 `batch_id`、`tx_hash`、`batch_status`（同批成员共享同一哈希）；终态拒绝为 `batch_status:"rejected"` + `rejection_reason` |
 | `GET /api/claims/history` | 全局领取历史（`?limit=20&before=<id>&asset=ckb\|cwbtc`，默认 20 上限 50，按 `id` 倒序游标分页）；返回 `{items, next_before}`，不含 `source_ip`、`request_id` |
 | `GET /api/config` | 返回 `mode`、`network`、`explorer`、`assets` |
 | `GET /healthz` | 进程在线探针：固定 `200 {"status":"ok"}`，不访问数据库或节点 |
 
 - **幂等与冲突**：`request_id` 全局唯一；相同 `request_id` + 相同规范化参数返回原记录（`deduped:true`，不重复占额度）；参数不同返回 `409 request_conflict`。收款身份为规范化 lock script（legacy 短地址与 CKB2021 全地址共享额度）。
-- **错误码**：`400 invalid_request`、`409 request_conflict`、`429 quota_exceeded`、`503 asset_unavailable`、`404 not_found`。公共响应不返回 `source_ip`。返回 `429` 时页面错误提示下方会附带 GitHub Issue 链接，便于项目方联系维护团队申请更高测试额度。
+- **错误码与公共响应**：`400 invalid_request`、`409 request_conflict`、`413`（body 超 16 KiB，Axum 默认拒绝）、`429 quota_exceeded`、`503 asset_unavailable`、`404 not_found`。公共响应不返回 `source_ip`。`500 internal_error` 的 `detail` 固定为 `"internal error"`（原始数据库错误只写服务端 `error!` 日志），其余 `detail` 截断到 256 字符并转义控制字符。`/api/*` 与 `/healthz` 响应统一带 `Cache-Control: no-store`；全部响应带 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: strict-origin-when-cross-origin`。返回 `429` 时页面错误提示下方会附带 GitHub Issue 链接，便于项目方联系维护团队申请更高测试额度。
 
-**默认额度**（[架构 §3](../docs/architecture.md)，接单即占额度，幂等重试不重复占用）：
+**默认额度**（[架构 §3](../docs/architecture.md)，接单即占额度，幂等重试不重复占用；下表"IP"对 IPv6 指 `/64` 前缀）：
 
 | | CKB | cWBTC |
 | --- | --- | --- |
@@ -155,4 +162,5 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 1. 每轮每资产取 `status='queued' ORDER BY id LIMIT <上限>`，在 SQLite 写事务**之外**完成选币、构造与签名（原生 CKB 用 RFC 0026 sighash-all，费用 = 重量费 + 1000 shannons 余量且不超过上限；cWBTC 用 `SudtTransactionBuilder` 并签后复核代币守恒、双找零与容量）。
 2. 短写事务 `BEGIN IMMEDIATE`：建批次 → 原子领取仍为 `queued` 的申请（行数不符即整批回滚）→ 写入 `input_occupancies`。
 3. 持久化后才调用节点 RPC：接受后推进 `broadcast`；达到确认门槛推进 `confirmed`；重启时按持久化哈希先对账（已确认/已接受直接采纳，明确拒绝二次核验后终止，明确查无才退避重播原字节，超时保持原状）。
-4. 原生 CKB 与 cWBTC 热钱包严格隔离：cWBTC 引擎只从专用 cWBTC 钱包的已确认、未占用、经 `get_live_cell` 复核的代币 cell 与普通 CKB cell 取输入。
+4. **RPC 超时与故障隔离**：节点与索引器复用带连接池的 HTTP client（TCP connect 超时 10s、单次常规 RPC 总超时 30s，冷启动创世块拉取单独 120s 超时），杜绝半开连接无限挂起 worker；候选 cell `get_live_cell` 连续 3 次 RPC 传输故障即提前中止本轮扫描（已花/不匹配的候选 cell 不计为节点故障）；单 `tick()` 预算 180s，慢 tick 后错过周期采用 `Skip` 不追发；每轮对账最多 5 路并发 `get_transaction` 查询、状态落库仍按 id 顺序串行执行；单资产组批报错只记录日志、不影响另一资产本轮组批。
+5. **原生 CKB 与 cWBTC 热钱包严格隔离**：cWBTC 引擎只从专用 cWBTC 钱包的已确认、未占用、经 `get_live_cell` 复核的代币 cell 与普通 CKB cell 取输入。
