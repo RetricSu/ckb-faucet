@@ -313,7 +313,7 @@ def main():
                 "--pudge-rpc", proxy.url, "--pudge-indexer", idx_proxy.url,
             ], stdout=intake_log, stderr=subprocess.STDOUT, text=True)
             try:
-                for _ in range(240):  # up to 120s (public RPC may take ~45s to serve the 2.3MB genesis block)
+                for _ in range(240):  # up to 120s
                     if faucet_proc.poll() is not None:
                         raise RuntimeError(f"faucet intake exited early with {faucet_proc.returncode}")
                     try:
@@ -395,7 +395,7 @@ def main():
                         try:
                             status, body, _ = fut.result()
                         except Exception:
-                            # Sender may still be fetching the 2.3MB genesis block on startup.
+                            # Faucet process may still be starting up.
                             continue
                         if status != 200:
                             continue

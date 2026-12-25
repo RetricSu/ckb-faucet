@@ -8,6 +8,8 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -97,70 +99,41 @@ fn write_key(dir: &std::path::Path, name: &str, seed: u8) -> std::path::PathBuf 
     path
 }
 
-/// Minimal genesis block satisfying `DefaultCellDepResolver::from_genesis`
-/// (sighash system script at genesis tx[1] output[1]).
-fn stub_genesis_block() -> Value {
-    let script =
-        json!({"code_hash": format!("0x{}", "00".repeat(32)), "hash_type": "type", "args": "0x"});
-    let cell = |t: Value| json!({"capacity": "0x0", "lock": script, "type": t});
-    let tx = |outputs: Vec<Value>| {
-        json!({
-            "hash": format!("0x{}", "55".repeat(32)), "version": "0x0", "cell_deps": [], "header_deps": [],
-            "inputs": [{"previous_output": {"tx_hash": format!("0x{}", "00".repeat(32)), "index": "0xffffffff"}, "since": "0x0"}],
-            "outputs": outputs, "outputs_data": ["0x", "0x"], "witnesses": []
-        })
-    };
-    json!({
-        "header": {
-            "hash": format!("0x{}", "44".repeat(32)), "version": "0x0", "compact_target": "0x1", "timestamp": "0x0", "number": "0x0",
-            "epoch": "0x0", "parent_hash": format!("0x{}", "00".repeat(32)),
-            "extra_hash": format!("0x{}", "00".repeat(32)),
-            "dao": "0x0000000000000000000000000000000000000000000000000000000000000000",
-            "transactions_root": format!("0x{}", "00".repeat(32)),
-            "witnesses_root": format!("0x{}", "00".repeat(32)),
-            "uncles_root": format!("0x{}", "00".repeat(32)),
-            "proposals_hash": format!("0x{}", "00".repeat(32)),
-            "nonce": "0x0", "uncles_count": "0x0", "proposals_count": "0x0"
-        },
-        "uncles": [],
-        "proposals": [],
-        "transactions": [
-            {
-                "hash": format!("0x{}", "55".repeat(32)), "version": "0x0", "cell_deps": [], "header_deps": [],
-                "inputs": [{"previous_output": {"tx_hash": format!("0x{}", "00".repeat(32)), "index": "0xffffffff"}, "since": "0x0"}],
-                "outputs": [
-                    cell(Value::Null),
-                    cell(json!({"code_hash": "0x00000000000000000000000000000000000000000000000000545950455f4944", "hash_type": "type", "args": "0x8536c9d5d908bd89fc70099e4284870708b6632356aad98734fcf43f6f71c304"})),
-                    cell(json!({"code_hash": format!("0x{}", "22".repeat(32)), "hash_type": "type", "args": "0x"})),
-                    cell(Value::Null),
-                    cell(json!({"code_hash": format!("0x{}", "33".repeat(32)), "hash_type": "type", "args": "0x"})),
-                ],
-                "outputs_data": ["0x", "0x", "0x", "0x", "0x"],
-                "witnesses": []
-            },
-            tx(vec![cell(Value::Null), cell(Value::Null)])
-        ]
-    })
-}
-
-async fn start_gate_stub() -> (String, tokio::task::JoinHandle<()>) {
-    async fn handler(State(_): State<()>, Json(req): Json<Value>) -> Json<Value> {
-        let result = match req["method"].as_str().unwrap_or("") {
+/// Pudge chain/genesis gate stub that refuses `get_block_by_number` and counts
+/// attempts: real-mode startup with the pinned sighash cell dep never calls it.
+async fn start_gate_stub() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    async fn handler(State(fetches): State<Arc<AtomicUsize>>, Json(req): Json<Value>) -> Json<Value> {
+        let id = req["id"].clone();
+        let body = match req["method"].as_str().unwrap_or("") {
             "get_blockchain_info" => json!({
-                "chain": faucet::pudge::PUDGE_CHAIN_NAME, "alerts": [], "difficulty": "0x1", "epoch": "0x1",
-                "is_initial_block_download": false, "median_time": "0x1"
+                "jsonrpc": "2.0", "id": id, "result": {
+                    "chain": faucet::pudge::PUDGE_CHAIN_NAME, "alerts": [], "difficulty": "0x1", "epoch": "0x1",
+                    "is_initial_block_download": false, "median_time": "0x1"
+                }
             }),
-            "get_block_hash" => json!(faucet::pudge::PUDGE_GENESIS_HASH),
-            "get_block_by_number" => stub_genesis_block(),
-            other => return Json(json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": format!("unexpected {other}")}})),
+            "get_block_hash" => json!({
+                "jsonrpc": "2.0", "id": id, "result": faucet::pudge::PUDGE_GENESIS_HASH
+            }),
+            "get_block_by_number" => {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32000, "message": "genesis download forbidden"}
+                })
+            }
+            other => json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": -32601, "message": format!("unexpected {other}")}
+            }),
         };
-        Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+        Json(body)
     }
-    let app = Router::new().route("/", post(handler));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route("/", post(handler)).with_state(fetches.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}"), handle)
+    (format!("http://{addr}"), fetches, handle)
 }
 
 fn http_get(port: u16, path: &str) -> Option<String> {
@@ -182,7 +155,7 @@ async fn legacy_mock_db_refused_and_explicit_intake_only_serves_pudge_page() {
     std::fs::create_dir_all(&dir).unwrap();
     let ckb_key = write_key(&dir, "ckb.json", 0x51);
     let cwbtc_key = write_key(&dir, "cwbtc.json", 0x52);
-    let (rpc, stub) = start_gate_stub().await;
+    let (rpc, genesis_fetches, stub) = start_gate_stub().await;
 
     // 1. Legacy mock DB (mock_inputs rows, no sender_mode marker) is refused
     //    before the HTTP listener ever binds.
@@ -274,64 +247,16 @@ async fn legacy_mock_db_refused_and_explicit_intake_only_serves_pudge_page() {
     let js = http_get(port, "/app.js").unwrap();
     assert!(js.contains("已广播（测试网交易池）"), "app.js must default to testnet status labels");
     assert!(!index.contains("mock-banner"), "index still uses the old mock banner class");
+    assert_eq!(
+        genesis_fetches.load(Ordering::SeqCst),
+        0,
+        "startup must not fetch the genesis block"
+    );
 
     let _ = child.kill();
     let _ = child.wait();
     stub.abort();
     std::fs::remove_dir_all(&dir).ok();
-}
-
-/// Gate stub that counts `get_block_by_number` calls and can refuse them,
-/// letting tests prove warm restarts skip the genesis block download.
-#[cfg(unix)]
-async fn start_counting_gate_stub() -> (
-    String,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
-    tokio::task::JoinHandle<()>,
-) {
-    use axum::response::IntoResponse;
-    #[derive(Clone)]
-    struct CountingState {
-        fetches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    }
-    async fn handler(
-        State(st): State<CountingState>,
-        Json(req): Json<Value>,
-    ) -> axum::response::Response {
-        use std::sync::atomic::Ordering;
-        let id = req["id"].clone();
-        match req["method"].as_str().unwrap_or("") {
-            "get_blockchain_info" => Json(json!({"jsonrpc":"2.0","id":id,"result":{
-                "chain": faucet::pudge::PUDGE_CHAIN_NAME, "alerts": [], "difficulty": "0x1", "epoch": "0x1",
-                "is_initial_block_download": false, "median_time": "0x1"
-            }}))
-            .into_response(),
-            "get_block_hash" => Json(json!({"jsonrpc":"2.0","id":id,"result": faucet::pudge::PUDGE_GENESIS_HASH}))
-                .into_response(),
-            "get_block_by_number" => {
-                if st.fail.load(Ordering::SeqCst) {
-                    Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"genesis fetch forbidden"}}))
-                        .into_response()
-                } else {
-                    st.fetches.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({"jsonrpc":"2.0","id":id,"result": stub_genesis_block()})).into_response()
-                }
-            }
-            other => Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("unexpected {other}")}}))
-                .into_response(),
-        }
-    }
-    let st = CountingState {
-        fetches: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    };
-    let app = Router::new().route("/", post(handler)).with_state(st.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}"), st.fetches, st.fail, handle)
 }
 
 #[cfg(unix)]
@@ -376,16 +301,15 @@ async fn sigterm_and_expect_clean_exit(child: &mut std::process::Child) {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn warm_restart_uses_cell_dep_cache_and_sigterm_exits_zero() {
-    use std::sync::atomic::Ordering;
-
-    let dir = std::env::temp_dir().join(format!("faucet-warm-restart-{}", std::process::id()));
+async fn startup_never_downloads_genesis_ignores_legacy_cache_and_sigterm_exits_zero() {
+    let dir = std::env::temp_dir().join(format!("faucet-pinned-dep-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     let ckb_key = write_key(&dir, "ckb.json", 0x57);
-    let (rpc, fetches, fail_genesis, stub) = start_counting_gate_stub().await;
+    let (rpc, genesis_fetches, stub) = start_gate_stub().await;
 
     let db = dir.join("warm.db");
-    let cache_file = std::path::PathBuf::from(format!("{}.pudge-cell-dep.json", db.display()));
+    let legacy_cache = std::path::PathBuf::from(format!("{}.pudge-cell-dep.json", db.display()));
     let port = free_port();
 
     let spawn_child = || {
@@ -405,73 +329,24 @@ async fn warm_restart_uses_cell_dep_cache_and_sigterm_exits_zero() {
             .unwrap()
     };
 
-    // 1. Cold start: downloads genesis once and writes the cell-dep cache.
+    // 1. Cold start against a stub where genesis download is forbidden:
+    //    the live chain/genesis gate still runs, no cache file is created,
+    //    and SIGTERM still shuts down cleanly with exit code 0.
     let mut c1 = spawn_child();
     wait_http_ready(&mut c1, port, Duration::from_secs(15)).await;
-    assert_eq!(fetches.load(Ordering::SeqCst), 1, "cold start fetches genesis once");
-    assert!(cache_file.exists(), "cell-dep cache file written on first start");
-
-    // 2. SIGTERM drains and exits with code 0, releasing the port.
+    assert_eq!(genesis_fetches.load(Ordering::SeqCst), 0);
+    assert!(!legacy_cache.exists(), "startup must not write a cell-dep cache file");
     sigterm_and_expect_clean_exit(&mut c1).await;
 
-    // 3. Warm restart: genesis fetch is forbidden by stub, so success proves
-    //    the on-disk cell-dep cache was used; still verifies live node gate.
-    fail_genesis.store(true, Ordering::SeqCst);
+    // 2. Restart with a stale/garbage cache file left by an older release:
+    //    it is neither read nor rewritten, and genesis is still never fetched.
+    let leftover = b"stale legacy cell-dep cache bytes";
+    std::fs::write(&legacy_cache, leftover).unwrap();
     let mut c2 = spawn_child();
     wait_http_ready(&mut c2, port, Duration::from_secs(15)).await;
-    assert_eq!(
-        fetches.load(Ordering::SeqCst),
-        1,
-        "warm restart must NOT re-download the genesis block"
-    );
-
-    // 4. Warm process also handles SIGTERM gracefully.
+    assert_eq!(genesis_fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&legacy_cache).unwrap(), leftover);
     sigterm_and_expect_clean_exit(&mut c2).await;
-
-    // 5. Tampered/foreign genesis_hash in cache is never trusted: process
-    //    falls back to fetching and resolving genesis from the gated node.
-    {
-        let text = std::fs::read_to_string(&cache_file).unwrap();
-        let mut v: Value = serde_json::from_str(&text).unwrap();
-        v["genesis_hash"] = json!("0x0000000000000000000000000000000000000000000000000000000000000000");
-        std::fs::write(&cache_file, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-    }
-    fail_genesis.store(false, Ordering::SeqCst);
-    fetches.store(0, Ordering::SeqCst);
-    let mut c3 = spawn_child();
-    wait_http_ready(&mut c3, port, Duration::from_secs(15)).await;
-    assert_eq!(
-        fetches.load(Ordering::SeqCst),
-        1,
-        "mismatched cache genesis_hash must force a fresh verified genesis fetch"
-    );
-    sigterm_and_expect_clean_exit(&mut c3).await;
-
-    // 6. Poison cell_dep payload while keeping valid genesis_hash and stale
-    //    sha256: integrity check must reject it and heal cache from node.
-    {
-        let text = std::fs::read_to_string(&cache_file).unwrap();
-        let v: Value = serde_json::from_str(&text).unwrap();
-        assert!(v.get("sha256").and_then(|s| s.as_str()).map(|s| !s.is_empty()).unwrap_or(false), "cache includes sha256 integrity field");
-        let mut poisoned = v.clone();
-        poisoned["cell_dep"]["out_point"]["tx_hash"] = json!(format!("0x{}", "ab".repeat(32)));
-        std::fs::write(&cache_file, serde_json::to_vec_pretty(&poisoned).unwrap()).unwrap();
-    }
-    fetches.store(0, Ordering::SeqCst);
-    let mut c4 = spawn_child();
-    wait_http_ready(&mut c4, port, Duration::from_secs(15)).await;
-    assert_eq!(
-        fetches.load(Ordering::SeqCst),
-        1,
-        "tampered cell_dep with mismatched sha256 must be rejected and refetched"
-    );
-    let healed: Value = serde_json::from_str(&std::fs::read_to_string(&cache_file).unwrap()).unwrap();
-    assert_ne!(
-        healed["cell_dep"]["out_point"]["tx_hash"],
-        json!(format!("0x{}", "ab".repeat(32))),
-        "cache file must be healed back to node-resolved cell_dep"
-    );
-    sigterm_and_expect_clean_exit(&mut c4).await;
 
     stub.abort();
     std::fs::remove_dir_all(&dir).ok();
