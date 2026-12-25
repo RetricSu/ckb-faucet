@@ -70,7 +70,7 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 
 - **持久化与连接池**：容器内数据库固定为 `/var/lib/faucet/pudge-dual.db`，挂载命名卷 `pudge-faucet-data`；WAL + `synchronous=FULL` + `busy_timeout(5s)`；SQLite 连接池沿用 sqlx 默认（`max_connections=10`、`acquire_timeout=30s`）——写者由 `BEGIN IMMEDIATE` 串行，增大池子反而会放更多连接同时阻塞在单写锁上、在慢盘高并发扇出时加剧超时，因此保持经 200 并发扇出测试验证的默认参数。`input_occupancies` 主键是防止同一 outpoint 被两批双花的最后防线（含已确认批次在内的全部占用记录都会保留用于选币排除，防索引滞后/重组重花）。
 - **启动加速（cell dep 缓存）**：实模式启动会把经节点门禁校验后解析出的 sighash `cell_dep` 缓存在同目录的 `<FAUCET_DB>.pudge-cell-dep.json`（容器内 `/var/lib/faucet/pudge-dual.db.pudge-cell-dep.json`，位于持久卷）。热重启不再重复下载约 2.3 MB 创世块；首次冷启动仍需拉取一次（120s 超时），此后每次重启仍会实时校验节点 chain 与创世哈希。缓存同时校验 `genesis_hash == PUDGE_GENESIS_HASH` 和内容的 **SHA-256 完整性校验和**：JSON 损坏、`genesis_hash` 不符或 `cell_dep` 被篡改但校验和未更新都会被拒绝并自动回源重拉、重写健康缓存（临时文件按 PID+纳秒命名并原子 rename）。缓存写失败不影响启动。注：该文件与 SQLite 库同目录同卷、属同一本地文件系统信任边界；若怀疑本地卷本身被篡改，可删除该 `.pudge-cell-dep.json` 文件后重启强制回源。
-- **优雅停机**：进程监听 `SIGINT`/`SIGTERM`（如 `docker compose stop`），收到信号后停止接新连接并让在途短 HTTP 请求收尾，正常退出码为 `0`（配合默认 `stop_grace_period: 30s`）。
+- **优雅停机（只排空 HTTP，sender 不做排空、依赖重启对账）**：进程监听 `SIGINT`/`SIGTERM`（如 `docker compose stop`），收到信号后停止接新连接并让在途短 HTTP 请求收尾，HTTP 排空完成后 `main` 返回、正常退出码为 `0`（配合默认 `stop_grace_period: 30s`）。**后台 `sender` 任务不做排空**：runtime 退出时 `sender` 会被直接取消，取消点可能恰好落在“交易已发给节点、但 `mark_broadcast` 尚未落库”的窗口——这与刻意不做 `tick()` timeout 强杀针对的是同一类在途窗口，区别在于停机后进程本来就要重启。安全性由重启后的 `reconcile` 对账兜底：批次已先落库签名交易与原哈希（`persist before broadcast`），重启后按**持久化原哈希**查节点，若已被节点接受/上链则直接认领 `broadcast`/`confirmed`（不重发），只有节点明确查无才按原字节与退避重播。因此不会双付，但**停机时刻不保证在途广播已完成落库记账**（下次启动的首轮 reconcile 完成前，`batched` 批次的展示状态可能短暂滞后）。若后续希望“只在两次 tick 之间退出且 `await` sender 结束后再退 `main`”，可再单独引入 `CancellationToken` 优化。
 - **迁移先行与多实例启动**：`connect()` 启动时自动执行 `sqlx::migrate!("./migrations")`。多进程同库启动时（见 [吞吐实测](../docs/pudge-concurrency-throughput-benchmark.md)），**先启动一个实例完成建库/迁移并健康检查，再启动其余只接单副本**，避免空库并发迁移竞态。已应用迁移（`0001`–`0004`）绝不修改或重算 checksum；新表结构只追加新序号迁移。
 - **旧 mock 库拒绝混用**：`meta.sender_mode` 标记互斥；无标记但含 `mock_inputs` 行或已有申请/批次行的旧库，在实模式启动时直接报错退出。运维切换前请使用全新专用库，不要复用历史 mock `faucet.db`。
 - **单发送器约束**：同一 SQLite 库同一时刻只允许 **1 个**启用发送器的进程。可以在同一主机运行多个 `--no-sender` 接单实例 + 1 个发送实例共享同一库；**禁止**跨主机共享网络盘 SQLite 或启动第二个发送器。
@@ -104,6 +104,9 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 若只有一层 nginx 直接面向客户端，可直接使用仓库附带的 [`deploy/nginx.conf.example`](deploy/nginx.conf.example)：它在边缘**覆盖**（而非追加）`X-Forwarded-For: $remote_addr`，丢弃客户端自带 XFF，并把单 IP 限流 + **全局兜底限流/连接数上限**（防止 IPv6 `/64` 轮换绕过 nginx 原生 `$binary_remote_addr` 128 位地址 key）、`/api/stats` 公网拒绝和慢连接超时都放在入口层完成；此时设置 `FAUCET_TRUSTED_PROXY_HOPS=1`，并用宿主机防火墙确保外部只能访问 nginx、不能直连容器/宿主机后端端口。全局兜底速率默认值在样例注释中说明，可按预期活动规模与磁盘写入能力调参。
 
 **IPv6 按 `/64` 计额**：IP 限额（以及写入 `claims.source_ip` 的值）对 IPv6 统一归一到 `/64` 前缀网络地址（如 `2001:db8:1:2::`），防止一个 `/64` 轮换 IPv6 后缀绕过单 IP 冷却和 24h 限额，同时也减少精确 IP 留存；IPv4 仍按规范单地址计额与存储（IPv4-mapped IPv6 会先归一为 IPv4）。历史已存 IPv6 完整地址行不改写。
+
+- **上线过渡说明（一次性 24h 窗口重置）**：由于历史行存的是完整 IPv6 地址、新计额 key 是 `/64` 前缀字符串，`source_ip = ?` 无法把历史完整地址行匹配到新 `/64` key。因此从旧版升级到本版的**上线后 24 小时内**（对 cWBTC 60s 冷却则是升级后最多 60 秒过渡，CKB 24h IP 额度是升级后最多 24h 滚动窗口过渡），每个 IPv6 来源在升级前累计的 IP 维度用量/冷却不会被计入新 key——**相当于 IPv6 的 IP 维度额度和冷却在上线时重置一次**（IPv4 历史行仍是同一字符串，不受影响）。地址维度的月限/冷却按 lock script 计额，**不受 IP key 切换影响**。
+- **残余风险（`/64` 不是万能的）**：`/64` 聚合只能挡住同一个 `/64` 内的后缀轮换。若攻击者持有更大的 IPv6 前缀（例如 `/56` 或 `/48`），仍可轮换出 256 到 65,536 个不同的 `/64` 桶绕过 IP 限额。这部分残余风险主要靠入口 nginx 的**全局兜底限流/连接数上限**（见 `deploy/nginx.conf.example`）与**地址维度额度**（单地址月限/冷却）收敛，必要时再叠加产品侧的全局 24h 上限策略。
 
 仅 `POST /api/claims` 解析该头。启用后，缺失、重复、层数不足或所需地址格式错误均返回 HTTP 400，且不写入申请。支持 IPv4、IPv6 以及带端口的 `IPv4:port` 和 `[IPv6]:port`。切换策略不会重写历史申请的 IP。
 
