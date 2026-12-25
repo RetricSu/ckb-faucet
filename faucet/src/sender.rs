@@ -722,35 +722,39 @@ impl Sender {
         let now = (self.state.now)();
         let mut tx = WriteTx::begin(&self.state.pool).await?;
         let result = async {
-            if sent {
+            let changed = if sent {
                 sqlx::query(
                     "UPDATE batches SET status = 'broadcast', broadcast_at = COALESCE(broadcast_at, ?), \
                      send_attempts = send_attempts + 1, last_send_at = ?, last_rpc_outcome = ? \
-                     WHERE id = ? AND status = 'batched'",
+                     WHERE id = ? AND status = 'batched' AND rejected_at IS NULL",
                 )
                 .bind(now)
                 .bind(now)
                 .bind(evidence)
                 .bind(batch_id)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected()
             } else {
                 sqlx::query(
                     "UPDATE batches SET status = 'broadcast', broadcast_at = COALESCE(broadcast_at, ?), \
-                     last_rpc_outcome = ? WHERE id = ? AND status = 'batched'",
+                     last_rpc_outcome = ? WHERE id = ? AND status = 'batched' AND rejected_at IS NULL",
                 )
                 .bind(now)
                 .bind(evidence)
+                .bind(batch_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+            };
+            if changed > 0 {
+                sqlx::query(
+                    "UPDATE claims SET status = 'broadcast' WHERE batch_id = ? AND status = 'batched'",
+                )
                 .bind(batch_id)
                 .execute(&mut *tx)
                 .await?;
             }
-            sqlx::query(
-                "UPDATE claims SET status = 'broadcast' WHERE batch_id = ? AND status = 'batched'",
-            )
-            .bind(batch_id)
-            .execute(&mut *tx)
-            .await?;
             Ok::<_, sqlx::Error>(())
         }
         .await;
@@ -813,7 +817,7 @@ impl Sender {
     async fn note_outcome(&self, batch_id: i64, outcome: &str) -> Result<(), SenderError> {
         sqlx::query(
             "UPDATE batches SET last_rpc_outcome = ? \
-             WHERE id = ? AND status IN ('batched','broadcast')",
+             WHERE id = ? AND status IN ('batched','broadcast') AND rejected_at IS NULL",
         )
         .bind(outcome)
         .bind(batch_id)
@@ -828,7 +832,7 @@ impl Sender {
         let now = (self.state.now)();
         sqlx::query(
             "UPDATE batches SET send_attempts = send_attempts + 1, last_send_at = ?, \
-             last_rpc_outcome = ? WHERE id = ? AND status IN ('batched','broadcast')",
+             last_rpc_outcome = ? WHERE id = ? AND status IN ('batched','broadcast') AND rejected_at IS NULL",
         )
         .bind(now)
         .bind(outcome)

@@ -1282,11 +1282,14 @@ mod tests {
         use axum::{routing::post, Json, Router};
         use std::time::Instant;
 
-        // Handler sleeps 600ms before responding; client total timeout is 150ms.
+        // Handler sleeps 3s before responding; client total timeout is 150ms.
+        // Asserting elapsed < 1.5s (well under the 3s handler sleep) proves the
+        // client-side timeout actually fired rather than merely reading the
+        // delayed response (a no-op timeout would take ~3s and fail).
         let app = Router::new().route(
             "/",
             post(|Json(req): Json<serde_json::Value>| async move {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
                 Json(serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":{}}))
             }),
         );
@@ -1304,8 +1307,8 @@ mod tests {
         let elapsed = t0.elapsed();
         assert!(res.is_err(), "hung RPC call must fail rather than hang");
         assert!(
-            elapsed < Duration::from_secs(3),
-            "RPC timeout did not abort hung call promptly: {elapsed:?}"
+            elapsed < Duration::from_millis(1500),
+            "RPC timeout did not abort call before upstream response: {elapsed:?}"
         );
 
         // Invalid URL returns a typed error instead of panicking.

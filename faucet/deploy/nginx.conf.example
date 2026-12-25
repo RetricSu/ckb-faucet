@@ -55,10 +55,13 @@ http {
     # bypass per-IP keys (normalizing IPv6 to /64 reliably needs Lua/njs or
     # proxy-layer logic; regex on text is unreliable with '::' compression).
     # A global ceiling caps total requests reaching Axum / SQLite regardless
-    # of IP rotation. Tune to your host capacity (app SQLite write throughput
-    # is far above 50 r/s, and read APIs handle thousands of r/s).
+    # of IP rotation. API 500 r/s covers ~700 simultaneously-polling tabs with
+    # active claims (~0.72 r/s/tab from 1.5s claim polls + 20s history refresh),
+    # or >10,000 history-only browsing tabs (0.05 r/s/tab) — tune to expected
+    # audience. Claim write 50 r/s sustained is far above normal faucet demand
+    # while staying far below SQLite write-lock saturation.
     limit_req_zone "faucet_global_claim" zone=faucet_claim_global:10m rate=50r/s;
-    limit_req_zone "faucet_global_api" zone=faucet_api_global:10m rate=200r/s;
+    limit_req_zone "faucet_global_api" zone=faucet_api_global:10m rate=500r/s;
     limit_req_status 429;
 
     # Per-IP and global concurrent connection caps.
@@ -109,7 +112,7 @@ http {
         # Read-only JSON APIs (polling / history / config): per-IP + global cap.
         location /api/ {
             limit_req zone=faucet_api burst=60 nodelay;
-            limit_req zone=faucet_api_global burst=400 nodelay;
+            limit_req zone=faucet_api_global burst=1000 nodelay;
             proxy_pass http://faucet_backend;
         }
 
