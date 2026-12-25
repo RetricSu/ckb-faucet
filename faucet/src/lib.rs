@@ -281,16 +281,7 @@ pub async fn connect(db: &str) -> Result<SqlitePool, sqlx::Error> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
         .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = SqlitePoolOptions::new()
-        // Headroom over sqlx's default 10: a burst of writers holding pooled
-        // connections while waiting on SQLite's single writer lock must not
-        // starve WAL read-only GETs of pooled connections. SQLite still runs
-        // at most one writer at a time.
-        .max_connections(32)
-        // Fail fast instead of sqlx's default 30s pool queue when overloaded.
-        .acquire_timeout(std::time::Duration::from_secs(10))
-        .connect_with(opts)
-        .await?;
+    let pool = SqlitePoolOptions::new().connect_with(opts).await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     Ok(pool)
 }

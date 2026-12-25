@@ -18,7 +18,7 @@
 | §2.6 500 `detail` 泄露 sqlx 错误、`detail` 无界回显 | `Internal` 的 `detail` 固定 `"internal error"`；其余 `detail` 经 `sanitize_log_field(..., 256)` 限长并转义控制字符 | **代码已修** |
 | §2.7 安全头与动态接口缓存头缺失 | 中间件统一给全部响应加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: strict-origin-when-cross-origin`；`/api/*` 与 `/healthz` 加 `Cache-Control: no-store`（HTML 保持 `no-cache`、hash 资源保持 `immutable`） | **代码已修** |
 | 请求体默认 2 MiB 偏大 | `POST /api/claims` 显式 `DefaultBodyLimit` 16 KiB，超限在进 handler 前返回 413 | **代码已修** |
-| §2.2 写入洪峰下只读被池耗尽 / 30s 排队 | `connect()` 连接池 `max_connections=32`、`acquire_timeout=10s`（写者仍由 `BEGIN IMMEDIATE` 串行） | **代码已修** |
+| §2.2 写入洪峰与连接池 | **保持 sqlx 默认池参数（10 连接 / 30s 池等待超时）**：首轮尝试 `max_connections=32` + 10s 池超时在 Linux CI 的 200 并发扇出测试 `dual_intake_shared_sqlite_dedup_and_quota` 中反而因 64 个连接同时挤 `BEGIN IMMEDIATE` 触发超时 500，已撤回。写锁压力由入口 nginx 限流、16 KiB 提前拒包、低日志开销（400/429 日志字节降 56%）与发送器 RPC 超时兜底共同收敛 | **验证后保持默认池，靠入口限流与日志减负** |
 | §2.3 IPv6 `/64` 轮换绕过单 IP 额度 | 新增 `quota_ip_key`：IPv6 按 `/64` 网络地址计额与存 `source_ip`，IPv4 与 IPv4-mapped IPv6 按规范地址；含 HTTP 层 `/64` 共享配额与跨 `/64` 隔离测试 | **代码已修**（注意：升级切换前已存的历史 IPv6 完整地址行不会重写，切换瞬间旧 IPv6 行的当窗计数不并入新 `/64` key） |
 | §2.4 RPC 无超时、每次新建 client、无界串行故障扫描、跨资产 `?` 连坐、串行 reconcile、无 tick 超时/追发 | 节点与索引器全部改用 `with_builder` 复用连接池 client（connect 10s、常规调用总超时 30s、冷启动创世块 120s）；CKB 与 cWBTC 候选 cell 扫描区分 RPC 故障与 cell 失效，连续 3 次 RPC 故障即早停报错；`build_batch` 错误按资产隔离记日志继续；`reconcile` 以最多 5 路并发查 `get_transaction`、按 id 顺序串行落库；`run` 包 180s `timeout` 并设 `MissedTickBehavior::Skip` | **代码已修** |
 | §2.5 热重启重复拉 2.3MB 创世块 + 无优雅停机 | 新增 `<db>.pudge-cell-dep.json` 持久卷缓存（按钉死 `PUDGE_GENESIS_HASH` 键控、原子写、失败仅告警不回退失败；启动仍实时 `verify_network` 校验 chain+genesis）；`main.rs` 接 `with_graceful_shutdown` 监听 SIGINT/SIGTERM | **代码已修**（首次冷启动仍需拉一次创世块；二进制级测试覆盖冷启动→SIGTERM 0 退出→热启动零 `get_block_by_number`→篡改缓存 `genesis_hash` 强制回源） |
@@ -39,8 +39,8 @@
 | 400 洪峰日志行数 / 请求 | 2.0（两行 WARN） | **1.0**（一行 INFO） |
 | 400 洪峰单请求平均日志字节（`RUST_LOG=faucet=info`） | 359.0 B/req | **158.0 B/req**（-56%） |
 | 4xx 洪峰在 `RUST_LOG=faucet=warn` 下的日志字节 | 全量 2 行 WARN/req | **0 字节** |
-| `GET /api/claims/history`（默认）c20 RPS（p95） | 3,968（7.7ms） | **5,329**（5.8ms） |
-| `GET /api/claims/{id}` c20 RPS（p95） | 9,434（4.8ms） | **12,506**（3.5ms） |
+| `GET /api/claims/history`（默认）c20 RPS（p95） | 3,968（7.7ms） | **5,056**（6.1ms） |
+| `GET /api/claims/{id}` c20 RPS（p95） | 9,434（4.8ms） | **12,508**（3.5ms） |
 | `POST /api/claims` 多源并发（c25–c500）错误率 | 0%（全 200） | **0%（全 200，0 个 5xx）** |
 | `/api/config` 等动态 GET 的 `Cache-Control` | `null` | `no-store` |
 | 500 `detail` | 原始 sqlx 错误文本 | `"internal error"` |

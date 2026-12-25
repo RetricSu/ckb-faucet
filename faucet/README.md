@@ -68,7 +68,7 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 
 ## 4. 持久 SQLite 卷、迁移先行与单发送器约束
 
-- **持久化与连接池**：容器内数据库固定为 `/var/lib/faucet/pudge-dual.db`，挂载命名卷 `pudge-faucet-data`；WAL + `synchronous=FULL` + `busy_timeout(5s)`；SQLite 连接池 `max_connections=32`、`acquire_timeout=10s`（写者仍由 `BEGIN IMMEDIATE` 串行，更大池子避免写请求排队时饿死只读 GET）。`input_occupancies` 主键是防止同一 outpoint 被两批双花的最后防线（含已确认批次在内的全部占用记录都会保留用于选币排除，防索引滞后/重组重花）。
+- **持久化与连接池**：容器内数据库固定为 `/var/lib/faucet/pudge-dual.db`，挂载命名卷 `pudge-faucet-data`；WAL + `synchronous=FULL` + `busy_timeout(5s)`；SQLite 连接池沿用 sqlx 默认（`max_connections=10`、`acquire_timeout=30s`）——写者由 `BEGIN IMMEDIATE` 串行，增大池子反而会放更多连接同时阻塞在单写锁上、在慢盘高并发扇出时加剧超时，因此保持经 200 并发扇出测试验证的默认参数。`input_occupancies` 主键是防止同一 outpoint 被两批双花的最后防线（含已确认批次在内的全部占用记录都会保留用于选币排除，防索引滞后/重组重花）。
 - **启动加速（cell dep 缓存）**：实模式启动会把经节点门禁校验后解析出的 sighash `cell_dep` 缓存在同目录的 `<FAUCET_DB>.pudge-cell-dep.json`（容器内 `/var/lib/faucet/pudge-dual.db.pudge-cell-dep.json`，位于持久卷）。热重启不再重复下载约 2.3 MB 创世块；首次冷启动仍需拉取一次（120s 超时），此后每次重启仍会实时校验节点 chain 与创世哈希。缓存文件记录的 `genesis_hash` 不等于钉死的 `PUDGE_GENESIS_HASH` 时自动忽略回源重拉；缓存写失败不影响启动。
 - **优雅停机**：进程监听 `SIGINT`/`SIGTERM`（如 `docker compose stop`），收到信号后停止接新连接并让在途短 HTTP 请求收尾，正常退出码为 `0`（配合默认 `stop_grace_period: 30s`）。
 - **迁移先行与多实例启动**：`connect()` 启动时自动执行 `sqlx::migrate!("./migrations")`。多进程同库启动时（见 [吞吐实测](../docs/pudge-concurrency-throughput-benchmark.md)），**先启动一个实例完成建库/迁移并健康检查，再启动其余只接单副本**，避免空库并发迁移竞态。已应用迁移（`0001`–`0004`）绝不修改或重算 checksum；新表结构只追加新序号迁移。
