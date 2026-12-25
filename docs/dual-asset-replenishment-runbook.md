@@ -17,7 +17,7 @@
 
 **补前 10 秒自检**：以下任一命中，**先停手查第 4 节**，不要转账：
 - `stop_reasons` 含 `database_is_local_mock_not_real_wallet_db`（连错 mock 库）；
-- 两个钱包地址或 `lock_script_hash` 相同，或与运行实例启动日志不符；
+- 两个钱包地址或 `lock_script_hash` 相同，或与运行实例的锁脚本不符（新旧地址字符串长短不同但解码后锁脚本相同不算不符）；
 - `unconfirmed_cells > 0`（刚补的 cell 还没够确认数）；
 - `all_wallet_inputs_occupied_by_in_flight_batches`（可用为 0 是因为全部押在在途批次，不是链上没钱）；
 - 已有在途批次状态为 `not_found` / `unclear` / `rejected`（先对账，禁止用旧输入补仓或重发）。
@@ -90,7 +90,7 @@ docker compose up -d --no-deps faucet
 
 | 报告字段 | 含义 | 值班动作 |
 | --- | --- | --- |
-| `wallet_address` / `lock_script_hash` | 由 0600 密钥文件推导出的热钱包公开地址与 lock hash | 与运行实例启动日志逐字符核对；两个资产必须不同 |
+| `wallet_address` / `lock_script_hash` | 由 0600 密钥文件推导出的热钱包公开地址与 lock hash | **按 `lock_script_hash` 与运行实例核对**（新旧镜像/工具版本混用时，`wallet_address` 可能是 `ckt1qy…` 旧短地址或 `ckt1qz…` 长地址，字符串不同但 `lock_script_hash` 相同即为同一钱包，滚动升级期间不要逐字符比对地址字符串）；两个资产的 `lock_script_hash` 必须不同 |
 | `sender_mode` | 应为 `Some("pudge-ckb-real")`；若为 `Some("mock")` 或含 mock 库存会报 `database_is_local_mock_not_real_wallet_db` | mock 库立即停止，不得对真实钱包操作 |
 | `indexer_tip_block` / `indexer_tip_hash` | 本次读取的索引器高度与区块哈希 | 记录进工单；两次盘点高度倒退说明发生重组或节点切换，停手 |
 | `queued_claims` / `queued_amount_display` | 全量排队申请数与总金额 | CKB 的 `amount_base` 是**整数 CKB**（如 `10000`），cWBTC 是 8 位小数 base（`100 cWBTC = 10_000_000_000`） |
@@ -147,7 +147,7 @@ docker compose up -d --no-deps faucet
 ### 3.1 补前核对（地址、网络、缺口）
 
 - [ ] **网络门禁**：节点 `get_blockchain_info.chain == "ckb_testnet"`，创世哈希为 `0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606`（盘点工具会自动校验，不匹配直接报错）。
-- [ ] **地址核对**：收款地址必须是 Pudge 测试网 `ckt1…`（主网 `ckb1…` 会被拒绝）。用对应 0600 密钥文件推导地址，与运行实例启动日志、`/api/config` 模式（`pudge-real`）及盘点输出 `wallet_address` / `lock_script_hash` 逐项核对（`--no-sender` 只接单模式启动日志不打印热钱包地址，此时以 `/api/config`、0600 密钥推导地址与盘点结果三方互核）。
+- [ ] **地址核对**：收款地址必须是 Pudge 测试网 `ckt1…`（主网 `ckb1…` 会被拒绝）。用对应 0600 密钥文件推导地址/锁脚本，与运行实例启动日志、`/api/config` 模式（`pudge-real`）及盘点输出 `wallet_address` / `lock_script_hash` 核对（**以锁脚本/`lock_script_hash` 一致为准**：旧短地址 `ckt1qy…` 与长地址 `ckt1qz…` 是同一钱包；`--no-sender` 只接单模式启动日志不打印热钱包地址，此时以 `/api/config`、0600 密钥推导结果与盘点结果三方互核）。
 - [ ] **双钱包区分**：确认 CKB 与 cWBTC 地址不同，本次要补的是哪一个（对照第 2.1 节表格）。
 - [ ] **在途对账**：记录补前快照：可用 outpoint 列表、`in_flight_batches` 的 `tx_hash` 与节点状态、`unconfirmed_cells`、`skipped_cells`。若发送器在运行，需要精确对账时先暂停（`docker compose stop faucet` 或停止进程）。
 - [ ] **编制《补仓方案单》**（示例数字均为演练值，非生产建议）：

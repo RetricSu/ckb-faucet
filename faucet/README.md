@@ -38,6 +38,8 @@ GHCR 镜像提供真实 Pudge 领取页面、申请 API 和批量发送器。本
 {"private_key": "0x<64-hex>", "address": "ckt1<对应地址>"}
 ```
 
+`address` 填与该私钥对应的钱包地址即可，旧版短地址（`ckt1qy…`）和 CKB2021 长地址（`ckt1qz…`）都接受（留空 `""` 则只按私钥推导）；校验按锁脚本比对，服务日志与运维工具输出的钱包地址统一为 CKB2021 长地址，链上钱包和余额不变。
+
 ```sh
 docker compose pull && docker compose up -d --no-build
 docker compose logs --tail=50 faucet

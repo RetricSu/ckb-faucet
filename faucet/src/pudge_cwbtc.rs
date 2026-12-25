@@ -47,7 +47,7 @@ use ckb_sdk::{
         signer::{SignContexts, TransactionSigner},
         TransactionBuilderConfiguration,
     },
-    Address as SdkAddress, AddressPayload, NetworkInfo, NetworkType, ScriptId,
+    NetworkInfo, NetworkType, ScriptId,
 };
 use ckb_types::{
     bytes::Bytes,
@@ -811,6 +811,10 @@ impl PudgeCwbtcEngine {
     pub fn wallet_address(&self) -> String {
         lock_to_address(&self.inner.lock)
     }
+
+    pub(crate) fn lock_script(&self) -> &Script {
+        &self.inner.lock
+    }
 }
 
 impl fmt::Debug for PudgeCwbtcEngine {
@@ -864,7 +868,7 @@ impl PudgeRealEngine {
         let cwbtc = match cwbtc_cfg {
             Some(cw_cfg) => {
                 let engine = PudgeCwbtcEngine::connect(cw_cfg, &cw_cfg.secrets_path)?;
-                if engine.wallet_address() == ckb.wallet_address() {
+                if engine.lock_script() == ckb.lock_script() {
                     return Err(PudgeError::InvalidSecrets(
                         "cWBTC hot wallet must be a dedicated Pudge wallet different from the native CKB hot wallet".into(),
                     ));
@@ -919,14 +923,9 @@ impl TxEngine for PudgeRealEngine {
     }
 }
 
-/// Derive the Pudge testnet address of a public lock script (test/helper).
+/// Derive the CKB2021 (bech32m) Pudge testnet address of a public lock script.
 pub fn pudge_address_of_lock(lock: &Script) -> String {
-    SdkAddress::new(
-        NetworkType::Testnet,
-        AddressPayload::from(lock.clone()),
-        false,
-    )
-    .to_string()
+    lock_to_address(lock)
 }
 
 /// Signer recovery helper exposed for offline signature verification.

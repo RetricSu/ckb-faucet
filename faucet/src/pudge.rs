@@ -59,6 +59,7 @@ use ckb_types::{
 use secp256k1::{Message, SecretKey};
 use serde::{Deserialize, Serialize};
 
+use crate::address::parse_pudge_address;
 use crate::engine::{BuiltTx, EngineError, OccupiedInput, TxEngine};
 use crate::sender::{MockNode, RpcOutcome};
 use crate::{Asset, ClaimRow, FaucetState};
@@ -154,7 +155,8 @@ impl std::error::Error for PudgeError {}
 pub struct PudgeSecretsFile {
     /// hex private key, optionally 0x-prefixed. Never logged or re-serialized.
     pub private_key: String,
-    /// The hot wallet's Pudge address; must match the derived key.
+    /// The hot wallet's Pudge address (legacy or CKB2021 encoding, or empty to
+    /// derive); when non-empty its lock script must match the derived key.
     pub address: String,
 }
 
@@ -223,10 +225,28 @@ pub fn load_secrets(path: &Path) -> Result<PudgeSecrets, PudgeError> {
     let lock = key_to_lock(&key);
     let address = lock_to_address(&lock);
     let given = file.address.trim();
-    if !given.is_empty() && given != address {
-        return Err(PudgeError::InvalidSecrets(
-            "address does not match the derived key".to_string(),
-        ));
+    if !given.is_empty() {
+        // Compare the lock script once so both the legacy short address and
+        // the CKB2021 bech32m address of this key are accepted.
+        let given_lock = parse_pudge_address(given).map_err(|e| {
+            PudgeError::InvalidSecrets(format!("secrets address is invalid: {e}"))
+        })?;
+        let hash_type = ScriptHashType::try_from(given_lock.hash_type).map_err(|_| {
+            PudgeError::InvalidSecrets("secrets address has invalid hash_type".to_string())
+        })?;
+        let code_hash = <[u8; 32]>::try_from(&given_lock.code_hash[..]).map_err(|_| {
+            PudgeError::InvalidSecrets("secrets address has invalid code_hash".to_string())
+        })?;
+        let given_script = Script::new_builder()
+            .code_hash(code_hash.pack())
+            .hash_type(hash_type)
+            .args(Bytes::from(given_lock.args).pack())
+            .build();
+        if given_script != lock {
+            return Err(PudgeError::InvalidSecrets(
+                "address does not match the derived key".to_string(),
+            ));
+        }
     }
     Ok(PudgeSecrets {
         key,
@@ -272,7 +292,22 @@ fn lock_from_pubkey_hash(hash160: &H160) -> Script {
         .build()
 }
 
-pub(crate) fn lock_to_address(lock: &Script) -> String {
+/// Encode a lock script as a CKB2021 (bech32m) Pudge testnet address.
+/// Only the string encoding changes; the lock script and on-chain identity
+/// are identical to the deprecated legacy short address.
+pub fn lock_to_address(lock: &Script) -> String {
+    SdkAddress::new(
+        NetworkType::Testnet,
+        AddressPayload::from(lock.clone()),
+        true,
+    )
+    .to_string()
+}
+
+/// Legacy Bech32 encoding (`is_new = false`) used ONLY for stable `faucet-ops`
+/// pending-ledger and flock filenames, so on-disk ledgers and locks written by
+/// pre-CKB2021 versions remain authoritative across upgrades. Not for display.
+pub fn legacy_ledger_address_of_lock(lock: &Script) -> String {
     SdkAddress::new(
         NetworkType::Testnet,
         AddressPayload::from(lock.clone()),
@@ -791,9 +826,13 @@ impl PudgeEngine {
         })
     }
 
-    /// The hot wallet address (safe to display).
+    /// The hot wallet address in CKB2021 (bech32m) format (safe to display).
     pub fn wallet_address(&self) -> String {
         lock_to_address(&self.inner.lock)
+    }
+
+    pub(crate) fn lock_script(&self) -> &Script {
+        &self.inner.lock
     }
 
     pub(crate) fn inner_rpc(&self) -> String {

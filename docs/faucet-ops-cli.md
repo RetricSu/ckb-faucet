@@ -87,9 +87,16 @@ faucet-ops release --tag split-20261221 --confirm
 - **回收守恒**：sweep 输出全部指向 `--to` 目标地址（线上热钱包），来源测试钱包不留找零；代币与容量守恒在广播前校验。
 - **私钥不出文件**：密钥只读入内存签名，不打印、不写证据。
 
+### 钱包地址编码与跨版本升级
+
+- 自本版起，`load_secrets` 派生的 `wallet.address` 统一为 CKB2021 Bech32m 长地址（`ckt1qz…`）：`cells` 输出、证据 JSON 的 `wallet_address`（以及 `--to` 传密钥文件路径时的 `destination_address`）、`inventory_snapshot` 均显示长地址。密钥文件里的 `address` 字段仍兼容旧短地址（按锁脚本比对，无需改文件）。长地址与旧短地址解码后是同一锁脚本，链上钱包、UTXO、找零和交易签名完全不变。
+- **`.pending/` 台账和 flock 文件名故意继续沿用旧短地址键**（由锁脚本稳定推导为 `is_new=false` 的 Bech32 地址），不随展示地址变成 `ckt1qz…`。因此旧版在持久卷上已写入的 `.pending/ckt1qy…json` 和 `.lock-ckt1qy…` 在新版里保持**完全相同的文件名**：新版 `split`/`sweep` 会读到旧台账中的未结占用并拒绝重复认领输入，与旧进程的 flock 也互斥；`status`/`resend`/`release` 无论证据里的 `ev.wallet_address` 是旧短地址还是新长地址，都会归一到同一个旧短地址台账文件。升级后旧 tag 可直接用新版接续查询、重播或释放，无需迁移或改名台账文件。
+- 即便如此，运维上仍不要在同一 evidence 卷上同时并发混跑新旧两版 `faucet-ops` 二进制（跨版本并发运维本身不属于支持场景）。
+- **回滚限制**：新版 `status`/`resend`/`release` 兼容新旧证据（长/短 `ev.wallet_address` 都会归一到旧短地址台账）。但若回滚到旧版二进制去处理**新版生成的长地址证据**，旧版仍按证据里的长地址字符串找 `.pending/ckt1qz…json`：此时 `resend` 会因查不到台账而**拒绝重播（fail-closed，不会重播无占用保护的交易）**，`status`/`release` 也清不到 `.pending/ckt1qy…json` 里的原台账项（不会误放占用，但旧台账项需用新版补清）。因此回滚前同样建议先用新版把所有维护 tag 跑到 `Committed` 或 `release` 完毕。
+
 ## 验证
 
-- 单元测试（规划/守恒/证据/并发同 tag/待定台账/tag 校验/--db 占用读取）：`cargo test --offline --locked --bin faucet-ops`（11 项）。
+- 单元测试（规划/守恒/证据/并发同 tag/待定台账/tag 校验/--db 占用读取/跨版本台账兼容）：`cargo test --offline --locked --bin faucet-ops`（13 项）。
 - loopback 端到端（`pudge_stub`：cells → split dry-run/send → CKB sweep → cWBTC sweep → 守恒与防重断言）：
   `cargo test --offline --locked --features local-mock --test ops_cli`。
 - 镜像检查使用 `bash faucet/scripts/verify-ops-image.sh faucet-ops:local`（仓库根目录）。

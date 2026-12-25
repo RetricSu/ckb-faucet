@@ -147,7 +147,27 @@ struct RecipientSecret {
 fn load_secrets(path: &PathBuf) -> Result<Secrets> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("无法读取 secrets 文件 {:?}，请先运行 gen-key", path))?;
-    toml::from_str(&text).context("secrets 文件解析失败")
+    let mut secrets: Secrets = toml::from_str(&text).context("secrets 文件解析失败")?;
+    // 钱包展示地址统一由私钥锁脚本派生为 CKB2021 长地址（旧 TOML 存的短地址不原样输出），
+    // 非空 address 字段仍校验与私钥锁脚本一致。收款地址同样重编码为 CKB2021 长地址。
+    let wallet_lock = key_to_lock(&wallet_key(&secrets)?);
+    if !secrets.address.trim().is_empty() {
+        let given = Address::from_str(secrets.address.trim())
+            .map_err(|e| anyhow!("secrets 中 address 非法: {e}"))?;
+        if given.network() != NetworkType::Testnet || Script::from(&given) != wallet_lock {
+            bail!("secrets 中 address 与 private_key 推导的钱包不一致");
+        }
+    }
+    secrets.address = lock_to_address(&wallet_lock).to_string();
+    for r in &mut secrets.recipients {
+        let a = Address::from_str(r.address.trim())
+            .map_err(|e| anyhow!("secrets 中收款地址非法: {e}"))?;
+        if a.network() != NetworkType::Testnet {
+            bail!("secrets 中收款地址不是测试网地址");
+        }
+        r.address = lock_to_address(&Script::from(&a)).to_string();
+    }
+    Ok(secrets)
 }
 
 fn save_secrets(path: &PathBuf, secrets: &Secrets) -> Result<()> {
@@ -182,7 +202,7 @@ fn lock_to_address(lock: &Script) -> Address {
     Address::new(
         NetworkType::Testnet,
         AddressPayload::from(lock.clone()),
-        false,
+        true,
     )
 }
 
@@ -954,7 +974,7 @@ fn cmd_resend(cli: &Cli, tag: &str) -> Result<()> {
 
 fn cmd_status(
     cli: &Cli,
-    secrets: &Secrets,
+    wallet_lock: Option<&Script>,
     tag: &str,
     wait: u64,
     check_recipients: bool,
@@ -994,16 +1014,18 @@ fn cmd_status(
                         }
                     }
                     if check_recipients {
-                        let lock = key_to_lock(&wallet_key(secrets)?);
+                        let lock = wallet_lock
+                            .cloned()
+                            .ok_or_else(|| anyhow!("--check-recipients 需要有效钱包密钥"))?;
                         let live = collect_live_cells(&ev.indexer, &lock)?;
                         for out in &ev.outputs {
                             let addr = out["address"].as_str().unwrap_or("");
-                            if addr == secrets.address {
-                                continue; // 找零，不核对
-                            }
                             let addr_obj = Address::from_str(addr)
                                 .map_err(|e| anyhow!("证据中收款地址非法: {}", e))?;
                             let rlock = Script::from(&addr_obj);
+                            if rlock == lock {
+                                continue; // 自身输出/找零，不当作外部收款核对（按锁脚本判断，兼容长短地址）
+                            }
                             let rcells = collect_live_cells(&ev.indexer, &rlock)?;
                             let expected =
                                 (out["capacity_ckb"].as_f64().unwrap_or(0.0) * CKB as f64) as u64;
@@ -1095,6 +1117,67 @@ fn main() -> Result<()> {
             tag,
             wait,
             check_recipients,
-        } => cmd_status(&cli, &load_secrets(&cli.secrets)?, tag, *wait, *check_recipients),
+        } => {
+            // 普通 status 只查链上交易状态，不强制读取/校验本地密钥文件；
+            // 仅 --check-recipients 需要钱包锁来排除自身找零输出。
+            let wallet_lock = if *check_recipients {
+                Some(key_to_lock(&wallet_key(&load_secrets(&cli.secrets)?)?))
+            } else {
+                None
+            };
+            cmd_status(&cli, wallet_lock.as_ref(), tag, *wait, *check_recipients)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_toml_loads_and_normalizes_to_ckb2021() {
+        let dir = std::env::temp_dir().join(format!("pudge-verify-toml-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_hex = "42".repeat(32);
+        let short_wallet = "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd";
+        let long_wallet = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqvffn8g0czu5dprwq0exgrg9yq0kfa9e5sn7yhuu";
+        let short_recip = "ckt1qyq2h2at4w46h2at4w46h2at4w46h2at4w4ss72hhz";
+        let long_recip = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqdt4w46h2at4w46h2at4w46h2at4w46h2ctv4n4g";
+
+        let legacy_toml = format!(
+            "private_key = \"0x{key_hex}\"\naddress = \"{short_wallet}\"\n[[recipients]]\naddress = \"{short_recip}\"\nnote = \"r1\"\n"
+        );
+        let p = dir.join("legacy.toml");
+        std::fs::write(&p, &legacy_toml).unwrap();
+        let s = load_secrets(&p).unwrap();
+        assert_eq!(s.address, long_wallet);
+        assert_eq!(s.recipients[0].address, long_recip);
+        // cmd_status self-output check compares Script: short-encoded self
+        // output in old evidence still matches the derived wallet lock.
+        let wallet_lock = key_to_lock(&wallet_key(&s).unwrap());
+        let short_addr_obj = Address::from_str(short_wallet).unwrap();
+        assert_eq!(Script::from(&short_addr_obj), wallet_lock);
+
+        // Wrong wallet address in TOML is refused (not just a parse error).
+        let wrong_toml = format!(
+            "private_key = \"0x{key_hex}\"\naddress = \"{short_recip}\"\nrecipients = []\n"
+        );
+        let pw = dir.join("wrong.toml");
+        std::fs::write(&pw, wrong_toml).unwrap();
+        let err = load_secrets(&pw).err().expect("wrong wallet address must be refused");
+        assert!(err.to_string().contains("不一致"), "unexpected error: {err}");
+        assert!(!err.to_string().contains(&key_hex), "key leaked in error");
+
+        // Blank wallet address allowed, but mainnet recipient never silently re-encoded.
+        let mainnet_recip = "ckb1qyq2h2at4w46h2at4w46h2at4w46h2at4w4sdm5gm7";
+        let mainnet_toml = format!(
+            "private_key = \"0x{key_hex}\"\naddress = \"\"\n[[recipients]]\naddress = \"{mainnet_recip}\"\nnote = \"r\"\n"
+        );
+        let pm = dir.join("mainnet.toml");
+        std::fs::write(&pm, mainnet_toml).unwrap();
+        let err = load_secrets(&pm).err().expect("mainnet recipient must be refused");
+        assert!(err.to_string().contains("测试网"), "unexpected error: {err}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1075,6 +1075,31 @@ fn load_wallet(path: &Path) -> Result<PudgeSecrets, String> {
     pudge::load_secrets(path).map_err(|e| format!("load secrets {}: {e}", path.display()))
 }
 
+/// Stable wallet key for `.pending` files and flock paths. Intentionally kept
+/// as the legacy Bech32 address (derived from the lock script) so ledgers and
+/// locks written by pre-upgrade versions on persistent volumes keep the exact
+/// same filenames and remain authoritative. Public display uses `wallet.address`.
+fn ledger_wallet_key_from_lock(lock: &Script) -> String {
+    pudge::legacy_ledger_address_of_lock(lock)
+}
+
+/// Derive the stable ledger/flock key from an evidence `wallet_address` that
+/// may be encoded as either legacy short or CKB2021 long.
+fn lock_from_address_str(address: &str) -> Result<Script, String> {
+    let parsed = parse_pudge_address(address.trim()).map_err(|e| format!("解析钱包地址: {e}"))?;
+    let hash_type = ScriptHashType::try_from(parsed.hash_type)
+        .map_err(|_| format!("不支持的钱包 hash_type {}", parsed.hash_type))?;
+    Ok(Script::new_builder()
+        .code_hash(Byte32::from_slice(&parsed.code_hash).map_err(|e| e.to_string())?)
+        .hash_type(<ScriptHashType as Into<ckb_types::packed::Byte>>::into(hash_type))
+        .args(Bytes::from(parsed.args).pack())
+        .build())
+}
+
+fn ledger_wallet_key_from_address(address: &str) -> Result<String, String> {
+    Ok(ledger_wallet_key_from_lock(&lock_from_address_str(address)?))
+}
+
 fn destination_lock(to: &str) -> Result<(Script, String), String> {
     let addr = if to.starts_with("ckt1") {
         to.to_string()
@@ -1272,9 +1297,10 @@ fn execute(
     // Claim and broadcast under ONE wallet lock: a release (or another claim)
     // can never slip between the check and the broadcast. The lock also pins
     // the inputs until the node's response is known.
-    let wallet_lock = WalletLock::acquire(&cli.evidence_dir, &wallet.address)?;
+    let wallet_key = ledger_wallet_key_from_lock(wallet.lock_script());
+    let wallet_lock = WalletLock::acquire(&cli.evidence_dir, &wallet_key)?;
     let broadcast = (|| -> Result<String, String> {
-        claim_locked(&cli.evidence_dir, &wallet.address, tag, &built.tx_hash, &cell_ids(inputs))?;
+        claim_locked(&cli.evidence_dir, &wallet_key, tag, &built.tx_hash, &cell_ids(inputs))?;
         // Test/debug hook: lets an external observer verify that evidence and
         // the claim exist before the broadcast leaves the process.
         if let Ok(secs) = std::env::var("FAUCET_OPS_PAUSE_BEFORE_BROADCAST_SECS") {
@@ -1414,7 +1440,8 @@ fn cmd_status(cli: &Cli, tag: &str, wait: u64) -> Result<u8, String> {
         println!("{tag}: {st} (tx {})", ev.tx_hash);
         if st == "Committed" {
             // Terminal: inputs are spent on-chain; free the pending registry.
-            clear_pending_tag(&cli.evidence_dir, &ev.wallet_address, tag)?;
+            let wallet_key = ledger_wallet_key_from_address(&ev.wallet_address)?;
+            clear_pending_tag(&cli.evidence_dir, &wallet_key, tag)?;
             return Ok(0);
         }
         if st == "Rejected" {
@@ -1480,9 +1507,10 @@ fn cmd_resend(cli: &Cli, tag: &str) -> Result<(), String> {
     }
     // Assert and replay under ONE wallet lock so a release cannot slip
     // between the check and the broadcast.
-    let wallet_lock = WalletLock::acquire(&cli.evidence_dir, &ev.wallet_address)?;
+    let wallet_key = ledger_wallet_key_from_address(&ev.wallet_address)?;
+    let wallet_lock = WalletLock::acquire(&cli.evidence_dir, &wallet_key)?;
     let replay = (|| -> Result<String, String> {
-        assert_claimed_locked(&cli.evidence_dir, &ev.wallet_address, tag, &ev.tx_hash, &ids)?;
+        assert_claimed_locked(&cli.evidence_dir, &wallet_key, tag, &ev.tx_hash, &ids)?;
         let json_tx: json::Transaction = tx.into();
         client
             .send_transaction(json_tx, Some(json::OutputsValidator::Passthrough))
@@ -1520,9 +1548,11 @@ fn cmd_release(cli: &Cli, tag: &str, confirm: bool) -> Result<(), String> {
         return Err("release 会使该 tag 占用的输入重新可被 faucet-ops 花费；确认链上结局后请加 --confirm".into());
     }
     let ev = load_evidence(&cli.evidence_dir, tag)?;
-    clear_pending_tag(&cli.evidence_dir, &ev.wallet_address, tag)?;
-    let remaining = pending_count(&cli.evidence_dir, &ev.wallet_address);
-    println!("已释放 tag {tag} 的待定输入（钱包 {}，剩余待定 {} 条）。", ev.wallet_address, remaining);
+    let wallet_key = ledger_wallet_key_from_address(&ev.wallet_address)?;
+    let display_addr = faucet::pudge_cwbtc::pudge_address_of_lock(&lock_from_address_str(&ev.wallet_address)?);
+    clear_pending_tag(&cli.evidence_dir, &wallet_key, tag)?;
+    let remaining = pending_count(&cli.evidence_dir, &wallet_key);
+    println!("已释放 tag {tag} 的待定输入（钱包 {}，剩余待定 {} 条）。", display_addr, remaining);
     println!("注意：release 后该 tag 的 resend 将被拒绝（输入不再受占用保护）。");
     Ok(())
 }
@@ -1838,5 +1868,112 @@ mod tests {
     #[test]
     fn destination_lock_rejects_wrong_network_prefix() {
         assert!(destination_lock("ckb1qqqqqq").is_err());
+    }
+
+    #[test]
+    fn ledger_wallet_key_matches_pre_upgrade_files_and_locks() {
+        use faucet::address::{parse_pudge_address, LockScript};
+        let short = LockScript::short_address(&[0x42; 20]);
+        let lock = Script::new_builder()
+            .code_hash(Byte32::from_slice(&parse_pudge_address(&short).unwrap().code_hash).unwrap())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![0x42u8; 20]).pack())
+            .build();
+        // Ledger/flock key stays byte-identical to pre-upgrade v0.1.7 names.
+        assert_eq!(ledger_wallet_key_from_lock(&lock), short);
+        let long = faucet::pudge_cwbtc::pudge_address_of_lock(&lock);
+        assert_ne!(long, short);
+        assert_eq!(ledger_wallet_key_from_address(&short).unwrap(), short);
+        assert_eq!(ledger_wallet_key_from_address(&long).unwrap(), short);
+
+        // Simulate a pending ledger + lock written by the pre-upgrade binary
+        // under the short-address filename on the persistent evidence volume.
+        let dir = std::env::temp_dir().join(format!("faucet-ops-ledger-compat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ids = vec!["aa:0".to_string()];
+        claim_pending(&dir, &short, "old-tag", "0xabc", &ids).unwrap();
+        assert!(pending_path(&dir, &short).exists());
+        {
+            let guard = WalletLock::acquire(&dir, &ledger_wallet_key_from_lock(&lock)).unwrap();
+            assert!(dir.join(".pending").join(format!(".lock-{short}")).exists());
+            drop(guard);
+        }
+
+        let new_key = ledger_wallet_key_from_address(&long).unwrap();
+        assert!(
+            claim_locked(&dir, &new_key, "new-tag", "0xdef", &ids).is_err(),
+            "new version must refuse inputs already claimed in pre-upgrade ledger"
+        );
+        assert!(
+            assert_claimed_locked(&dir, &new_key, "old-tag", "0xabc", &ids).is_ok(),
+            "resend of pre-upgrade tag must find its existing claim"
+        );
+        clear_pending_tag(&dir, &new_key, "old-tag").unwrap();
+        assert_eq!(pending_count(&dir, &short), 0, "release/status must clear the pre-upgrade ledger file");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cmd_release_handles_pre_upgrade_and_new_evidence_on_same_ledger() {
+        use faucet::address::LockScript;
+        let dir = std::env::temp_dir().join(format!("faucet-ops-release-compat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let short = LockScript::short_address(&[0x42; 20]);
+        let long = faucet::pudge_cwbtc::pudge_address_of_lock(
+            &ledger_key_test_lock(&short),
+        );
+
+        // Both pre-upgrade short-address evidence and new long-address evidence
+        // share the single pre-upgrade ledger file keyed by `short`.
+        claim_pending(&dir, &short, "old-ev", "0x01", &["aa:0".into()]).unwrap();
+        claim_pending(&dir, &short, "new-ev", "0x02", &["bb:0".into()]).unwrap();
+        for (tag, addr) in [("old-ev", &short), ("new-ev", &long)] {
+            save_evidence_new(&dir, &TxEvidence {
+                tag: tag.into(),
+                kind: "split".into(),
+                asset: "ckb".into(),
+                network: "ckb_testnet".into(),
+                rpc: "http://127.0.0.1:1".into(),
+                wallet_address: addr.clone(),
+                destination_address: None,
+                inputs: vec![],
+                outputs: vec![],
+                fee_shannons: 0,
+                tx_hash: "0x00".into(),
+                tx_hex: "0x".into(),
+                created_at_unix: 0,
+                sent: true,
+                sent_at_unix: Some(0),
+                last_status: None,
+            }).unwrap();
+        }
+
+        let cli = Cli {
+            cmd: Cmd::Release { tag: "old-ev".into(), confirm: true },
+            rpc: "http://127.0.0.1:1".into(),
+            indexer: "http://127.0.0.1:1".into(),
+            min_confirmations: 4,
+            db: None,
+            sender_paused_ack: false,
+            cell_dep_file: None,
+            evidence_dir: dir.clone(),
+        };
+        cmd_release(&cli, "old-ev", true).unwrap();
+        assert_eq!(pending_count(&dir, &short), 1);
+        assert!(assert_claimed_locked(&dir, &short, "new-ev", "0x02", &["bb:0".into()]).is_ok());
+
+        cmd_release(&cli, "new-ev", true).unwrap();
+        assert_eq!(pending_count(&dir, &short), 0, "new long-address evidence must release entries in legacy ledger");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn ledger_key_test_lock(short: &str) -> Script {
+        let parsed = parse_pudge_address(short).unwrap();
+        let hash_type = ScriptHashType::try_from(parsed.hash_type).unwrap();
+        Script::new_builder()
+            .code_hash(Byte32::from_slice(&parsed.code_hash).unwrap())
+            .hash_type(<ScriptHashType as Into<ckb_types::packed::Byte>>::into(hash_type))
+            .args(Bytes::from(parsed.args).pack())
+            .build()
     }
 }

@@ -211,6 +211,51 @@ fn secrets_require_restricted_permissions_and_match() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn secrets_accept_legacy_and_ckb2021_address_for_same_key() {
+    let dir = std::env::temp_dir().join(format!("faucet-pudge-secrets-fmt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key_hex = "42".repeat(32);
+    // Verified ckb-sdk 5.1.0 encodings for private key 0x42*32 (same lock script).
+    let expected_short = "ckt1qyqgjnxwsls9eg6zxuqljvsxs2gqlvn6tnfqyaafxd";
+    let expected_long = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqvffn8g0czu5dprwq0exgrg9yq0kfa9e5sn7yhuu";
+
+    for (name, field_addr) in [
+        ("blank", ""),
+        ("legacy_short", expected_short),
+        ("ckb2021_long", expected_long),
+    ] {
+        let body = format!(r#"{{"private_key": "0x{key_hex}", "address": "{field_addr}"}}"#);
+        let path = write_secrets(&dir, name, 0o600, &body);
+        let secrets = load_secrets(&path).unwrap_or_else(|e| panic!("{name} should load: {e}"));
+        assert_eq!(secrets.address, expected_long, "{name} must derive canonical CKB2021 address");
+    }
+
+    let blank_path = dir.join("blank");
+    let loaded = load_secrets(&blank_path).unwrap();
+    assert_eq!(
+        faucet::pudge_cwbtc::pudge_address_of_lock(loaded.lock_script()),
+        expected_long,
+        "pudge_address_of_lock must emit CKB2021 bech32m"
+    );
+
+    // A valid address of a different key must still fail closed.
+    let other_short = LockScript::short_address(&[0x99; 20]);
+    let wrong_key = format!(r#"{{"private_key": "0x{key_hex}", "address": "{other_short}"}}"#);
+    let wrong = write_secrets(&dir, "wrong-key", 0o600, &wrong_key);
+    let err = load_secrets(&wrong).unwrap_err();
+    assert!(err.to_string().contains("does not match"), "unexpected: {err}");
+
+    // Malformed address strings are rejected cleanly, without key leakage.
+    let bad_body = format!(r#"{{"private_key": "0x{key_hex}", "address": "ckt1notanaddress"}}"#);
+    let bad = write_secrets(&dir, "bad-addr", 0o600, &bad_body);
+    let err = load_secrets(&bad).unwrap_err();
+    assert!(err.to_string().contains("address is invalid"), "unexpected: {err}");
+    assert!(!err.to_string().contains(&key_hex), "key leaked into error");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ---------------------------------------------------------------------------
 // Recipient output validation
 // ---------------------------------------------------------------------------
