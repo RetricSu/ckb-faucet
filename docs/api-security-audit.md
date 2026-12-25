@@ -26,6 +26,8 @@
 | A2 / A4 ingress 限流、超时、连接数上限、TLS、XFF 覆盖、防火墙防直连 | 新增可直接套用的完整 `faucet/deploy/nginx.conf.example`：单 IP 限流（领取 10 r/s、API 30 r/s）**叠加全局兜底限流**（领取 50 r/s、API 500 r/s，防 IPv6 `/64` 轮换绕过原生 `$binary_remote_addr` key）+ 单 IP 连接数 40 / 全局 2000 连接兜底、header/body 超时 10s、`X-Forwarded-For $remote_addr` 覆盖防伪造、upstream keep-alive；README 与 `.env.example` 写明配套 `FAUCET_TRUSTED_PROXY_HOPS=1` 与防火墙要求 | **提供仓库内配置样例，线上部署需运维套用（原生 nginx 若需按 IPv6 `/64` 单独 key 限流需 Lua/njs）** |
 | 应用内是否加 IP 令牌桶限流 | **刻意不加在 Axum 进程内**：限流放在 ingress 后，4xx 在到达 Axum/SQLite 前就被拦下且不消耗池连接；进程内再维护一份 IP 限流状态反而增加内存面与代理口径耦合 | **由 nginx 样例承担** |
 
+> **后续跟进（sighash cell dep 钉死常量）**：上表 §2.4/§2.5 与下方缓存自愈记录保留 PR #24 当时的历史实现。后续小 PR 已将服务 sighash `cell_dep` 直接钉死为常量（`0xf8de…5d37#0` `dep_group`，由 `PUDGE_GENESIS_HASH` 唯一决定，并有离线测试（校验真实创世头哈希 + tx[1] 对该头 `transactions_root` 的 CBMT 归属证明后，`DefaultCellDepResolver` 解析结果 == 常量）锁定），删除了 `<db>.pudge-cell-dep.json` 缓存文件、SHA-256/临时文件 rename/自愈逻辑和 `GENESIS_RPC_TIMEOUT`（120s）；启动与广播前的实时 chain + 创世哈希门禁保持不变，冷启动与热重启均不再下载创世块。
+
 **刻意不改、保持兼容的项（说明理由）**：
 - `GET /api/claims/{id}` 响应保留 `request_id`：它是 `faucet/README.md` 已公开文档化字段，外部脚本可能用它对账；审计已分析 UUIDv4 不可猜、已建单后重放不改状态不重复发币，泄露风险可忽略，删字段的兼容代价大于收益。`rejection_reason` 同理保留（前端失败原因展示依赖 `app.js:1358`，且已做 `escapeHtml`）。
 - `occupied_outpoints` **未按批次状态过滤**：实施时发现 `tests/pudge_cwbtc.rs` 专门锁定“即便批次 `confirmed` 且索引器仍列出该 cell，`input_occupancies` 有占用记录就绝不复用”——这是防索引滞后与链重组重花的刻意防线，保留全量占用记录（仅补了查询失败时的 `warn!` 可见性，主键兜底不变）。

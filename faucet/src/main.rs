@@ -31,7 +31,6 @@
 mod monitor_api;
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use faucet::config::{usage, FaucetConfig};
@@ -123,14 +122,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if real_ckb {
         // Connect + gate the node and load key file(s) up front so wallet
         // separation (cWBTC wallet != CKB wallet) and 0600 permissions are
-        // enforced even in intake-only (--no-sender) real mode.
-        // Cache the resolved sighash cell dep next to the DB on the persistent
-        // volume so warm restarts skip re-downloading the ~2.3 MB genesis block.
-        let cell_dep_cache = PathBuf::from(format!("{db}.pudge-cell-dep.json"));
-        let engine = PudgeRealEngine::connect_with_cell_dep_cache(
+        // enforced even in intake-only (--no-sender) real mode. The sighash
+        // cell dep is a pinned constant, so startup never downloads genesis.
+        let engine = PudgeRealEngine::connect(
             pudge,
             if real_cwbtc { Some(&cwbtc_pudge) } else { None },
-            Some(&cell_dep_cache),
         )
         .map_err(|e| format!("real Pudge mode: cannot connect/gate node: {e}"))?;
         // Claim the dedicated DB for real Pudge mode even under --no-sender,

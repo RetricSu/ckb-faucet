@@ -902,17 +902,7 @@ impl PudgeRealEngine {
         ckb_cfg: &PudgeConfig,
         cwbtc_cfg: Option<&PudgeConfig>,
     ) -> Result<Self, PudgeError> {
-        Self::connect_with_cell_dep_cache(ckb_cfg, cwbtc_cfg, None)
-    }
-
-    /// Like `connect`, optionally caching the resolved CKB sighash cell dep
-    /// on local disk so warm restarts skip the genesis block download.
-    pub fn connect_with_cell_dep_cache(
-        ckb_cfg: &PudgeConfig,
-        cwbtc_cfg: Option<&PudgeConfig>,
-        cache_path: Option<&Path>,
-    ) -> Result<Self, PudgeError> {
-        let ckb = PudgeEngine::connect_with_cell_dep_cache(ckb_cfg, cache_path)?;
+        let ckb = PudgeEngine::connect(ckb_cfg)?;
         let cwbtc = match cwbtc_cfg {
             Some(cw_cfg) => {
                 let engine = PudgeCwbtcEngine::connect(cw_cfg, &cw_cfg.secrets_path)?;

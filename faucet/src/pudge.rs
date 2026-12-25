@@ -47,19 +47,17 @@ use ckb_sdk::{
         ckb_indexer::{Order, ScriptType, SearchKey, SearchMode},
         CkbRpcClient, IndexerRpcClient,
     },
-    traits::DefaultCellDepResolver,
-    Address as SdkAddress, AddressPayload, NetworkType, ScriptId, SECP256K1,
+    Address as SdkAddress, AddressPayload, NetworkType, SECP256K1,
 };
 use ckb_types::{
     bytes::Bytes,
-    core::{BlockView, Capacity, ScriptHashType, TransactionBuilder, TransactionView},
+    core::{Capacity, DepType, ScriptHashType, TransactionBuilder, TransactionView},
     packed::{self, CellDep, CellInput, CellOutput, OutPoint, Script, WitnessArgs},
     prelude::*,
     H160, H256,
 };
 use secp256k1::{Message, SecretKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::address::parse_pudge_address;
@@ -83,15 +81,17 @@ pub const PUDGE_CHAIN_NAME: &str = "ckb_testnet";
 /// `https://testnet.ckb.dev` (get_block_hash 0) on 2026-12-09.
 pub const PUDGE_GENESIS_HASH: &str =
     "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
+/// Pudge secp256k1_blake160_sighash_all dep-group transaction hash (genesis
+/// `SIGHASH_GROUP_OUTPUT_LOC`); fixed by `PUDGE_GENESIS_HASH`.
+pub const SIGHASH_DEP_TX: &str =
+    "0xf8de3bb47d055cdf460d93a2a6e1b05f7432f9777c8c474abf4eec1d4aee5d37";
+pub const SIGHASH_DEP_INDEX: u32 = 0;
 
 /// TCP connect timeout for all node/indexer HTTP clients.
 pub const RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Total per-call timeout for routine node/indexer RPC calls (bounds any
 /// half-open connection so a stalled node cannot hang a worker forever).
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(30);
-/// Longer total timeout for the one-off cold-start genesis block download
-/// (public RPC has been measured taking 50-68s for the ~2.3 MB JSON).
-pub const GENESIS_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 /// Abort candidate liveness scans after this many consecutive transport/RPC
 /// failures so an unreachable node fails fast instead of timing out per cell.
 pub(crate) const MAX_CONSECUTIVE_LIVENESS_RPC_ERRORS: u32 = 3;
@@ -307,6 +307,27 @@ fn lock_from_pubkey_hash(hash160: &H160) -> Script {
         .build()
 }
 
+/// Pinned Pudge sighash dep group (`0xf8de…5d37#0`, `dep_type = dep_group`),
+/// like `cwbtc_cell_dep()` in `pudge_cwbtc.rs`. It is fixed by the genesis block
+/// whose hash is pinned in `PUDGE_GENESIS_HASH` (checked live by `verify_network`
+/// at connect and before every broadcast), so startup never downloads the
+/// ~2.3 MB genesis block or writes a cell-dep cache file.
+pub fn sighash_cell_dep() -> CellDep {
+    CellDep::new_builder()
+        .out_point(
+            OutPoint::new_builder()
+                .tx_hash(
+                    H256::from_str(SIGHASH_DEP_TX.trim_start_matches("0x"))
+                        .expect("valid sighash dep tx hash")
+                        .pack(),
+                )
+                .index(SIGHASH_DEP_INDEX)
+                .build(),
+        )
+        .dep_type(DepType::DepGroup)
+        .build()
+}
+
 /// Encode a lock script as a CKB2021 (bech32m) Pudge testnet address.
 /// Only the string encoding changes; the lock script and on-chain identity
 /// are identical to the deprecated legacy short address.
@@ -484,108 +505,14 @@ pub(crate) fn new_indexer_client(
         .map_err(|e| PudgeError::NodeUnavailable(format!("build indexer client for {url}: {e}")))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct CachedCellDep {
-    genesis_hash: String,
-    cell_dep: json::CellDep,
-    /// SHA-256 over canonical compact JSON of (genesis_hash, cell_dep).
-    /// Detects partial corruption or hand-editing of `cell_dep` without
-    /// recomputing integrity data. Note: this file lives next to the SQLite
-    /// DB on the same trusted local volume, not as a sandbox against a local
-    /// writer who can already rewrite the database.
-    sha256: String,
-}
-
-fn cell_dep_checksum(genesis_hash: &str, dep: &json::CellDep) -> String {
-    let compact = serde_json::to_vec(dep).unwrap_or_default();
-    let mut hasher = Sha256::new();
-    hasher.update(genesis_hash.as_bytes());
-    hasher.update(b"|");
-    hasher.update(&compact);
-    hex::encode(hasher.finalize())
-}
-
-/// Resolve the Pudge sighash `cell_dep`. When `cache_path` is supplied, a
-/// previously resolved dep keyed to the pinned `PUDGE_GENESIS_HASH` with a
-/// valid integrity checksum is reused so warm restarts skip downloading the
-/// ~2.3 MB genesis block JSON. Invalid/corrupted cache entries are rejected
-/// and refetched from the verified node (self-healing). The node itself is
-/// still verified live by `verify_network` before this runs.
-fn resolve_sighash_cell_dep(
-    rpc_url: &str,
-    cache_path: Option<&Path>,
-) -> Result<CellDep, PudgeError> {
-    if let Some(path) = cache_path {
-        if path.exists() {
-            let loaded = fs::read_to_string(path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<CachedCellDep>(&text).ok())
-                .filter(|cached| {
-                    cached.genesis_hash == PUDGE_GENESIS_HASH
-                        && cached.sha256 == cell_dep_checksum(&cached.genesis_hash, &cached.cell_dep)
-                });
-            if let Some(cached) = loaded {
-                return Ok(CellDep::from(cached.cell_dep));
-            }
-            warn!(path = %path.display(), "ignoring invalid or mismatched Pudge cell-dep cache; refetching from node");
-        }
-    }
-    // Cold fetch gets a longer total timeout than routine RPCs because public
-    // Pudge endpoints have taken 50-68s to serve the full genesis block JSON.
-    let genesis_client = new_rpc_client(rpc_url, GENESIS_RPC_TIMEOUT)?;
-    let genesis_json = genesis_client
-        .get_block_by_number(0.into())
-        .map_err(|e| PudgeError::NodeUnavailable(format!("get_block_by_number failed: {e}")))?
-        .ok_or_else(|| PudgeError::NodeUnavailable("genesis block unavailable".into()))?;
-    let genesis = BlockView::from(genesis_json);
-    let resolver = DefaultCellDepResolver::from_genesis(&genesis)
-        .map_err(|e| PudgeError::Internal(format!("cannot resolve system scripts from genesis: {e}")))?;
-    let script_id = ScriptId::new_type(SIGHASH_TYPE_HASH);
-    let (dep, _name) = resolver
-        .get(&script_id)
-        .ok_or_else(|| PudgeError::Internal("sighash cell dep missing from genesis".into()))?;
-
-    if let Some(path) = cache_path {
-        let write_result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let dep_json = json::CellDep::from(dep.clone());
-            let payload = serde_json::to_vec_pretty(&CachedCellDep {
-                genesis_hash: PUDGE_GENESIS_HASH.to_string(),
-                cell_dep: dep_json.clone(),
-                sha256: cell_dep_checksum(PUDGE_GENESIS_HASH, &dep_json),
-            })?;
-            let tmp = path.with_file_name(format!(
-                ".{}.tmp-{}-{}",
-                path.file_name().and_then(|s| s.to_str()).unwrap_or("cell-dep"),
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            fs::write(&tmp, payload)?;
-            fs::rename(&tmp, path)?;
-            Ok(())
-        })();
-        if let Err(e) = write_result {
-            // Cache is only a startup accelerator; never fail startup on it.
-            warn!(path = %path.display(), error = %e, "failed to write Pudge cell-dep cache");
-        }
-    }
-    Ok(dep.clone())
-}
-
 impl PudgeInner {
     /// Connect and gate: the RPC must be Pudge by network name AND trusted
-    /// genesis hash; the sighash cell dep is resolved from that verified
-    /// genesis block (or its pinned-genesis cache).
-    fn connect_with_cache(
-        cfg: &PudgeConfig,
-        cache_path: Option<&Path>,
-    ) -> Result<Self, PudgeError> {
+    /// genesis hash; the sighash cell dep is the pinned constant fixed by
+    /// that genesis.
+    fn connect(cfg: &PudgeConfig) -> Result<Self, PudgeError> {
         let client = new_rpc_client(&cfg.rpc, RPC_TIMEOUT)?;
         verify_network(&client)?;
         let indexer_client = new_indexer_client(&cfg.indexer, RPC_TIMEOUT)?;
-        let dep = resolve_sighash_cell_dep(&cfg.rpc, cache_path)?;
         let secrets = load_secrets(&cfg.secrets_path)?;
         Ok(Self {
             rpc: cfg.rpc.clone(),
@@ -594,7 +521,7 @@ impl PudgeInner {
             indexer_client,
             key: secrets.key,
             lock: secrets.lock,
-            cell_dep: dep,
+            cell_dep: sighash_cell_dep(),
             max_fee_shannons: cfg.max_fee_shannons,
             min_confirmations: cfg.min_confirmations,
         })
@@ -968,17 +895,8 @@ impl fmt::Debug for PudgeEngine {
 
 impl PudgeEngine {
     pub fn connect(cfg: &PudgeConfig) -> Result<Self, PudgeError> {
-        Self::connect_with_cell_dep_cache(cfg, None)
-    }
-
-    /// Like `connect`, optionally caching the resolved sighash cell dep on
-    /// local disk so warm restarts skip re-downloading the genesis block.
-    pub fn connect_with_cell_dep_cache(
-        cfg: &PudgeConfig,
-        cache_path: Option<&Path>,
-    ) -> Result<Self, PudgeError> {
         Ok(Self {
-            inner: Arc::new(PudgeInner::connect_with_cache(cfg, cache_path)?),
+            inner: Arc::new(PudgeInner::connect(cfg)?),
         })
     }
 
@@ -1314,6 +1232,125 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn pinned_sighash_cell_dep_matches_sdk_genesis_resolver() {
+        use ckb_sdk::{
+            constants::{
+                DAO_OUTPUT_LOC, GENESIS_BLOCK_HASH_TESTNET, MULTISIG_LEGACY_OUTPUT_LOC,
+                SIGHASH_GROUP_OUTPUT_LOC, SIGHASH_OUTPUT_LOC,
+            },
+            traits::DefaultCellDepResolver,
+            ScriptId,
+        };
+        use ckb_types::utilities::merkle_root;
+
+        let pinned_genesis = H256::from_str(PUDGE_GENESIS_HASH.trim_start_matches("0x")).unwrap();
+        assert_eq!(pinned_genesis, GENESIS_BLOCK_HASH_TESTNET);
+        let hash32 = |s: &str| H256::from_str(s.trim_start_matches("0x")).unwrap().pack();
+
+        // Verbatim Pudge genesis header and verbatim genesis tx[1] (the
+        // dep-group tx) from `ckb-sdk 5.1.0` src/test-data/genesis_block.json
+        // (cross-checked byte-for-byte with `https://testnet.ckb.dev` genesis).
+        // Real Pudge genesis has exactly two transactions:
+        // tx[0] (system scripts, ~2.3 MB of ELF data, omitted here) and tx[1].
+        // `into_view_without_reset_header` keeps the real header fields so
+        // `genesis.hash()` hashes the real header raw bytes.
+        let header: serde_json::Value = serde_json::from_str(
+            r#"{"compact_target":"0x1e015555","dao":"0x0469b82c6c1ea12e0000c16ff286230066cbed490e00000000b2b49f02fbfe06","epoch":"0x0","extra_hash":"0x0000000000000000000000000000000000000000000000000000000000000000","nonce":"0x0","number":"0x0","parent_hash":"0x0000000000000000000000000000000000000000000000000000000000000000","proposals_hash":"0x0000000000000000000000000000000000000000000000000000000000000000","timestamp":"0x172083ec170","transactions_root":"0x00e5d0a4869bc21533d7487ee2377b514245bdfca3ac30ba0710e608011760f6","version":"0x0"}"#,
+        )
+        .unwrap();
+        let dep_group_tx: serde_json::Value = serde_json::from_str(
+            r#"{"cell_deps":[{"dep_type":"code","out_point":{"index":"0x3","tx_hash":"0x8f8c79eb6671709633fe6a46de93c0fedc9c1b8a6527a18d3983879542635c9f"}},{"dep_type":"code","out_point":{"index":"0x1","tx_hash":"0x8f8c79eb6671709633fe6a46de93c0fedc9c1b8a6527a18d3983879542635c9f"}}],"header_deps":[],"inputs":[{"previous_output":{"index":"0x5","tx_hash":"0x8f8c79eb6671709633fe6a46de93c0fedc9c1b8a6527a18d3983879542635c9f"},"since":"0x0"}],"outputs":[{"capacity":"0x2b95fd500","lock":{"args":"0x","code_hash":"0x0000000000000000000000000000000000000000000000000000000000000000","hash_type":"data"},"type":null},{"capacity":"0x2b95fd500","lock":{"args":"0x","code_hash":"0x0000000000000000000000000000000000000000000000000000000000000000","hash_type":"data"},"type":null}],"outputs_data":["0x020000008f8c79eb6671709633fe6a46de93c0fedc9c1b8a6527a18d3983879542635c9f030000008f8c79eb6671709633fe6a46de93c0fedc9c1b8a6527a18d3983879542635c9f01000000","0x020000008f8c79eb6671709633fe6a46de93c0fedc9c1b8a6527a18d3983879542635c9f030000008f8c79eb6671709633fe6a46de93c0fedc9c1b8a6527a18d3983879542635c9f04000000"],"version":"0x0","witnesses":["0x55f49d7979ba246aa2f05a6e9afd25a23dc39ed9085a0b1e33b6b3bb80d34dbd4031a04ea389d6d8ff5604828889aa06a827e930a7e89411b80f6c3e1404951f00"]}"#,
+        )
+        .unwrap();
+
+        // Genesis tx[0] system type scripts at the SDK's expected output slots
+        // (DefaultCellDepResolver requires sighash and DAO type hashes; data
+        // binaries are not needed to resolve type-hash -> cell dep mappings).
+        let type_id_code =
+            "0x00000000000000000000000000000000000000000000000000545950455f4944";
+        assert_eq!(SIGHASH_OUTPUT_LOC.0, 0);
+        assert_eq!(DAO_OUTPUT_LOC.0, 0);
+        assert_eq!(MULTISIG_LEGACY_OUTPUT_LOC.0, 0);
+        assert_eq!(SIGHASH_GROUP_OUTPUT_LOC, (1, 0));
+        let cell = |type_script: serde_json::Value| {
+            serde_json::json!({
+                "capacity": "0x0",
+                "lock": {"code_hash": format!("0x{}", "00".repeat(32)), "hash_type": "data", "args": "0x"},
+                "type": type_script
+            })
+        };
+        let type_script = |args: &str| {
+            serde_json::json!({"code_hash": type_id_code, "hash_type": "type", "args": args})
+        };
+        let mut tx0_outputs = vec![cell(serde_json::Value::Null); 5];
+        tx0_outputs[SIGHASH_OUTPUT_LOC.1] =
+            cell(type_script("0x8536c9d5d908bd89fc70099e4284870708b6632356aad98734fcf43f6f71c304"));
+        tx0_outputs[DAO_OUTPUT_LOC.1] =
+            cell(type_script("0xb2a8500929d6a1294bf9bf1bf565f549fa4a5f1316a3306ad3d4783e64bcf626"));
+        tx0_outputs[MULTISIG_LEGACY_OUTPUT_LOC.1] =
+            cell(type_script("0xd813c1b15bd79c8321ad7f5819e5d9f659a1042b72e64659a2c092be68ea9758"));
+        let outputs_data = vec!["0x"; tx0_outputs.len()];
+        let tx0 = serde_json::json!({
+            "version": "0x0",
+            "cell_deps": [],
+            "header_deps": [],
+            "inputs": [{"previous_output": {"tx_hash": format!("0x{}", "00".repeat(32)), "index": "0xffffffff"}, "since": "0x0"}],
+            "outputs": tx0_outputs,
+            "outputs_data": outputs_data,
+            "witnesses": []
+        });
+        let txs = vec![tx0, dep_group_tx];
+
+        let block: json::Block = serde_json::from_value(serde_json::json!({
+            "header": header,
+            "uncles": [],
+            "proposals": [],
+            "transactions": txs,
+        }))
+        .unwrap();
+        let genesis = packed::Block::from(block).into_view_without_reset_header();
+        assert_eq!(genesis.hash(), pinned_genesis.pack());
+
+        // Prove the verbatim tx[1] (and its witness) is committed by this real
+        // header's `transactions_root`: CBMT over [raw_txs_root, witnesses_root]
+        // with real tx[0] hash + real tx[0] witness hash + computed tx[1] hashes.
+        // This proves tx[1] is the exact tx[1] inside `PUDGE_GENESIS_HASH`
+        // without embedding tx[0]'s ~2.3 MB ELF data.
+        let tx1 = &genesis.transactions()[1];
+        assert_eq!(tx1.hash(), hash32(SIGHASH_DEP_TX));
+        let raw_txs_root = merkle_root(&[
+            hash32("0x8f8c79eb6671709633fe6a46de93c0fedc9c1b8a6527a18d3983879542635c9f"),
+            tx1.hash(),
+        ]);
+        let witnesses_root = merkle_root(&[
+            hash32("0xafe5b7ccb34df88dd4fd5a01e5198684f7b12b24ca07e2fb10635ac9ed35a36e"),
+            tx1.witness_hash(),
+        ]);
+        assert_eq!(
+            merkle_root(&[raw_txs_root, witnesses_root]),
+            genesis.header().transactions_root(),
+        );
+
+        // The type script placed at SIGHASH_OUTPUT_LOC must really hash to
+        // SIGHASH_TYPE_HASH (its cell data is not used for type-hash lookup).
+        let sighash_type_script = genesis.transactions()[0]
+            .outputs()
+            .get(SIGHASH_OUTPUT_LOC.1)
+            .expect("output 1")
+            .type_()
+            .to_opt()
+            .expect("sighash type script");
+        assert_eq!(sighash_type_script.calc_script_hash(), SIGHASH_TYPE_HASH.pack());
+
+        let resolver = DefaultCellDepResolver::from_genesis(&genesis).unwrap();
+        let (resolved, _) = resolver
+            .get(&ScriptId::new_type(SIGHASH_TYPE_HASH))
+            .expect("sighash dep resolved");
+        assert_eq!(*resolved, sighash_cell_dep());
+        assert_eq!(sighash_cell_dep().dep_type(), DepType::DepGroup.into());
     }
 
     #[tokio::test]
