@@ -669,20 +669,25 @@ impl PudgeCwbtcInner {
         let mut verified_tokens = Vec::new();
         let mut verified_plain = Vec::new();
         let mut consecutive_rpc_errors = 0u32;
+        let mut total_rpc_errors = 0u32;
         for (is_token, list) in [(true, token_cells.as_slice()), (false, plain_cells.as_slice())] {
             for c in list {
                 match verify_candidate(&self.client, &self.lock, c, is_token) {
-                    Ok(true) => {
-                        if is_token {
-                            verified_tokens.push(c.clone());
-                        } else {
-                            verified_plain.push(c.clone());
-                        }
+                    Ok(valid) => {
+                        // Successful get_live_cell RPC round-trip (whether the
+                        // cell is valid or dead) breaks any RPC-error streak.
                         consecutive_rpc_errors = 0;
+                        if valid {
+                            if is_token {
+                                verified_tokens.push(c.clone());
+                            } else {
+                                verified_plain.push(c.clone());
+                            }
+                        }
                     }
-                    Ok(false) => {}
                     Err(e) => {
                         consecutive_rpc_errors += 1;
+                        total_rpc_errors += 1;
                         if consecutive_rpc_errors >= MAX_CONSECUTIVE_LIVENESS_RPC_ERRORS {
                             return Err(PudgeError::NodeUnavailable(format!(
                                 "{consecutive_rpc_errors} consecutive get_live_cell RPC failures \
@@ -693,10 +698,15 @@ impl PudgeCwbtcInner {
                 }
             }
         }
-        if (!token_cells.is_empty() && verified_tokens.is_empty())
-            || (token_cells.len() + plain_cells.len() > 0
-                && verified_tokens.is_empty()
-                && verified_plain.is_empty())
+        // Only surface node-outage when RPC errors actually occurred; when
+        // all candidate token cells are simply spent/dead (stale indexer)
+        // with zero RPC errors, fall through to prefix selection which
+        // returns 0 -> Ok(None) so claims stay queued normally.
+        if total_rpc_errors > 0
+            && ((!token_cells.is_empty() && verified_tokens.is_empty())
+                || (token_cells.len() + plain_cells.len() > 0
+                    && verified_tokens.is_empty()
+                    && verified_plain.is_empty()))
         {
             return Err(PudgeError::NodeUnavailable(
                 "all candidate cWBTC wallet cells failed node liveness verification".into(),

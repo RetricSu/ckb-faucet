@@ -200,9 +200,6 @@ const MAX_REPLAY_ATTEMPTS: i64 = 50;
 /// Max concurrent `get_transaction` status queries during one reconcile pass.
 /// Bounds RPC fan-out while avoiding serial per-batch latency pile-ups.
 const RECONCILE_RPC_CONCURRENCY: usize = 5;
-/// Hard budget for one `tick()`. Safe to cancel: `WriteTx` rolls back on drop,
-/// and batches are persisted before broadcast with hash-based reconciliation.
-const TICK_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Outcome of one (re)send attempt, recorded as evidence on the batch row.
 const OUTCOME_ACCEPTED: &str = "send accepted by node";
@@ -593,32 +590,52 @@ impl Sender {
                 );
             }
             RpcOutcome::NotFound(why) => {
-                self.record_rejection(b.id, &format!("{reason}; re-check not found: {why}"))
+                let applied = self
+                    .record_rejection(b.id, &format!("{reason}; re-check not found: {why}"))
                     .await?;
-                report.batches_rejected += 1;
-                error!(
-                    batch_id = b.id,
-                    asset = %b.asset,
-                    tx_hash = %b.tx_hash,
-                    reason = %reason,
-                    recheck = %why,
-                    "batch terminally rejected"
-                );
+                if applied {
+                    report.batches_rejected += 1;
+                    error!(
+                        batch_id = b.id,
+                        asset = %b.asset,
+                        tx_hash = %b.tx_hash,
+                        reason = %reason,
+                        recheck = %why,
+                        "batch terminally rejected"
+                    );
+                } else {
+                    info!(
+                        batch_id = b.id,
+                        asset = %b.asset,
+                        tx_hash = %b.tx_hash,
+                        "batch rejection superseded by concurrent state change; left untouched"
+                    );
+                }
             }
             // The status query itself reports the tx rejected: both signals
             // agree, so this is a definite rejection.
             RpcOutcome::Rejected(status_reason) => {
-                self.record_rejection(b.id, &format!("{reason}; re-check: {status_reason}"))
+                let applied = self
+                    .record_rejection(b.id, &format!("{reason}; re-check: {status_reason}"))
                     .await?;
-                report.batches_rejected += 1;
-                error!(
-                    batch_id = b.id,
-                    asset = %b.asset,
-                    tx_hash = %b.tx_hash,
-                    reason = %reason,
-                    recheck = %status_reason,
-                    "batch terminally rejected"
-                );
+                if applied {
+                    report.batches_rejected += 1;
+                    error!(
+                        batch_id = b.id,
+                        asset = %b.asset,
+                        tx_hash = %b.tx_hash,
+                        reason = %reason,
+                        recheck = %status_reason,
+                        "batch terminally rejected"
+                    );
+                } else {
+                    info!(
+                        batch_id = b.id,
+                        asset = %b.asset,
+                        tx_hash = %b.tx_hash,
+                        "batch rejection superseded by concurrent state change; left untouched"
+                    );
+                }
             }
         }
         Ok(())
@@ -648,18 +665,18 @@ impl Sender {
     /// Background loop for the normal server entry point.
     pub async fn run(self: Arc<Self>) {
         let mut interval = tokio::time::interval(self.cfg.poll_interval);
-        // Skip missed intervals after a slow tick instead of bursting retries
-        // back-to-back into an already slow node.
+        // Run ticks strictly sequentially and never overlap a slow tick with
+        // the next one. Skip missed intervals rather than bursting retries.
+        // Deliberately NO timeout-cancellation around tick(): dropping an
+        // in-flight rpc_send future does not stop its detached spawn_blocking
+        // work, which can still broadcast to the node while send_attempts/
+        // last_send_at bookkeeping would be skipped. Per-RPC hard timeouts and
+        // consecutive-failure circuit breakers bound slow ticks instead.
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            match tokio::time::timeout(TICK_TIMEOUT, self.tick()).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => error!(error = %e, "faucet sender tick error"),
-                Err(_) => error!(
-                    timeout_secs = TICK_TIMEOUT.as_secs(),
-                    "faucet sender tick exceeded time budget; retrying on next scheduled interval"
-                ),
+            if let Err(e) = self.tick().await {
+                error!(error = %e, "faucet sender tick error");
             }
         }
     }
@@ -743,23 +760,27 @@ impl Sender {
 
     /// Definite rejection or input conflict: terminal for the recovery loop
     /// (rejected_at IS NOT NULL excludes the batch forever), with the reason
-    /// kept as evidence. The original hash, bytes and input occupancy stay
-    /// untouched for human review; members become 'failed' and are never
-    /// regrouped into a new batch.
-    async fn record_rejection(&self, batch_id: i64, reason: &str) -> Result<(), SenderError> {
+    /// kept as evidence. Only transitions batches still in ('batched','broadcast')
+    /// (never overwrites a concurrently confirmed batch); returns true iff
+    /// this call actually applied the rejection.
+    async fn record_rejection(&self, batch_id: i64, reason: &str) -> Result<bool, SenderError> {
         let now = (self.state.now)();
         let mut tx = WriteTx::begin(&self.state.pool).await?;
         let result = async {
-            sqlx::query(
+            let updated = sqlx::query(
                 "UPDATE batches SET rejected_at = ?, rejection_reason = ?, last_rpc_outcome = ? \
-                 WHERE id = ? AND rejected_at IS NULL",
+                 WHERE id = ? AND status IN ('batched','broadcast') AND rejected_at IS NULL",
             )
             .bind(now)
             .bind(reason)
             .bind(format!("rejected: {reason}"))
             .bind(batch_id)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+            if updated == 0 {
+                return Ok(false);
+            }
             sqlx::query(
                 "UPDATE claims SET status = 'failed' \
                  WHERE batch_id = ? AND status IN ('batched','broadcast')",
@@ -767,30 +788,47 @@ impl Sender {
             .bind(batch_id)
             .execute(&mut *tx)
             .await?;
-            Ok::<_, sqlx::Error>(())
+            Ok::<_, sqlx::Error>(true)
         }
         .await;
-        finish_tx(tx, result).await?;
-        Ok(())
+        match result {
+            Ok(true) => {
+                tx.commit().await?;
+                Ok(true)
+            }
+            Ok(false) => {
+                tx.rollback().await?;
+                Ok(false)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e.into())
+            }
+        }
     }
 
     /// Record the observed RPC outcome as evidence without touching state.
+    /// Guarded to in-flight batches so a late/stale lookup cannot overwrite
+    /// terminal evidence such as 'confirmed by node'.
     async fn note_outcome(&self, batch_id: i64, outcome: &str) -> Result<(), SenderError> {
-        sqlx::query("UPDATE batches SET last_rpc_outcome = ? WHERE id = ?")
-            .bind(outcome)
-            .bind(batch_id)
-            .execute(&self.state.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE batches SET last_rpc_outcome = ? \
+             WHERE id = ? AND status IN ('batched','broadcast')",
+        )
+        .bind(outcome)
+        .bind(batch_id)
+        .execute(&self.state.pool)
+        .await?;
         Ok(())
     }
 
     /// Record a (re)send attempt whose outcome did not change the state
-    /// (unclear), advancing the replay backoff bookkeeping.
+    /// (unclear), advancing the replay backoff bookkeeping (in-flight only).
     async fn note_send(&self, batch_id: i64, outcome: &str) -> Result<(), SenderError> {
         let now = (self.state.now)();
         sqlx::query(
             "UPDATE batches SET send_attempts = send_attempts + 1, last_send_at = ?, \
-             last_rpc_outcome = ? WHERE id = ?",
+             last_rpc_outcome = ? WHERE id = ? AND status IN ('batched','broadcast')",
         )
         .bind(now)
         .bind(outcome)

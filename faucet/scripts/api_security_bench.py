@@ -210,40 +210,75 @@ def run_burst(concurrency, total, fn, keepalive=True):
 
 PORT = None
 RUNNING = []
+VERIFIED_MODES = []
 
 
-def start_server(db, log_path, rust_log="faucet=info", sender=False, stats=True):
-    port = free_port()
-    env = dict(os.environ)
+def assert_local_mock_config(cfg):
+    """Hard gate before ANY benchmark traffic: only a local-mock server may be used."""
+    mode = cfg.get("mode") if isinstance(cfg, dict) else None
+    network = cfg.get("network") if isinstance(cfg, dict) else None
+    if mode != "mock" or network != "local-mock":
+        raise RuntimeError(
+            "REFUSING benchmark traffic: expected local mock mode/network "
+            "('mock'/'local-mock'), got mode=%r network=%r" % (mode, network)
+        )
+
+
+def build_isolated_server_env(db, port, rust_log, sender, stats):
+    """Strip ALL inherited FAUCET_* variables and pin deterministic local-mock config."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FAUCET_")}
     env.update({
         "FAUCET_DB": db,
         "FAUCET_ADDR": "127.0.0.1:%d" % port,
+        "FAUCET_REAL_CKB": "false",
+        "FAUCET_REAL_CWBTC": "false",
+        "FAUCET_NO_SENDER": "false" if sender else "true",
         "FAUCET_TRUSTED_PROXY_HOPS": "1",
         "FAUCET_STATS_ENABLED": "true" if stats else "false",
         "RUST_LOG": rust_log,
         "FAUCET_SENDER_POLL_MS": "200",
     })
+    return env
+
+
+def start_server(db, log_path, rust_log="faucet=info", sender=False, stats=True):
+    port = free_port()
+    env = build_isolated_server_env(db, port, rust_log, sender, stats)
     logf = open(log_path, "ab")
     args = [BIN, "--db", db, "--addr", "127.0.0.1:%d" % port]
     if not sender:
         args.append("--no-sender")
     proc = subprocess.Popen(args, env=env, stdout=logf, stderr=subprocess.STDOUT)
+    RUNNING.append((proc, logf))
     deadline = time.time() + 30
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError("faucet exited early; see " + log_path)
-        try:
-            st, _, _, _ = req_once(port, "GET", "/healthz")
-            if st == 200:
-                global PORT
-                PORT = port
-                RUNNING.append((proc, logf))
-                return proc, logf, port
-        except Exception:
-            pass
-        time.sleep(0.1)
-    proc.kill()
-    raise RuntimeError("faucet did not become healthy")
+    try:
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError("faucet exited early (must be a --features local-mock binary); see " + log_path)
+            try:
+                st, _, _, _ = req_once(port, "GET", "/healthz")
+                if st == 200:
+                    # Hard mode gate BEFORE any claim/load traffic.
+                    st_cfg, _, body_cfg, _ = req_once(port, "GET", "/api/config")
+                    cfg = json.loads(body_cfg) if st_cfg == 200 else {}
+                    assert_local_mock_config(cfg)
+                    VERIFIED_MODES.append({
+                        "mode": cfg.get("mode"),
+                        "network": cfg.get("network"),
+                        "sender_expected": bool(sender),
+                    })
+                    global PORT
+                    PORT = port
+                    return proc, logf, port
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+            time.sleep(0.1)
+        raise RuntimeError("faucet did not become healthy")
+    except Exception:
+        stop_server(proc, logf)
+        raise
 
 
 def stop_server(proc, logf):
@@ -279,11 +314,15 @@ def main():
     default_bin = os.path.join(repo, "faucet", "target", "release", "faucet")
     ap = argparse.ArgumentParser(description="Offline loopback-only API concurrency & abuse probe (local-mock build).")
     ap.add_argument("--bin", default=default_bin, help="Path to faucet binary built with --features local-mock (release recommended)")
-    ap.add_argument("--out", default=os.path.join(repo, "evidence", "task-6a3f7029a8-api-audit-bench.json"), help="Output JSON path")
+    ap.add_argument("--out", default=os.path.join(tempfile.gettempdir(), "faucet-api-bench-latest.json"), help="Output JSON path (defaults to temp file so committed evidence is never overwritten accidentally)")
+    ap.add_argument("--self-test-env", action="store_true", help="Run only the environment-pollution isolation self-test and exit")
     args = ap.parse_args()
     BIN = os.path.abspath(args.bin)
     if not os.path.isfile(BIN) or not os.access(BIN, os.X_OK):
         raise SystemExit("faucet binary not found/executable: %s\nBuild with: cargo build --release --locked --features local-mock --manifest-path faucet/Cargo.toml --bin faucet" % BIN)
+    if args.self_test_env:
+        run_env_self_test()
+        return
     tmp = tempfile.mkdtemp(prefix="faucet-api-audit-")
     out = {"meta": {
         "date_unix": int(time.time()),
@@ -359,7 +398,7 @@ def main():
         acao = [k for k in hdrs_orig if k.lower() == "access-control-allow-origin"]
         out["edge_cases"] = {
             "text_plain_post_status": st_txt,
-            "3mib_body_status": st_big,
+            "oversized_20kib_body_status": st_big,
             "options_status": st_opt,
             "cors_allow_origin_header_present": bool(acao),
             "cache_control_on_gets": {
@@ -543,9 +582,24 @@ def main():
         lp3 = os.path.join(tmp, "log_sender.log")
         p3, lf3, port3 = start_server(db3, lp3, rust_log="faucet=info", sender=True)
         out["writes_with_mock_sender_running"] = write_burst(100, 2000)[0]
+        # Verify the mock sender actually batched claims (guards against FAUCET_NO_SENDER pollution).
+        time.sleep(0.6)
+        ro = sqlite3.connect("file:%s?mode=ro" % db3, uri=True)
+        batches_created = ro.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
+        non_queued_claims = ro.execute("SELECT COUNT(*) FROM claims WHERE status != 'queued'").fetchone()[0]
+        ro.close()
+        if batches_created < 1 or non_queued_claims < 1:
+            raise RuntimeError("mock sender produced 0 batches; sender scenario did not run")
+        out["mock_sender_verified"] = {
+            "batches_created": batches_created,
+            "non_queued_claims": non_queued_claims,
+        }
         # Read history concurrently while sender is actively batching/broadcasting queued claims
         out["reads_during_active_mock_sender"] = WorkerPool(50).run_duration(3, http_fn("GET", "/api/claims/history"))[0]
         stop_server(p3, lf3)
+
+        out["meta"]["verified_service_modes"] = list(VERIFIED_MODES)
+        out["meta"]["verified_server_count"] = len(VERIFIED_MODES)
 
         out_path = os.path.abspath(args.out)
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
@@ -559,6 +613,86 @@ def main():
                 stop_server(p, lf)
             except Exception:
                 pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_env_self_test():
+    """Regression test: hostile FAUCET_* shell environment must not flip mode or disable mock sender."""
+    for bad in [{"mode": "pudge-real", "network": "ckb_testnet"}, {"mode": "mock"}, {}]:
+        raised = False
+        try:
+            assert_local_mock_config(bad)
+        except RuntimeError:
+            raised = True
+        if not raised:
+            raise SystemExit("self-test failed: gate accepted non-mock config %r" % bad)
+
+    saved_env = dict(os.environ)
+    tmp = tempfile.mkdtemp(prefix="faucet-env-selftest-")
+    try:
+        os.environ.update({
+            "FAUCET_REAL_CKB": "true",
+            "FAUCET_REAL_CWBTC": "true",
+            "FAUCET_PUDGE_SECRETS": "/nonexistent/should-never-be-read.json",
+            "FAUCET_PUDGE_CWBTC_SECRETS": "/nonexistent/should-never-be-read-cw.json",
+            "FAUCET_PUDGE_RPC": "http://127.0.0.1:1",
+            "FAUCET_PUDGE_INDEXER": "http://127.0.0.1:1",
+            "FAUCET_NO_SENDER": "true",
+            "FAUCET_DB": "/nonexistent/polluted.db",
+            "FAUCET_ADDR": "127.0.0.1:1",
+            "FAUCET_STATS_ENABLED": "not-a-bool",
+        })
+        p1, lf1, _ = start_server(os.path.join(tmp, "a.db"), os.path.join(tmp, "a.log"), sender=False, stats=True)
+        body = json.dumps({
+            "asset": "ckb",
+            "address": short_addr(bytes([0x77] * 20)),
+            "amount": 10000,
+            "request_id": "env-selftest-a",
+        })
+        st, _, _, _ = req_once(PORT, "POST", "/api/claims", body, ip="203.0.113.200")
+        if st != 200:
+            raise SystemExit("self-test failed: intake claim returned HTTP %s under polluted env" % st)
+        stop_server(p1, lf1)
+
+        p2, lf2, _ = start_server(os.path.join(tmp, "b.db"), os.path.join(tmp, "b.log"), sender=True, stats=True)
+        st, _, b2, _ = req_once(
+            PORT, "POST", "/api/claims",
+            json.dumps({
+                "asset": "ckb",
+                "address": short_addr(bytes([0x78] * 20)),
+                "amount": 10000,
+                "request_id": "env-selftest-b",
+            }),
+            ip="203.0.113.201",
+        )
+        if st != 200:
+            raise SystemExit("self-test failed: claim for sender scenario returned HTTP %s" % st)
+        claim_id = json.loads(b2)["id"]
+        deadline = time.time() + 10
+        batched = False
+        while time.time() < deadline:
+            st_g, _, bg, _ = req_once(PORT, "GET", "/api/claims/%d" % claim_id, ip="203.0.113.201")
+            if st_g == 200 and json.loads(bg).get("batch_id") is not None:
+                batched = True
+                break
+            time.sleep(0.1)
+        stop_server(p2, lf2)
+        if not batched:
+            raise SystemExit("self-test failed: mock sender did not batch within 10s (FAUCET_NO_SENDER pollution?)")
+
+        print(json.dumps({
+            "self_test_env_isolation": "PASS",
+            "verified_service_modes": list(VERIFIED_MODES),
+            "mock_sender_batched_under_polluted_no_sender": batched,
+        }, indent=2))
+    finally:
+        for p, lf in list(RUNNING):
+            try:
+                stop_server(p, lf)
+            except Exception:
+                pass
+        os.environ.clear()
+        os.environ.update(saved_env)
         shutil.rmtree(tmp, ignore_errors=True)
 
 

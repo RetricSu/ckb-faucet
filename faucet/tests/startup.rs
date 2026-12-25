@@ -447,6 +447,32 @@ async fn warm_restart_uses_cell_dep_cache_and_sigterm_exits_zero() {
     );
     sigterm_and_expect_clean_exit(&mut c3).await;
 
+    // 6. Poison cell_dep payload while keeping valid genesis_hash and stale
+    //    sha256: integrity check must reject it and heal cache from node.
+    {
+        let text = std::fs::read_to_string(&cache_file).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert!(v.get("sha256").and_then(|s| s.as_str()).map(|s| !s.is_empty()).unwrap_or(false), "cache includes sha256 integrity field");
+        let mut poisoned = v.clone();
+        poisoned["cell_dep"]["out_point"]["tx_hash"] = json!(format!("0x{}", "ab".repeat(32)));
+        std::fs::write(&cache_file, serde_json::to_vec_pretty(&poisoned).unwrap()).unwrap();
+    }
+    fetches.store(0, Ordering::SeqCst);
+    let mut c4 = spawn_child();
+    wait_http_ready(&mut c4, port, Duration::from_secs(15)).await;
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        1,
+        "tampered cell_dep with mismatched sha256 must be rejected and refetched"
+    );
+    let healed: Value = serde_json::from_str(&std::fs::read_to_string(&cache_file).unwrap()).unwrap();
+    assert_ne!(
+        healed["cell_dep"]["out_point"]["tx_hash"],
+        json!(format!("0x{}", "ab".repeat(32))),
+        "cache file must be healed back to node-resolved cell_dep"
+    );
+    sigterm_and_expect_clean_exit(&mut c4).await;
+
     stub.abort();
     std::fs::remove_dir_all(&dir).ok();
 }

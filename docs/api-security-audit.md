@@ -20,10 +20,10 @@
 | 请求体默认 2 MiB 偏大 | `POST /api/claims` 显式 `DefaultBodyLimit` 16 KiB，超限在进 handler 前返回 413 | **代码已修** |
 | §2.2 写入洪峰与连接池 | **保持 sqlx 默认池参数（10 连接 / 30s 池等待超时）**：首轮尝试 `max_connections=32` + 10s 池超时在 Linux CI 的 200 并发扇出测试 `dual_intake_shared_sqlite_dedup_and_quota` 中反而因 64 个连接同时挤 `BEGIN IMMEDIATE` 触发超时 500，已撤回。写锁压力由入口 nginx 限流、16 KiB 提前拒包、低日志开销（400/429 日志字节降 56%）与发送器 RPC 超时兜底共同收敛 | **验证后保持默认池，靠入口限流与日志减负** |
 | §2.3 IPv6 `/64` 轮换绕过单 IP 额度 | 新增 `quota_ip_key`：IPv6 按 `/64` 网络地址计额与存 `source_ip`，IPv4 与 IPv4-mapped IPv6 按规范地址；含 HTTP 层 `/64` 共享配额与跨 `/64` 隔离测试 | **代码已修**（注意：升级切换前已存的历史 IPv6 完整地址行不会重写，切换瞬间旧 IPv6 行的当窗计数不并入新 `/64` key） |
-| §2.4 RPC 无超时、每次新建 client、无界串行故障扫描、跨资产 `?` 连坐、串行 reconcile、无 tick 超时/追发 | 节点与索引器全部改用 `with_builder` 复用连接池 client（connect 10s、常规调用总超时 30s、冷启动创世块 120s）；CKB 与 cWBTC 候选 cell 扫描区分 RPC 故障与 cell 失效，连续 3 次 RPC 故障即早停报错；`build_batch` 错误按资产隔离记日志继续；`reconcile` 以最多 5 路并发查 `get_transaction`、按 id 顺序串行落库；`run` 包 180s `timeout` 并设 `MissedTickBehavior::Skip` | **代码已修** |
-| §2.5 热重启重复拉 2.3MB 创世块 + 无优雅停机 | 新增 `<db>.pudge-cell-dep.json` 持久卷缓存（按钉死 `PUDGE_GENESIS_HASH` 键控、原子写、失败仅告警不回退失败；启动仍实时 `verify_network` 校验 chain+genesis）；`main.rs` 接 `with_graceful_shutdown` 监听 SIGINT/SIGTERM | **代码已修**（首次冷启动仍需拉一次创世块；二进制级测试覆盖冷启动→SIGTERM 0 退出→热启动零 `get_block_by_number`→篡改缓存 `genesis_hash` 强制回源） |
+| §2.4 RPC 无超时、每次新建 client、无界串行故障扫描、跨资产 `?` 连坐、串行 reconcile、无慢 tick 保护 | 节点与索引器全部改用 `with_builder` 复用连接池 client（connect 10s、常规调用总超时 30s、冷启动创世块 120s），`PudgeNode::from_rpc` 返回 `Result` 不回退到无超时 client；CKB 与 cWBTC 候选扫描连续 3 次真正 RPC 故障早停（`dead` 成功响应重置连续计数，全 `dead` 且 0 RPC 错误返回正常无库存而非节点故障）；`build_batch` 错误按资产隔离记日志继续；`reconcile` 最多 5 路并发查 `get_transaction`、按 id 顺序串行落库；`run` 串行执行 `tick()` 不重叠 + `MissedTickBehavior::Skip`（**不做 timeout 取消 tick**，避免在途 `rpc_send` 广播完成但漏记 `send_attempts`/`last_send_at`）；并发 tick 下 `record_rejection` 限定在途状态且仅在批次转移成功时才置 `claims='failed'`，`note_outcome`/`note_send` 只更新在途批次 | **代码已修（含 K3.1 Pro 复核发现的竞争与误分类二次修复）** |
+| §2.5 热重启重复拉 2.3MB 创世块 + 无优雅停机 | 新增 `<db>.pudge-cell-dep.json` 持久卷缓存（按钉死 `PUDGE_GENESIS_HASH` 键控 + **SHA-256 内容完整性校验**，篡改/损坏自动回源重写自愈，PID+纳秒临时文件原子写）；`main.rs` 接 `with_graceful_shutdown` 监听 SIGINT/SIGTERM，且**信号注册失败分支只记错误并永久 pending，绝不触发误停机**（含故障注入单测） | **代码已修（含复核发现的信号注册失败误停机与缓存篡改自愈二次修复）** |
 | A3 `/api/stats` 公网防呆 | 默认仍为 `false`；新增 `faucet/deploy/nginx.conf.example` 在公网入口显式 `location = /api/stats { return 404; }` 并写清内网抓取方式（`MONITORING.md`） | **默认关闭 + 入口配置样例** |
-| A2 / A4 ingress 限流、超时、连接数上限、TLS、XFF 覆盖、防火墙防直连 | 新增可直接套用的完整 `faucet/deploy/nginx.conf.example`：`POST /api/claims` 10 r/s（burst 20）与 `/api/` 30 r/s（burst 60）限流、`limit_conn` 40、header/body 超时 10s、`X-Forwarded-For $remote_addr` 覆盖防伪造、upstream keep-alive；README 与 `.env.example` 写明配套 `FAUCET_TRUSTED_PROXY_HOPS=1` 与防火墙要求 | **提供仓库内配置样例，线上部署需运维套用** |
+| A2 / A4 ingress 限流、超时、连接数上限、TLS、XFF 覆盖、防火墙防直连 | 新增可直接套用的完整 `faucet/deploy/nginx.conf.example`：单 IP 限流（领取 10 r/s、API 30 r/s）**叠加全局兜底限流**（领取 50 r/s、API 200 r/s，防 IPv6 `/64` 轮换绕过原生 `$binary_remote_addr` key）+ 单 IP 连接数 40 / 全局 2000 连接兜底、header/body 超时 10s、`X-Forwarded-For $remote_addr` 覆盖防伪造、upstream keep-alive；README 与 `.env.example` 写明配套 `FAUCET_TRUSTED_PROXY_HOPS=1` 与防火墙要求 | **提供仓库内配置样例，线上部署需运维套用（原生 nginx 若需按 IPv6 `/64` 单独 key 限流需 Lua/njs）** |
 | 应用内是否加 IP 令牌桶限流 | **刻意不加在 Axum 进程内**：限流放在 ingress 后，4xx 在到达 Axum/SQLite 前就被拦下且不消耗池连接；进程内再维护一份 IP 限流状态反而增加内存面与代理口径耦合 | **由 nginx 样例承担** |
 
 **刻意不改、保持兼容的项（说明理由）**：
@@ -39,13 +39,30 @@
 | 400 洪峰日志行数 / 请求 | 2.0（两行 WARN） | **1.0**（一行 INFO） |
 | 400 洪峰单请求平均日志字节（`RUST_LOG=faucet=info`） | 359.0 B/req | **158.0 B/req**（-56%） |
 | 4xx 洪峰在 `RUST_LOG=faucet=warn` 下的日志字节 | 全量 2 行 WARN/req | **0 字节** |
-| `GET /api/claims/history`（默认）c20 RPS（p95） | 3,968（7.7ms） | **5,056**（6.1ms） |
-| `GET /api/claims/{id}` c20 RPS（p95） | 9,434（4.8ms） | **12,508**（3.5ms） |
+| `GET /api/claims/history`（默认）c20 RPS（p95） | 3,968（7.7ms） | **5,552**（5.3ms） |
+| `GET /api/claims/{id}` c20 RPS（p95） | 9,434（4.8ms） | **11,992**（3.6ms） |
 | `POST /api/claims` 多源并发（c25–c500）错误率 | 0%（全 200） | **0%（全 200，0 个 5xx）** |
 | `/api/config` 等动态 GET 的 `Cache-Control` | `null` | `no-store` |
 | 500 `detail` | 原始 sqlx 错误文本 | `"internal error"` |
 
-（注：修复前报告中的 3 MiB body 413 在修复后仍返回 413，但因服务端在收满 body 前即拒绝并关闭连接，超大包发送端可能观察到 BrokenPipe/early close——这是早拒绝的正常现象；16 KiB 边界已由 Rust 集成测试用 32 KiB body 精确断言 413。）
+（注：修复前报告中的 3 MiB body 413 在修复后仍返回 413，但因服务端在收满 body 前即拒绝并关闭连接，超大包发送端可能观察到 BrokenPipe/early close——这是早拒绝的正常现象；16 KiB 边界已由 Rust 测试用 32 KiB body 精确断言 413。压测证据 JSON 中超限 body 用例字段为 `oversized_20kib_body_status`（20 KB 请求体），值为 413。）
+
+### K3.1 Pro 独立复核与二次修复记录
+
+首轮修复 PR 提交 CI 全绿后，邀请独立 reviewer（**Sentinel**，只读权限，模型 **Kimi K3.1 Pro** `pi/kimi-coding/k3.1-pro`，`xhigh` 推理档）审查 PR #24 head。其首轮结论为 **Request changes**（明确未发现远程双花/双发/私钥泄露 Blocker），提出 1 项 High、若干 Medium 与 Low 项；leader 逐条对照源码核实后全部落地修复并补充确定性回归测试：
+
+| K3.1 Pro 发现 | 二次修复与验证 |
+| --- | --- |
+| **H1**：`api_security_bench.py` 继承全部 `os.environ`，环境污染 `FAUCET_REAL_CKB=true` + 有效 secrets/RPC 时 `sender=True` 场景可能启动真实 sender 广播测试 CKB；`FAUCET_NO_SENDER=true` 也会使 sender 场景名不副实 | 三重防线：① 子进程环境剥掉全部继承 `FAUCET_*` 并显式钉死 `FAUCET_REAL_CKB=false` / `FAUCET_REAL_CWBTC=false` / 与场景一致的 `FAUCET_NO_SENDER`（同时对非 local-mock 生产二进制 fail-closed 拒启动）；② 返回前硬断言 `/api/config` 为 `mode=="mock"` 且 `network=="local-mock"`（代码中 `as_str()` 的 mock 值是 `"mock"`，复核稿笔误写成 `"local-mock"`，已按源码核实修正），不符立即杀子进程、不放任何压测流量；③ 证据 JSON 记录每次启动验证过的 `verified_service_modes` 与 `mock_sender_verified` 批次数。新增 `--self-test-env` 污染环境回归测试与生产二进制拒跑实测，并重跑净化后的 after-bench 证据。默认 `--out` 改到临时目录避免误覆盖基线证据；超限 body 字段改名 `oversized_20kib_body_status`。 |
+| **M1**：并发 tick 下 `record_rejection` 只查 `rejected_at IS NULL`，旧 `Rejected→NotFound` 晚到可给已 `confirmed` 批次盖上 `rejected_at`，造成 `status=confirmed` 与 `batch_status=rejected` 矛盾；`note_outcome`/`note_send` 无条件覆盖证据 | `record_rejection` 加 `status IN ('batched','broadcast')` 守卫，只有批次转移行数==1 才在同一事务置 `claims='failed'` 并计入 `report.batches_rejected`/错误日志，返回 `bool`；`note_outcome`/`note_send` 也限定在途状态。新增确定性交错测试（B 阻塞旧 `tx_status` → A 完成 Confirmed → 放行 B 旧 `Rejected`+recheck `NotFound`）断言批次仍 `confirmed`、无 `rejected_at`、API `batch_status=="confirmed"` 且 `rb.batches_rejected==0`。 |
+| 候选扫描把成功返回的 `dead` cell 不当成“非 RPC 故障”（不重置连续计数），导致 `err→dead→err` 交错误判连续 3 次；全 `dead` 且 0 RPC 错误也报 `NodeUnavailable` | CKB/cWBTC 循环改为 `dead`/不匹配成功响应也重置 `consecutive_rpc_errors=0`，另计 `total_rpc_errors`；`verified` 为空时仅当确有 RPC 错误才报 `NodeUnavailable`，纯全 dead 走正常 `Ok(None)` 库存不足排队。两引擎均补“交错 error/dead 不提前中止（调用次数==7）”与“全 dead 返回 `Ok(None)`（调用次数==N）”非恒真测试。 |
+| `tick()` 外层 `timeout(180s)` 取消未来时不能停止 `spawn_blocking` 中已开始的 `rpc_send`（可能已广播但漏记 `send_attempts`/`last_send_at`），破坏退避语义 | 移除对 `tick()` 的 timeout 强杀取消（`TICK_TIMEOUT` 删除），保留 `MissedTickBehavior::Skip` 并让发送循环严格串行执行 `tick()`、绝不自我重叠；时长由单次 RPC 30s 硬超时 + 连续故障 3 次早停约束。新增 `poll_interval=5ms` 快于 `tx_status=60ms` 的 `run()` 测试，断言并发在途查询峰值恒为 1。 |
+| `shutdown_signal` 的 `if let Ok` / `let _ = ctrl_c().await` 在信号注册失败时分支立即完成，`select!` 误判为收到停机信号导致服务启动即退 | 抽成可注入的 `shutdown_signal_from`：任何信号注册/接收 `Err` 只记 `error!` 并永久 `pending`，另一信号仍可触发停机。补故障注入单测（双 Err 超时 pending、单 Err+单 pending 不停机、单 Err+单延迟 Ok 正常停机）。 |
+| cell-dep 缓存只比 `genesis_hash` 字符串：同 genesis 的合法 JSON 篡改 `cell_dep` 会造成缓存中毒持续组批失败且不自愈 | 缓存加 `sha256` 内容完整性校验字段，严格匹配 `PUDGE_GENESIS_HASH` 与校验和，篡改/损坏自动回源重写健康缓存；tmp 名加纳秒后缀。二进制测试第 5/6 步分别覆盖“改 `genesis_hash`”与“只改 `cell_dep.out_point.tx_hash` 不改 `sha256`”均回源并恢复正确 dep。另将 `PudgeNode::from_rpc` 改为返回 `Result`，删除出错时回退到无超时 `CkbRpcClient::new` 的分支。 |
+| nginx 样例 `$binary_remote_addr` 对 IPv6 按 128 位地址计 key，IPv6 `/64` 轮换可绕过入口单 IP 限流 | 样例增加常量 key 的全局兜底 `limit_req`（领取 50 r/s burst 200、API 200 r/s burst 400）与全局 `limit_conn`（2000），与单 IP 限流同时生效（两个都放行才通过），并在注释说明原生 nginx 的 IPv6 `/64` key 限制与调参方法。 |
+| 审查边界说明：Sentinel 环境只有 read/grep 工具无 shell，未独立执行 `git diff` | leader 已执行 `git diff --stat origin/main..HEAD` 独立核对 diff 范围（全部限于 `faucet/` 代码/测试/脚本/部署样例/文档与审计证据、`.gitignore`，无越界改动）。 |
+
+K3.1 Pro 同时确认的正向结论：单层 nginx `X-Forwarded-For $remote_addr` 覆盖与 `FAUCET_TRUSTED_PROXY_HOPS=1` 右数逻辑一致、location 正确继承 server 级 header、普通页面轮询远低于限流阈值；未修改工作区与 GitHub 状态。
 
 ---
 

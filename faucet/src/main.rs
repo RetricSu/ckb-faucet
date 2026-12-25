@@ -145,7 +145,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if sender_on {
             let ckb_wallet = engine.ckb_wallet_address();
             let cwbtc_wallet = engine.cwbtc_wallet_address();
-            let node = Arc::new(PudgeNode::from_rpc(engine.rpc_url()));
+            let node = Arc::new(PudgeNode::from_rpc(engine.rpc_url())?);
             let sender = Arc::new(Sender::new(
                 state.clone(),
                 node,
@@ -237,18 +237,55 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// `stop_grace_period: 30s`).
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(format!("SIGINT handler registration failed: {e}")),
+        }
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => match sig.recv().await {
+                Some(_) => Ok(()),
+                None => Err("SIGTERM stream closed unexpectedly".to_string()),
+            },
+            Err(e) => Err(format!("SIGTERM handler registration failed: {e}")),
         }
     };
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    let terminate = std::future::pending::<Result<(), String>>();
+    shutdown_signal_from(ctrl_c, terminate).await;
+}
+
+/// Compose two shutdown signal futures. An error in registering (or receiving
+/// from) one handler must NEVER complete that branch immediately: an async
+/// block returning early on `if let Ok`/`let _ =` would make `tokio::select!`
+/// treat handler-registration failure as a shutdown signal and stop the
+/// service right after startup. Instead log and pend forever on the broken
+/// branch so the other signal handler keeps working.
+async fn shutdown_signal_from<C, T>(ctrl_c: C, terminate: T)
+where
+    C: std::future::Future<Output = Result<(), String>>,
+    T: std::future::Future<Output = Result<(), String>>,
+{
+    let ctrl_c = async move {
+        match ctrl_c.await {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "SIGINT shutdown trigger unavailable; continuing with other signals");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    let terminate = async move {
+        match terminate.await {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "SIGTERM shutdown trigger unavailable; continuing with other signals");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
@@ -267,6 +304,39 @@ mod tests {
             assert_eq!(filter.to_string(), DEFAULT_LOG_FILTER);
         }
         assert_eq!(build_env_filter(Some("faucet=debug")).to_string(), "faucet=debug");
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_registration_errors_never_trigger_immediate_shutdown() {
+        use std::time::Duration;
+
+        // Both handlers fail to register: combined future must stay pending.
+        let both_err = shutdown_signal_from(
+            async { Err("sigint err".to_string()) },
+            async { Err("sigterm err".to_string()) },
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(60), both_err).await.is_err());
+
+        // One fails immediately, other is still listening: must NOT shut down.
+        let one_err_one_pending = shutdown_signal_from(
+            async { Err("sigterm err".to_string()) },
+            std::future::pending::<Result<(), String>>(),
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(60), one_err_one_pending)
+            .await
+            .is_err());
+
+        // One fails, other later receives signal: must still shut down cleanly.
+        let one_err_one_signal = shutdown_signal_from(
+            async { Err("sigterm err".to_string()) },
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(())
+            },
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(2), one_err_one_signal)
+            .await
+            .is_ok());
     }
 }
 

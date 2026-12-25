@@ -552,7 +552,7 @@ async fn read_only_snapshot_and_same_wallet_replenishment_drill() {
     );
     let sender = Sender::new(
         state.clone(),
-        Arc::new(PudgeNode::from_rpc(url.clone())),
+        Arc::new(PudgeNode::from_rpc(url.clone()).unwrap()),
         engine,
         SenderConfig {
             max_recipients: 100,

@@ -59,6 +59,7 @@ use ckb_types::{
 };
 use secp256k1::{Message, SecretKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::engine::{BuiltTx, EngineError, OccupiedInput, TxEngine};
@@ -452,23 +453,46 @@ pub(crate) fn new_indexer_client(
 struct CachedCellDep {
     genesis_hash: String,
     cell_dep: json::CellDep,
+    /// SHA-256 over canonical compact JSON of (genesis_hash, cell_dep).
+    /// Detects partial corruption or hand-editing of `cell_dep` without
+    /// recomputing integrity data. Note: this file lives next to the SQLite
+    /// DB on the same trusted local volume, not as a sandbox against a local
+    /// writer who can already rewrite the database.
+    sha256: String,
+}
+
+fn cell_dep_checksum(genesis_hash: &str, dep: &json::CellDep) -> String {
+    let compact = serde_json::to_vec(dep).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(genesis_hash.as_bytes());
+    hasher.update(b"|");
+    hasher.update(&compact);
+    hex::encode(hasher.finalize())
 }
 
 /// Resolve the Pudge sighash `cell_dep`. When `cache_path` is supplied, a
-/// previously resolved dep keyed to the pinned `PUDGE_GENESIS_HASH` is reused
-/// so warm restarts skip downloading the ~2.3 MB genesis block JSON. The node
-/// itself is still verified live by `verify_network` before this runs.
+/// previously resolved dep keyed to the pinned `PUDGE_GENESIS_HASH` with a
+/// valid integrity checksum is reused so warm restarts skip downloading the
+/// ~2.3 MB genesis block JSON. Invalid/corrupted cache entries are rejected
+/// and refetched from the verified node (self-healing). The node itself is
+/// still verified live by `verify_network` before this runs.
 fn resolve_sighash_cell_dep(
     rpc_url: &str,
     cache_path: Option<&Path>,
 ) -> Result<CellDep, PudgeError> {
     if let Some(path) = cache_path {
-        if let Ok(text) = fs::read_to_string(path) {
-            if let Ok(cached) = serde_json::from_str::<CachedCellDep>(&text) {
-                if cached.genesis_hash.eq_ignore_ascii_case(PUDGE_GENESIS_HASH) {
-                    return Ok(CellDep::from(cached.cell_dep));
-                }
+        if path.exists() {
+            let loaded = fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<CachedCellDep>(&text).ok())
+                .filter(|cached| {
+                    cached.genesis_hash == PUDGE_GENESIS_HASH
+                        && cached.sha256 == cell_dep_checksum(&cached.genesis_hash, &cached.cell_dep)
+                });
+            if let Some(cached) = loaded {
+                return Ok(CellDep::from(cached.cell_dep));
             }
+            warn!(path = %path.display(), "ignoring invalid or mismatched Pudge cell-dep cache; refetching from node");
         }
     }
     // Cold fetch gets a longer total timeout than routine RPCs because public
@@ -488,14 +512,20 @@ fn resolve_sighash_cell_dep(
 
     if let Some(path) = cache_path {
         let write_result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let dep_json = json::CellDep::from(dep.clone());
             let payload = serde_json::to_vec_pretty(&CachedCellDep {
                 genesis_hash: PUDGE_GENESIS_HASH.to_string(),
-                cell_dep: json::CellDep::from(dep.clone()),
+                cell_dep: dep_json.clone(),
+                sha256: cell_dep_checksum(PUDGE_GENESIS_HASH, &dep_json),
             })?;
             let tmp = path.with_file_name(format!(
-                ".{}.tmp-{}",
+                ".{}.tmp-{}-{}",
                 path.file_name().and_then(|s| s.to_str()).unwrap_or("cell-dep"),
-                std::process::id()
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
             ));
             fs::write(&tmp, payload)?;
             fs::rename(&tmp, path)?;
@@ -644,17 +674,22 @@ impl PudgeInner {
         // entry simply stops being a candidate.
         let mut verified = Vec::new();
         let mut consecutive_rpc_errors = 0u32;
+        let mut total_rpc_errors = 0u32;
         for cell in &cells {
             match self.verify_input_live(cell) {
                 Ok(()) => {
                     verified.push(cell.clone());
                     consecutive_rpc_errors = 0;
                 }
-                // Genuinely stale/dead or non-wallet candidate: skip without
-                // counting as an RPC transport outage.
-                Err(PudgeError::InsufficientFunds(_)) => {}
+                // get_live_cell RPC SUCCEEDED and reported a dead/non-wallet
+                // cell: node is reachable, so this also breaks an RPC-error
+                // streak and must not be counted as a failure.
+                Err(PudgeError::InsufficientFunds(_)) => {
+                    consecutive_rpc_errors = 0;
+                }
                 Err(e) => {
                     consecutive_rpc_errors += 1;
+                    total_rpc_errors += 1;
                     if consecutive_rpc_errors >= MAX_CONSECUTIVE_LIVENESS_RPC_ERRORS {
                         return Err(PudgeError::NodeUnavailable(format!(
                             "{consecutive_rpc_errors} consecutive get_live_cell RPC failures \
@@ -664,14 +699,14 @@ impl PudgeInner {
                 }
             }
         }
-        // Every candidate failed node verification: this looks like a node
-        // outage / index inconsistency, NOT "no funds" — surface it as an
-        // error (visible in the tick log) instead of silently queueing
-        // forever (review finding F2).
-        if !cells.is_empty() && verified.is_empty() {
+        // Only treat an empty verified set as a node outage when RPC errors
+        // actually occurred; if every candidate is simply dead/spent on chain
+        // (stale indexer), proceed to normal selection which returns Ok(None)
+        // so claims stay queued instead of logging spurious node-outage errors.
+        if !cells.is_empty() && verified.is_empty() && total_rpc_errors > 0 {
             return Err(PudgeError::NodeUnavailable(format!(
-                "all {} candidate inputs failed node liveness verification",
-                cells.len()
+                "all {} candidate inputs failed node liveness verification ({} RPC errors)",
+                cells.len(), total_rpc_errors
             )));
         }
 
@@ -968,12 +1003,12 @@ impl PudgeNode {
     /// Shared node adapter for any asset built on the same gated Pudge RPC
     /// (native CKB and cWBTC batches share the exact same broadcast /
     /// status-by-hash semantics). Reuses one pooled HTTP client with explicit
-    /// connect/total timeouts across calls.
-    pub fn from_rpc(rpc: String) -> Self {
-        Self {
-            client: new_rpc_client(&rpc, RPC_TIMEOUT)
-                .unwrap_or_else(|_| CkbRpcClient::new(rpc.as_str())),
-        }
+    /// connect/total timeouts across calls; returns Err on invalid RPC URL
+    /// instead of falling back to an unbounded-timeout client.
+    pub fn from_rpc(rpc: String) -> Result<Self, PudgeError> {
+        Ok(Self {
+            client: new_rpc_client(&rpc, RPC_TIMEOUT)?,
+        })
     }
 }
 
