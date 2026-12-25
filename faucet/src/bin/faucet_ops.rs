@@ -10,7 +10,17 @@
 //!   a task-owned test recipient wallet in ONE transaction whose outputs all
 //!   go to the destination (online hot wallet), with token and capacity
 //!   conservation and no change left behind.
+//! - `replenish`: external-funding replenishment / pre-splitting. Spend plain
+//!   CKB cells of an EXTERNAL source funding wallet (`--secrets`) in ONE
+//!   transaction producing N specified-capacity plain outputs to `--to`
+//!   (target hot wallet lock) plus exact change back to the source wallet.
+//!   Never touches hot-wallet private keys and never requires sender pause
+//!   or `--sender-paused-ack` (inputs belong to a disjoint lock). First
+//!   version supports `--asset ckb` only (also covers plain-CKB capacity
+//!   replenishment of the cWBTC hot wallet); `--asset cwbtc` token cells are
+//!   deferred (see docs/dual-asset-replenishment-runbook.md).
 //! - `status` / `resend`: track or replay a persisted transaction by tag.
+//!   `resend` of a `replenish` tag likewise needs no `--sender-paused-ack`.
 //!
 //! Safety model (mirrors verify/ + faucet sender discipline):
 //!   * Pudge gate on every run (chain name + pinned genesis hash).
@@ -68,7 +78,7 @@ const CWBTC_MIN_TOKEN_CHANGE: u64 = 146 * CKB_SHANNONS;
 #[derive(Parser)]
 #[command(
     name = "faucet-ops",
-    about = "Pudge faucet hot-wallet maintenance CLI: split UTXOs / sweep test funds (dry-run by default)",
+    about = "Pudge faucet hot-wallet maintenance CLI: split UTXOs / sweep test funds / replenish from external funding wallet (dry-run by default)",
     version
 )]
 struct Cli {
@@ -87,7 +97,8 @@ struct Cli {
     /// Read-only faucet SQLite. Exclude all reservations, including rejected batches.
     #[arg(long, global = true, env = "FAUCET_OPS_DB")]
     db: Option<PathBuf>,
-    /// Confirm the sender is paused and drained (required for --send and resend).
+    /// Confirm the sender is paused and drained (required for split/sweep
+    /// --send and their resend; NOT used by replenish / replenish resend).
     #[arg(long, global = true)]
     sender_paused_ack: bool,
     /// Cached sighash cell dep JSON (skips the ~2.3MB genesis fetch).
@@ -144,6 +155,53 @@ enum Cmd {
         tag: String,
         #[arg(long, default_value = "0.01")]
         max_fee_ckb: String,
+        #[arg(long)]
+        send: bool,
+    },
+    /// Replenish (or pre-split stock for) a target hot wallet from an EXTERNAL
+    /// funding wallet in ONE tx: N exact-capacity outputs to `--to` plus
+    /// change back to the funding wallet. Signs ONLY with `--secrets`; does
+    /// not need hot-wallet keys, sender pause or `--sender-paused-ack`.
+    Replenish {
+        /// 0600 JSON key file of the EXTERNAL source funding wallet.
+        #[arg(long)]
+        secrets: PathBuf,
+        /// Target hot wallet Pudge address (`ckt1...`), or a 0600 JSON key
+        /// file whose address is used (passing the `ckt1` string avoids
+        /// placing any hot-wallet key file on this machine).
+        #[arg(long)]
+        to: String,
+        /// Asset: `ckb` (plain CKB outputs; also fills plain CKB capacity of
+        /// a cWBTC hot wallet). `cwbtc` token replenishment is deferred.
+        #[arg(long, value_enum, default_value_t = AssetArg::Ckb)]
+        asset: AssetArg,
+        /// Immutable evidence tag (refuses to overwrite an existing one).
+        #[arg(long)]
+        tag: String,
+        /// Output capacities in CKB, comma-separated (each >= 61 CKB).
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required_unless_present = "count",
+            conflicts_with_all = ["count", "amount"]
+        )]
+        outputs: Vec<String>,
+        /// Sugar: number of identical-capacity outputs (1..=1000, needs --amount).
+        #[arg(long, requires = "amount", conflicts_with = "outputs")]
+        count: Option<usize>,
+        /// Sugar: capacity per output in CKB when using --count.
+        #[arg(long, requires = "count", conflicts_with = "outputs")]
+        amount: Option<String>,
+        /// Hard cap on the tx fee (CKB).
+        #[arg(long, default_value = "0.01")]
+        max_fee_ckb: String,
+        /// Extra hot-wallet address(es) forbidden as funding source
+        /// (repeatable; protects hot wallets even when their key files are
+        /// not on this machine). Mounted container hot-wallet keys under
+        /// /run/secrets and FAUCET_PUDGE_SECRETS paths are auto-protected.
+        #[arg(long = "protect-address")]
+        protect_addresses: Vec<String>,
+        /// Persist the signed tx and broadcast it. Without this flag: dry-run.
         #[arg(long)]
         send: bool,
     },
@@ -306,6 +364,144 @@ fn plan_sweep_ckb() -> PlannedOutput {
     PlannedOutput { capacity: 0, token_base: None, destination: true }
 }
 
+/// Plan an external-funding CKB replenish: N exact-capacity plain outputs to
+/// `dest_lock` (`destination = true`) plus a trailing plain change output back
+/// to the source funding wallet (`destination = false`, capacity filled at
+/// assemble time with `Σinputs - Σspecs - fee`, fee always taken from change).
+/// Change below 61 CKB (after the provisional fee) is REFUSED (never merged
+/// into the specified outputs and never left as sub-minimum dust).
+fn plan_replenish_ckb(
+    input_capacity: u64,
+    specs_shannons: &[u64],
+) -> Result<Vec<PlannedOutput>, String> {
+    if specs_shannons.is_empty() {
+        return Err("replenish 至少需要一个指定面额输出（--outputs 或 --count/--amount）".into());
+    }
+    let mut outs: Vec<PlannedOutput> = Vec::with_capacity(specs_shannons.len() + 1);
+    let mut sum: u64 = 0;
+    for (i, cap) in specs_shannons.iter().enumerate() {
+        if *cap < MIN_OCCUPIED_CAPACITY {
+            return Err(format!(
+                "输出 {} 面额低于普通 CKB 最低容量 61 CKB（{} shannons）",
+                i + 1,
+                MIN_OCCUPIED_CAPACITY
+            ));
+        }
+        sum = sum.checked_add(*cap).ok_or("输出面额之和溢出")?;
+        outs.push(PlannedOutput { capacity: *cap, token_base: None, destination: true });
+    }
+    let change = input_capacity
+        .saturating_sub(sum.checked_add(PROVISIONAL_FEE_SHANNONS).ok_or("容量计算溢出")?);
+    if change < MIN_OCCUPIED_CAPACITY {
+        return Err(format!(
+            "选中的出资输入总容量 {} shannons 不足以在支付面额合计 {} shannons 后留下 ≥61 CKB 找零（含预置手续费 {} shannons）；已拒绝低于 61 CKB 的找零",
+            input_capacity, sum, PROVISIONAL_FEE_SHANNONS
+        ));
+    }
+    outs.push(PlannedOutput { capacity: 0, token_base: None, destination: false });
+    Ok(outs)
+}
+
+/// Deterministic plain-CKB coin selection for replenish: largest capacity
+/// first (fewest inputs -> smallest tx and fee), ties broken by outpoint id.
+/// Accumulates until the inputs can cover all specified outputs plus a ≥61 CKB
+/// change output plus the provisional fee; refuses if the spendable pool is
+/// too small. Callers pre-filter by confirmation, `--db` and `.pending`.
+fn select_plain_inputs(
+    candidates: &[&RawCell],
+    specs_shannons: &[u64],
+) -> Result<Vec<RawCell>, String> {
+    // Reuse planner spec validation (non-empty, per-output ≥61 CKB, sum overflow)
+    // before touching candidate selection.
+    let spec_sum: u64 = specs_shannons.iter().try_fold(0u64, |acc, c| {
+        if *c < MIN_OCCUPIED_CAPACITY {
+            return Err(format!("输出面额 {c} shannons 低于最低容量 61 CKB"));
+        }
+        acc.checked_add(*c).ok_or_else(|| "输出面额之和溢出".to_string())
+    })?;
+    if specs_shannons.is_empty() {
+        return Err("replenish 至少需要一个指定面额输出".into());
+    }
+    let required = spec_sum
+        .checked_add(MIN_OCCUPIED_CAPACITY)
+        .and_then(|v| v.checked_add(PROVISIONAL_FEE_SHANNONS))
+        .ok_or("容量计算溢出")?;
+
+    let mut sorted: Vec<&RawCell> = candidates.to_vec();
+    sorted.sort_by_cached_key(|c| (std::cmp::Reverse(c.capacity), c.id()));
+    let mut chosen: Vec<RawCell> = Vec::new();
+    let mut acc: u64 = 0;
+    for c in sorted {
+        if acc >= required {
+            break;
+        }
+        acc = acc.checked_add(c.capacity).ok_or("输入容量累加溢出")?;
+        chosen.push(c.clone());
+    }
+    if acc < required {
+        return Err(format!(
+            "出资钱包可用普通 CKB 输入总容量 {} shannons 不足以完成补仓（面额合计 {} shannons + ≥61 CKB 找零 + 预置手续费 ≈ 至少需 {} shannons）；请调小 --outputs 面额、检查 --min-confirmations / --db / .pending 占用，或先向出资钱包补资",
+            acc, spec_sum, required
+        ));
+    }
+    Ok(chosen)
+}
+
+/// Pure end-to-end CKB replenish input selection + plan sizing: coarse
+/// largest-first selection (`select_plain_inputs`) refined by exact `finalize`
+/// (real weight fee, real `max_fee` cap and actual per-lock occupied minima).
+/// If the provisional fee (600 shannons) was smaller than the exact fee, more
+/// unselected pool cells (same deterministic order) are pulled in until the
+/// change still covers its occupied minimum. Fee-cap errors fail fast (adding
+/// inputs never lowers fee).
+#[allow(clippy::too_many_arguments)]
+fn choose_replenish_plan(
+    candidates: &[&RawCell],
+    specs_shannons: &[u64],
+    self_lock: &Script,
+    dest_lock: &Script,
+    sighash_dep: &CellDep,
+    max_fee: u64,
+) -> Result<(Vec<RawCell>, Vec<PlannedOutput>), String> {
+    let mut chosen = select_plain_inputs(candidates, specs_shannons)?;
+    let mut input_cap: u64 = chosen.iter().map(|c| c.capacity).sum();
+    let mut planned = plan_replenish_ckb(input_cap, specs_shannons)?;
+    match finalize_detail(
+        &chosen, &planned, self_lock, dest_lock, false, sighash_dep, max_fee,
+    ) {
+        Ok(_) => return Ok((chosen, planned)),
+        Err(e) if e.change_below_occupied => {
+            // Exact fee exceeded provisional budget on change; try more inputs.
+        }
+        Err(e) => return Err(e.message),
+    }
+
+    let chosen_ids: HashSet<String> = chosen.iter().map(|c| c.id()).collect();
+    let mut extra: Vec<&RawCell> = candidates
+        .iter()
+        .copied()
+        .filter(|c| !chosen_ids.contains(&c.id()))
+        .collect();
+    extra.sort_by_cached_key(|c| (std::cmp::Reverse(c.capacity), c.id()));
+
+    let mut last_err: Option<String> = None;
+    for c in extra {
+        input_cap = input_cap.checked_add(c.capacity).ok_or("输入容量累加溢出")?;
+        chosen.push(c.clone());
+        planned = plan_replenish_ckb(input_cap, specs_shannons)?;
+        match finalize_detail(
+            &chosen, &planned, self_lock, dest_lock, false, sighash_dep, max_fee,
+        ) {
+            Ok(_) => return Ok((chosen, planned)),
+            Err(e) if e.change_below_occupied => last_err = Some(e.message),
+            Err(e) => return Err(e.message),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        "扣除精确手续费后找零仍低于最低占用容量；请补充出资钱包普通 CKB 输入或调整面额".into()
+    }))
+}
+
 /// Plan a cWBTC sweep: token output carries the full token input capacity;
 /// when plain inputs can fund the fee while keeping a 61 CKB change output
 /// they form the trailing plain change (the fee side). Plain inputs too small
@@ -356,6 +552,56 @@ fn validate_sweep_cwbtc(inputs: &[RawCell], outputs: &[PlannedOutput], fee: u64)
     Ok(())
 }
 
+/// Post-build invariants for a CKB replenish, checked against the EXACT final
+/// outputs (after the fee was deducted from the trailing change output):
+/// every planned destination output keeps its exact specified capacity and
+/// points to `dest_lock`; there is exactly ONE change output at the tail back
+/// to `self_lock` with capacity ≥ 61 CKB; no token cells are involved; and
+/// `Σinputs == Σoutputs + fee`.
+fn validate_replenish_ckb(
+    inputs: &[RawCell],
+    final_outputs: &[PlannedOutput],
+    planned: &[PlannedOutput],
+    fee: u64,
+) -> Result<(), String> {
+    if planned.len() < 2 || final_outputs.len() != planned.len() {
+        return Err("replenish 输出数量结构非法（应为 N 个目标输出 + 1 个找零输出）".into());
+    }
+    let last = final_outputs.len() - 1;
+    for i in 0..last {
+        let o = &final_outputs[i];
+        if !o.destination || o.token_base.is_some() || o.capacity != planned[i].capacity {
+            return Err(format!(
+                "replenish 输出 {} 与指定目标面额不符: {:?} vs planned {:?}",
+                i + 1, o, planned[i]
+            ));
+        }
+    }
+    let change = &final_outputs[last];
+    if change.destination || change.token_base.is_some() || change.capacity < MIN_OCCUPIED_CAPACITY {
+        return Err(format!(
+            "replenish 找零必须回到出资钱包且不低于 61 CKB（实际 {} shannons, destination={}）",
+            change.capacity, change.destination
+        ));
+    }
+    let in_tok: u128 = inputs.iter().filter_map(|c| c.token_base()).sum();
+    if in_tok != 0 || inputs.iter().any(|c| !c.is_plain_ckb()) {
+        return Err("replenish --asset ckb 只能花费普通 CKB 输入（无 type、空 data）".into());
+    }
+    let in_cap: u64 = inputs
+        .iter()
+        .try_fold(0u64, |acc, c| acc.checked_add(c.capacity))
+        .ok_or("输入容量求和溢出")?;
+    let out_cap: u64 = final_outputs
+        .iter()
+        .try_fold(0u64, |acc, o| acc.checked_add(o.capacity))
+        .ok_or("输出容量求和溢出")?;
+    if out_cap.checked_add(fee) != Some(in_cap) {
+        return Err(format!("容量不守恒: 输入 {in_cap} != 输出 {out_cap} + 手续费 {fee}"));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Chain access
 // ---------------------------------------------------------------------------
@@ -364,12 +610,50 @@ fn now_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
+/// Exact decimal CKB -> shannons conversion (avoids f64 multiplication
+/// rounding off by 1 shannon on 8-decimal amounts). Accepts plain decimal
+/// notation (`30062`, `0.01`, `30.12345678`); rejects >8 fractional digits,
+/// exponent notation, non-positive values, and amounts above 100,000,000 CKB
+/// (same upper bound as before).
 fn parse_ckb(s: &str) -> Result<u64, String> {
-    let ckbs: f64 = s.trim().parse().map_err(|_| format!("无效 CKB 金额: {s}"))?;
-    if ckbs <= 0.0 || ckbs > 100_000_000.0 {
-        return Err(format!("CKB 金额超出范围: {s}"));
+    const MAX_CKB_SHANNONS: u64 = 100_000_000 * CKB_SHANNONS;
+    let t = s.trim();
+    let bad = || format!("无效 CKB 金额（需为普通十进制、最多 8 位小数，不支持科学计数法）: {s}");
+    if t.is_empty() || t.starts_with('-') || t.starts_with('+') {
+        return Err(format!("CKB 金额超出范围或格式非法: {s}"));
     }
-    Ok((ckbs * CKB_SHANNONS as f64).round() as u64)
+    let (int_part, frac_part) = match t.split_once('.') {
+        Some((i, f)) if !f.contains('.') => (i, f),
+        None => (t, ""),
+        _ => return Err(bad()),
+    };
+    if (int_part.is_empty() && frac_part.is_empty()) || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    if !frac_part.bytes().all(|b| b.is_ascii_digit()) || frac_part.len() > 8 {
+        return Err(bad());
+    }
+    let whole: u64 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().map_err(|_| bad())?
+    };
+    let mut frac_shannons: u64 = if frac_part.is_empty() {
+        0
+    } else {
+        frac_part.parse().map_err(|_| bad())?
+    };
+    for _ in frac_part.len()..8 {
+        frac_shannons *= 10;
+    }
+    let total = whole
+        .checked_mul(CKB_SHANNONS)
+        .and_then(|v| v.checked_add(frac_shannons))
+        .ok_or_else(|| format!("CKB 金额超出范围: {s}"))?;
+    if total == 0 || total > MAX_CKB_SHANNONS {
+        return Err(format!("CKB 金额超出范围（需在 (0, 100000000] CKB 内）: {s}"));
+    }
+    Ok(total)
 }
 
 fn parse_outpoint(s: &str) -> Result<OutPoint, String> {
@@ -594,6 +878,26 @@ struct BuiltTx {
     final_outputs: Vec<PlannedOutput>,
 }
 
+struct FinalizeFailure {
+    message: String,
+    /// True ONLY when the trailing change output (last output) is below its
+    /// occupied minimum — i.e. adding more input capacity can fix it (a
+    /// destination output shortfall cannot be fixed by adding inputs).
+    change_below_occupied: bool,
+}
+
+impl From<String> for FinalizeFailure {
+    fn from(message: String) -> Self {
+        Self { message, change_below_occupied: false }
+    }
+}
+
+impl From<&str> for FinalizeFailure {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize(
     inputs: &[RawCell],
@@ -604,6 +908,20 @@ fn finalize(
     sighash_dep: &CellDep,
     max_fee: u64,
 ) -> Result<BuiltTx, String> {
+    finalize_detail(inputs, planned, self_lock, dest_lock, cwbtc, sighash_dep, max_fee)
+        .map_err(|e| e.message)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_detail(
+    inputs: &[RawCell],
+    planned: &[PlannedOutput],
+    self_lock: &Script,
+    dest_lock: &Script,
+    cwbtc: bool,
+    sighash_dep: &CellDep,
+    max_fee: u64,
+) -> Result<BuiltTx, FinalizeFailure> {
     let build_with = |fee: u64| -> Result<TransactionView, String> {
         assemble(inputs, planned, self_lock, dest_lock, cwbtc, sighash_dep, fee)
     };
@@ -619,9 +937,9 @@ fn finalize(
     let weight = pudge::tx_weight(sized.data().as_bytes().len(), CYCLE_BUDGET);
     let fee = pudge::fee_for_weight(weight) + FEE_MARGIN_SHANNONS;
     if fee > max_fee {
-        return Err(format!(
+        return Err(FinalizeFailure::from(format!(
             "计算手续费 {fee} shannons 超过上限 {max_fee}；已中止，未广播"
-        ));
+        )));
     }
     let view = build_with(fee)?;
     let tx_hash = format!("0x{}", hex_encode(view.hash().as_slice()));
@@ -653,12 +971,15 @@ fn finalize(
             .occupied_capacity(Capacity::bytes(data_len).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         if p.capacity < occupied.as_u64() {
-            return Err(format!(
-                "输出 {} 容量 {} shannons 低于实际占用 {}（扣除精确手续费后）；已中止",
-                i + 1,
-                p.capacity,
-                occupied.as_u64()
-            ));
+            return Err(FinalizeFailure {
+                message: format!(
+                    "输出 {} 容量 {} shannons 低于实际占用 {}（扣除精确手续费后）；已中止",
+                    i + 1,
+                    p.capacity,
+                    occupied.as_u64()
+                ),
+                change_below_occupied: i == last && !p.destination,
+            });
         }
     }
     Ok(BuiltTx { view, tx_hash, fee, final_outputs })
@@ -836,6 +1157,11 @@ struct PendingEntry {
     tag: String,
     tx_hash: String,
     updated_at_unix: i64,
+    /// Command kind (`split` / `sweep` / `replenish`) that claimed the input.
+    /// Missing in pre-upgrade ledgers (`None`): `resend` must then require
+    /// `--sender-paused-ack` (fail closed, never infer replenish from evidence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
 }
 
 fn pending_dir(dir: &Path) -> PathBuf {
@@ -944,6 +1270,7 @@ fn claim_locked(
     wallet_address: &str,
     tag: &str,
     tx_hash: &str,
+    kind: &str,
     ids: &[String],
 ) -> Result<(), String> {
     let mut pending = load_pending_strict(dir, wallet_address)?;
@@ -960,7 +1287,12 @@ fn claim_locked(
     for id in ids {
         pending.insert(
             id.clone(),
-            PendingEntry { tag: tag.into(), tx_hash: tx_hash.into(), updated_at_unix: now_unix() },
+            PendingEntry {
+                tag: tag.into(),
+                tx_hash: tx_hash.into(),
+                updated_at_unix: now_unix(),
+                kind: Some(kind.to_string()),
+            },
         );
     }
     save_pending(dir, wallet_address, &pending)
@@ -975,7 +1307,7 @@ fn claim_pending(
     ids: &[String],
 ) -> Result<(), String> {
     with_pending_lock(dir, wallet_address, || {
-        claim_locked(dir, wallet_address, tag, tx_hash, ids)
+        claim_locked(dir, wallet_address, tag, tx_hash, "split", ids)
     })
 }
 
@@ -1032,12 +1364,73 @@ fn assert_claimed(
     })
 }
 
+fn assert_no_ack_replay_allowed(
+    dir: &Path,
+    wallet_address: &str,
+    tag: &str,
+    tx_hash: &str,
+    ids: &[String],
+) -> Result<(), String> {
+    assert_claimed_locked(dir, wallet_address, tag, tx_hash, ids)?;
+    let pending = load_pending_strict(dir, wallet_address)?;
+    for id in ids {
+        match pending.get(id) {
+            Some(e) if e.kind.as_deref() == Some("replenish") => {}
+            Some(e) => {
+                return Err(format!(
+                    "输入 {id} 台账认领类型为 {:?}（非 replenish），拒绝免 --sender-paused-ack 重播",
+                    e.kind
+                ));
+            }
+            None => return Err(format!("输入 {id} 台账认领缺失，拒绝重播")),
+        }
+    }
+    Ok(())
+}
+
 fn clear_pending_tag(dir: &Path, wallet_address: &str, tag: &str) -> Result<(), String> {
     with_pending_lock(dir, wallet_address, || {
         let mut pending = load_pending_strict(dir, wallet_address)?;
         let before = pending.len();
         pending.retain(|_, e| e.tag != tag);
         if pending.len() != before {
+            save_pending(dir, wallet_address, &pending)?;
+        }
+        Ok(())
+    })
+}
+
+/// `status` Committed cleanup: under ONE wallet lock, remove ONLY entries
+/// belonging to `tag` whose input outpoint is actually an input of the
+/// verified transaction AND whose recorded `tx_hash` equals `tx_hash`.
+/// Any ledger entry for `tag` that disagrees aborts cleanup (fail closed)
+/// instead of wiping a different transaction's claims.
+fn clear_committed_claims(
+    dir: &Path,
+    wallet_address: &str,
+    tag: &str,
+    tx_hash: &str,
+    ids: &[String],
+) -> Result<(), String> {
+    with_pending_lock(dir, wallet_address, || {
+        let mut pending = load_pending_strict(dir, wallet_address)?;
+        let mut to_remove = Vec::new();
+        for (id, e) in &pending {
+            if e.tag == tag {
+                let in_tx = ids.iter().any(|x| x == id) && e.tx_hash.eq_ignore_ascii_case(tx_hash);
+                if !in_tx {
+                    return Err(format!(
+                        "台账项 {}（tag {}）的 tx_hash {} 与证据/交易不符；拒绝自动清理占用，请人工核查",
+                        id, e.tag, e.tx_hash
+                    ));
+                }
+                to_remove.push(id.clone());
+            }
+        }
+        if !to_remove.is_empty() {
+            for id in to_remove {
+                pending.remove(&id);
+            }
             save_pending(dir, wallet_address, &pending)?;
         }
         Ok(())
@@ -1100,7 +1493,67 @@ fn ledger_wallet_key_from_address(address: &str) -> Result<String, String> {
     Ok(ledger_wallet_key_from_lock(&lock_from_address_str(address)?))
 }
 
+/// Locks that `replenish` must NEVER spend as its source funding wallet:
+/// - explicit `--protect-address` public addresses (works on external ops
+///   machines that hold no hot-wallet key files);
+/// - hot-wallet key files that exist at `FAUCET_PUDGE_SECRETS` /
+///   `FAUCET_PUDGE_CWBTC_SECRETS` or the conventional container secret paths
+///   `/run/secrets/ckb-hot.json` and `/run/secrets/cwbtc-hot.json` (both ARE
+///   mounted into the ops container by compose). Only their public locks are
+///   derived to FORBID spending them — never used to sign, never required to
+///   exist (external machines without these files run normally).
+fn protected_hot_wallet_locks(extra_addrs: &[String]) -> Result<Vec<(Script, String)>, String> {
+    let mut out: Vec<(Script, String)> = Vec::new();
+    for addr in extra_addrs {
+        let lock = lock_from_address_str(addr)?;
+        let disp = faucet::pudge_cwbtc::pudge_address_of_lock(&lock);
+        out.push((lock, disp));
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for env_key in ["FAUCET_PUDGE_SECRETS", "FAUCET_PUDGE_CWBTC_SECRETS"] {
+        if let Ok(v) = std::env::var(env_key) {
+            // Keep raw value (server env handling does not trim file paths).
+            if !v.trim().is_empty() {
+                paths.push(PathBuf::from(&v));
+            }
+        }
+    }
+    paths.push(PathBuf::from("/run/secrets/ckb-hot.json"));
+    paths.push(PathBuf::from("/run/secrets/cwbtc-hot.json"));
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for p in paths {
+        if !seen.insert(p.clone()) {
+            continue;
+        }
+        match fs::metadata(&p) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(format!(
+                        "受保护热钱包路径 {} 不是常规文件（已按失败关闭中止）",
+                        p.display()
+                    ));
+                }
+            }
+            // Skip ONLY genuine absence (external ops machines have no keys).
+            // Permission errors / EACCES on parent dirs must NOT masquerade
+            // as "not mounted" — fail closed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "检查受保护热钱包路径 {} 失败（非 NotFound 错误，已按失败关闭中止）: {e}",
+                    p.display()
+                ))
+            }
+        }
+        let w = load_wallet(&p)
+            .map_err(|e| format!("受保护热钱包密钥 {} 读取失败（已按失败关闭中止）: {e}", p.display()))?;
+        out.push((w.lock_script().clone(), w.address));
+    }
+    Ok(out)
+}
+
 fn destination_lock(to: &str) -> Result<(Script, String), String> {
+    let to = to.trim();
     let addr = if to.starts_with("ckt1") {
         to.to_string()
     } else {
@@ -1118,6 +1571,12 @@ fn destination_lock(to: &str) -> Result<(Script, String), String> {
     Ok((lock, addr))
 }
 
+fn is_confirmed(block_number: u64, tip: u64, min_conf: u64) -> bool {
+    // Depth = tip - block_number (no overflow even if min_conf or tip is
+    // u64::MAX); a block above tip is unconfirmed rather than wrapping.
+    tip.checked_sub(block_number).is_some_and(|depth| depth >= min_conf)
+}
+
 fn spendable<'a>(
     cells: &'a [RawCell],
     tip: u64,
@@ -1126,7 +1585,7 @@ fn spendable<'a>(
 ) -> Vec<&'a RawCell> {
     cells
         .iter()
-        .filter(|c| c.block_number + min_conf <= tip && !occupied.contains(&c.id()))
+        .filter(|c| is_confirmed(c.block_number, tip, min_conf) && !occupied.contains(&c.id()))
         .collect()
 }
 
@@ -1162,7 +1621,7 @@ fn cmd_cells(cli: &Cli, secrets_path: &Path, asset: AssetArg) -> Result<(), Stri
         } else {
             "other"
         };
-        let ok = c.block_number + cli.min_confirmations <= tip
+        let ok = is_confirmed(c.block_number, tip, cli.min_confirmations)
             && !gate.occupied.contains(&c.id())
             && verify_input_node(&gate.client, c, &lock).is_ok();
         if ok {
@@ -1226,6 +1685,7 @@ fn execute(
     dest: Option<(&Script, String)>,
     max_fee: u64,
     send: bool,
+    require_sender_paused_ack: bool,
 ) -> Result<(), String> {
     let (dest_lock, dest_addr) = match dest {
         Some((l, a)) => (l.clone(), Some(a)),
@@ -1243,6 +1703,10 @@ fn execute(
     if asset == AssetArg::Cwbtc {
         validate_sweep_cwbtc(inputs, &built.final_outputs, built.fee)?;
     }
+    if kind == "replenish" {
+        validate_replenish_ckb(inputs, &built.final_outputs, &planned, built.fee)?;
+    }
+    println!("  来源钱包（签名钱包）: {}", wallet.address);
     print_plan(kind, inputs, &built.final_outputs, dest_addr.as_deref());
     println!("  预计手续费: {} shannons ({:.8} CKB)", built.fee, built.fee as f64 / CKB_SHANNONS as f64);
     println!("  tx_hash: {}", built.tx_hash);
@@ -1251,7 +1715,7 @@ fn execute(
         return Ok(());
     }
     valid_tag(tag)?;
-    if !cli.sender_paused_ack {
+    if require_sender_paused_ack && !cli.sender_paused_ack {
         return Err(
             "spending 需要显式维护确认：请先暂停并排空发送器（`FAUCET_NO_SENDER=true docker compose up -d --no-deps faucet`，核对 `inventory_snapshot` 无在途批次），再加 --sender-paused-ack".into(),
         );
@@ -1300,7 +1764,7 @@ fn execute(
     let wallet_key = ledger_wallet_key_from_lock(wallet.lock_script());
     let wallet_lock = WalletLock::acquire(&cli.evidence_dir, &wallet_key)?;
     let broadcast = (|| -> Result<String, String> {
-        claim_locked(&cli.evidence_dir, &wallet_key, tag, &built.tx_hash, &cell_ids(inputs))?;
+        claim_locked(&cli.evidence_dir, &wallet_key, tag, &built.tx_hash, kind, &cell_ids(inputs))?;
         // Test/debug hook: lets an external observer verify that evidence and
         // the claim exist before the broadcast leaves the process.
         if let Ok(secs) = std::env::var("FAUCET_OPS_PAUSE_BEFORE_BROADCAST_SECS") {
@@ -1364,7 +1828,7 @@ fn cmd_split(cli: &Cli, secrets_path: &Path, tag: &str, input: &str, outputs: &[
         return Err(format!("输入 {} 被在途批次占用（input_occupancies），禁止拆分", input));
     }
     let tip = indexer_tip(&gate.indexer)?;
-    if cell.block_number + cli.min_confirmations > tip {
+    if !is_confirmed(cell.block_number, tip, cli.min_confirmations) {
         return Err(format!(
             "输入确认数不足（block {} + {} > tip {}）",
             cell.block_number, cli.min_confirmations, tip
@@ -1373,7 +1837,7 @@ fn cmd_split(cli: &Cli, secrets_path: &Path, tag: &str, input: &str, outputs: &[
     // Strict node verification (lock/capacity/type/data must match the indexer).
     verify_input_node(&gate.client, cell, wallet.lock_script())?;
     let planned = plan_split(cell.capacity, &specs)?;
-    execute(cli, &gate, &wallet, "split", AssetArg::Ckb, tag, std::slice::from_ref(cell), planned, None, max_fee, send)
+    execute(cli, &gate, &wallet, "split", AssetArg::Ckb, tag, std::slice::from_ref(cell), planned, None, max_fee, send, true)
 }
 
 fn cmd_sweep(cli: &Cli, secrets_path: &Path, to: &str, asset: AssetArg, tag: &str, max_fee_ckb: &str, send: bool) -> Result<(), String> {
@@ -1412,7 +1876,148 @@ fn cmd_sweep(cli: &Cli, secrets_path: &Path, to: &str, asset: AssetArg, tag: &st
     if skipped > 0 {
         println!("提示: {skipped} 枚 cell 未满足条件（未确认/被占用/非目标资产），保留在来源钱包。");
     }
-    execute(cli, &gate, &wallet, "sweep", asset, tag, &inputs, planned, Some((&dest_lock, dest_addr)), max_fee, send)
+    execute(cli, &gate, &wallet, "sweep", asset, tag, &inputs, planned, Some((&dest_lock, dest_addr)), max_fee, send, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_replenish(
+    cli: &Cli,
+    secrets_path: &Path,
+    to: &str,
+    asset: AssetArg,
+    tag: &str,
+    outputs: &[String],
+    count: Option<usize>,
+    amount: Option<&str>,
+    max_fee_ckb: &str,
+    protect_addresses: &[String],
+    send: bool,
+) -> Result<(), String> {
+    if asset != AssetArg::Ckb {
+        return Err(
+            "replenish 首期仅支持 --asset ckb（普通 CKB 多输出，既可补原生 CKB 热钱包，也可补 cWBTC 热钱包的普通 CKB 容量/手续费）；cWBTC 代币多输出补仓留待后续版本，见 docs/dual-asset-replenishment-runbook.md"
+                .into(),
+        );
+    }
+    valid_tag(tag)?;
+    let specs: Vec<u64> = match (outputs.is_empty(), count, amount) {
+        (false, None, None) => outputs.iter().map(|s| parse_ckb(s)).collect::<Result<_, _>>()?,
+        (true, Some(n), Some(amt)) => {
+            if !(1..=1000).contains(&n) {
+                return Err(format!("--count 必须在 1..=1000 之间，收到 {n}"));
+            }
+            let cap = parse_ckb(amt)?;
+            vec![cap; n]
+        }
+        _ => {
+            return Err(
+                "请用 --outputs a,b,... 或 --count N --amount X 指定补仓面额（二者互斥，--count 与 --amount 必须同时给出）".into(),
+            )
+        }
+    };
+    let gate = connect_gate(cli)?;
+    let wallet = load_wallet(secrets_path)?;
+    let (dest_lock, dest_addr) = destination_lock(to)?;
+    if dest_lock == *wallet.lock_script() {
+        return Err(
+            "目标地址与出资钱包 lock 相同：replenish 要求外部独立出资钱包（目标热钱包与来源钱包共用 lock 会与线上发送器竞争同一批 UTXO；原地拆分请走维护窗口内的 split）"
+                .into(),
+        );
+    }
+    // Protect online hot wallets even when source != dest: e.g. mistakenly
+    // using hot wallet A as funding source to replenish hot wallet B must
+    // NOT bypass sender pause (A's sender only checks input_occupancies).
+    for (protected_lock, protected_addr) in protected_hot_wallet_locks(protect_addresses)? {
+        if wallet.lock_script() == &protected_lock {
+            return Err(format!(
+                "出资钱包 lock 与受保护热钱包 {protected_addr} 相同：禁止用 replenish（免发送器暂停）路径花费热钱包 UTXO（线上发送器不会看到 CLI 的 .pending 占用，会抢同一 lock 输入）；请改用真正的外部独立出资钱包，或走维护窗口内的 split"
+            ));
+        }
+    }
+    let max_fee = parse_ckb(max_fee_ckb)?;
+
+    let tip = indexer_tip(&gate.indexer)?;
+    let all = collect_cells(&gate.indexer, wallet.lock_script(), true)?;
+    // `.pending` pre-filter: never auto-select inputs already claimed by an
+    // earlier unconfirmed/aborted faucet-ops tag under this evidence dir.
+    // Corrupt ledger fails closed via load_pending_strict. The atomic claim
+    // under WalletLock at execute time still guards against races.
+    let wallet_key = ledger_wallet_key_from_lock(wallet.lock_script());
+    let pending = load_pending_strict(&cli.evidence_dir, &wallet_key)?;
+    let spendable_plain: Vec<&RawCell> = spendable(&all, tip, cli.min_confirmations, &gate.occupied)
+        .into_iter()
+        .filter(|c| c.is_plain_ckb())
+        .filter(|c| !pending.contains_key(&c.id()))
+        .collect();
+    let skipped = all.len() - spendable_plain.len();
+    if skipped > 0 {
+        println!(
+            "提示: {skipped} 枚出资钱包 cell 未纳入自动选币（未确认/非普通 CKB/被 --db 或 .pending 占用），保持不动。"
+        );
+    }
+    let (chosen, planned) = choose_replenish_plan(
+        &spendable_plain,
+        &specs,
+        wallet.lock_script(),
+        &dest_lock,
+        &gate.sighash_dep,
+        max_fee,
+    )?;
+    let chosen_refs: Vec<&RawCell> = chosen.iter().collect();
+    // Fail closed: every selected input must be live on the node and match
+    // the indexer on lock/capacity/type/data (checked once on the final set).
+    verify_inputs(&gate.client, &chosen_refs, wallet.lock_script())?;
+    execute(
+        cli,
+        &gate,
+        &wallet,
+        "replenish",
+        AssetArg::Ckb,
+        tag,
+        &chosen,
+        planned,
+        Some((&dest_lock, dest_addr)),
+        max_fee,
+        send,
+        false, // external funding lock: sender pause / ack NOT required
+    )
+}
+
+/// Decode persisted signed bytes and verify local raw-tx identity BEFORE any
+/// chain query, state write or ledger mutation. CKB's tx hash commits to the
+/// RAW transaction (witnesses excluded): hash `tx.raw()` and require it to
+/// equal `ev.tx_hash`, so a tampered `ev.tx_hash` cannot point `status` at a
+/// different committed transaction to clear in-flight claims.
+fn decode_evidence_tx(ev: &TxEvidence) -> Result<(ckb_types::packed::Transaction, Vec<String>), String> {
+    let bytes = hex::decode(ev.tx_hex.trim_start_matches("0x"))
+        .map_err(|e| format!("decode tx_hex: {e}"))?;
+    let tx = ckb_types::packed::Transaction::from_slice(&bytes)
+        .map_err(|e| format!("molecule tx: {e}"))?;
+    let raw_bytes = tx.raw().as_bytes();
+    let local_hash = format!("0x{}", hex_encode(&ckb_hash::blake2b_256(&raw_bytes)));
+    if !local_hash
+        .trim_start_matches("0x")
+        .eq_ignore_ascii_case(ev.tx_hash.trim_start_matches("0x"))
+    {
+        return Err(format!(
+            "存盘交易本地哈希 {local_hash} 与证据哈希 {} 不符；拒绝按存盘记录操作，保持人工核查",
+            ev.tx_hash
+        ));
+    }
+    let ids: Vec<String> = tx
+        .raw()
+        .inputs()
+        .into_iter()
+        .map(|i| outpoint_id(&i.previous_output()))
+        .collect();
+    if ids.is_empty() {
+        return Err("存盘交易没有输入；拒绝操作".into());
+    }
+    let mut unique = std::collections::HashSet::new();
+    if ids.iter().any(|id| !unique.insert(id.clone())) {
+        return Err("存盘交易包含重复输入 outpoint；拒绝操作".into());
+    }
+    Ok((tx, ids))
 }
 
 fn tx_status(client: &CkbRpcClient, tx_hash: &str) -> Result<String, String> {
@@ -1430,6 +2035,8 @@ fn tx_status(client: &CkbRpcClient, tx_hash: &str) -> Result<String, String> {
 fn cmd_status(cli: &Cli, tag: &str, wait: u64) -> Result<u8, String> {
     use std::time::{Duration, Instant};
     let mut ev = load_evidence(&cli.evidence_dir, tag)?;
+    // Bind evidence tx_hash to actual signed tx bytes BEFORE trusting RPC status.
+    let (_tx, ids) = decode_evidence_tx(&ev)?;
     let client = CkbRpcClient::new(ev.rpc.as_str());
     pudge::verify_network(&client).map_err(|e| e.to_string())?;
     let start = Instant::now();
@@ -1439,9 +2046,10 @@ fn cmd_status(cli: &Cli, tag: &str, wait: u64) -> Result<u8, String> {
         update_evidence(&cli.evidence_dir, &ev)?;
         println!("{tag}: {st} (tx {})", ev.tx_hash);
         if st == "Committed" {
-            // Terminal: inputs are spent on-chain; free the pending registry.
+            // Terminal: exact verified inputs are spent on-chain; free only
+            // ledger entries matching this tag AND tx_hash AND input set.
             let wallet_key = ledger_wallet_key_from_address(&ev.wallet_address)?;
-            clear_pending_tag(&cli.evidence_dir, &wallet_key, tag)?;
+            clear_committed_claims(&cli.evidence_dir, &wallet_key, tag, &ev.tx_hash, &ids)?;
             return Ok(0);
         }
         if st == "Rejected" {
@@ -1458,47 +2066,17 @@ fn cmd_status(cli: &Cli, tag: &str, wait: u64) -> Result<u8, String> {
 }
 
 fn cmd_resend(cli: &Cli, tag: &str) -> Result<(), String> {
-    if !cli.sender_paused_ack {
+    let mut ev = load_evidence(&cli.evidence_dir, tag)?;
+    // Fast path before RPC: evidence kind must be replenish to skip ack.
+    // Authoritative check also happens under WalletLock against .pending kind.
+    if ev.kind != "replenish" && !cli.sender_paused_ack {
         return Err(
-            "resend 会广播链上交易，同样需要维护确认：确认发送器仍处于暂停排空状态后加 --sender-paused-ack".into(),
+            "resend 会广播链上交易，非台账登记的 replenish 证据均需维护确认：确认发送器仍处于暂停排空状态后加 --sender-paused-ack".into(),
         );
     }
-    let mut ev = load_evidence(&cli.evidence_dir, tag)?;
     let client = CkbRpcClient::new(ev.rpc.as_str());
     pudge::verify_network(&client).map_err(|e| e.to_string())?;
-    // Decode the ACTUAL inputs from the persisted signed bytes (never the
-    // evidence summary, which could be stale or incomplete).
-    let bytes = hex::decode(ev.tx_hex.trim_start_matches("0x"))
-        .map_err(|e| format!("decode tx_hex: {e}"))?;
-    let tx = ckb_types::packed::Transaction::from_slice(&bytes)
-        .map_err(|e| format!("molecule tx: {e}"))?;
-    // Local identity first: CKB's tx hash commits to the RAW transaction
-    // (witnesses excluded), so hash the decoded raw bytes and require it to
-    // match the evidence hash BEFORE any registry or network check.
-    let raw_bytes = tx.raw().as_bytes();
-    let local_hash = format!("0x{}", hex_encode(&ckb_hash::blake2b_256(&raw_bytes)));
-    if !local_hash
-        .trim_start_matches("0x")
-        .eq_ignore_ascii_case(ev.tx_hash.trim_start_matches("0x"))
-    {
-        return Err(format!(
-            "存盘交易本地哈希 {local_hash} 与证据哈希 {} 不符；拒绝重播，保持人工核查",
-            ev.tx_hash
-        ));
-    }
-    let ids: Vec<String> = tx
-        .raw()
-        .inputs()
-        .into_iter()
-        .map(|i| outpoint_id(&i.previous_output()))
-        .collect();
-    if ids.is_empty() {
-        return Err("存盘交易没有输入；拒绝重播".into());
-    }
-    let mut unique = std::collections::HashSet::new();
-    if ids.iter().any(|id| !unique.insert(id.clone())) {
-        return Err("存盘交易包含重复输入 outpoint；拒绝重播".into());
-    }
+    let (tx, ids) = decode_evidence_tx(&ev)?;
     if let Some(db) = &cli.db {
         let occupied = occupied_from_db(db)?;
         if ids.iter().any(|id| occupied.contains(id)) {
@@ -1510,7 +2088,22 @@ fn cmd_resend(cli: &Cli, tag: &str) -> Result<(), String> {
     let wallet_key = ledger_wallet_key_from_address(&ev.wallet_address)?;
     let wallet_lock = WalletLock::acquire(&cli.evidence_dir, &wallet_key)?;
     let replay = (|| -> Result<String, String> {
-        assert_claimed_locked(&cli.evidence_dir, &wallet_key, tag, &ev.tx_hash, &ids)?;
+        if !cli.sender_paused_ack {
+            assert_no_ack_replay_allowed(&cli.evidence_dir, &wallet_key, tag, &ev.tx_hash, &ids)?;
+            // Also refuse no-ack replay if the source lock currently resolves to
+            // a protected hot wallet mounted on THIS machine (e.g. hot-wallet
+            // key rotated/mounted after the original claim).
+            let src_lock = lock_from_address_str(&ev.wallet_address)?;
+            for (p_lock, p_addr) in protected_hot_wallet_locks(&[])? {
+                if src_lock == p_lock {
+                    return Err(format!(
+                        "证据来源钱包 lock 当前匹配受保护热钱包 {p_addr}，拒绝免 --sender-paused-ack 重播"
+                    ));
+                }
+            }
+        } else {
+            assert_claimed_locked(&cli.evidence_dir, &wallet_key, tag, &ev.tx_hash, &ids)?;
+        }
         let json_tx: json::Transaction = tx.into();
         client
             .send_transaction(json_tx, Some(json::OutputsValidator::Passthrough))
@@ -1570,6 +2163,21 @@ fn main() {
         }
         Cmd::Sweep { secrets, to, asset, tag, max_fee_ckb, send } => {
             cmd_sweep(&cli, secrets, to, *asset, tag, max_fee_ckb, *send)
+        }
+        Cmd::Replenish { secrets, to, asset, tag, outputs, count, amount, max_fee_ckb, protect_addresses, send } => {
+            cmd_replenish(
+                &cli,
+                secrets,
+                to,
+                *asset,
+                tag,
+                outputs,
+                *count,
+                amount.as_deref(),
+                max_fee_ckb,
+                protect_addresses,
+                *send,
+            )
         }
         Cmd::Status { tag, wait } => match cmd_status(&cli, tag, *wait) {
             Ok(code) => std::process::exit(code.into()),
@@ -1901,7 +2509,7 @@ mod tests {
 
         let new_key = ledger_wallet_key_from_address(&long).unwrap();
         assert!(
-            claim_locked(&dir, &new_key, "new-tag", "0xdef", &ids).is_err(),
+            claim_locked(&dir, &new_key, "new-tag", "0xdef", "split", &ids).is_err(),
             "new version must refuse inputs already claimed in pre-upgrade ledger"
         );
         assert!(
@@ -1965,6 +2573,393 @@ mod tests {
         cmd_release(&cli, "new-ev", true).unwrap();
         assert_eq!(pending_count(&dir, &short), 0, "new long-address evidence must release entries in legacy ledger");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replenish_ckb_plan_exact_outputs_change_and_limits() {
+        let o = 30_062 * CKB_SHANNONS;
+        // Single output is allowed for replenish (pre-splitting is N >= 1).
+        let one = plan_replenish_ckb(100_000 * CKB_SHANNONS, &[o]).unwrap();
+        assert_eq!(one.len(), 2);
+        assert!(one[0].destination && one[0].capacity == o);
+        assert!(!one[1].destination && one[1].capacity == 0 && one[1].token_base.is_none());
+
+        // N = 4 exact outputs + 1 trailing self change marker.
+        let outs = plan_replenish_ckb(200_000 * CKB_SHANNONS, &[o, o, o, o]).unwrap();
+        assert_eq!(outs.len(), 5);
+        assert_eq!(outs.iter().filter(|p| p.destination).count(), 4);
+        assert!(outs[..4].iter().all(|p| p.capacity == o && p.token_base.is_none()));
+        assert!(!outs[4].destination && outs[4].capacity == 0);
+
+        // Change < 61 CKB (after provisional fee) refused; >= 61 CKB accepted.
+        let tight = 2 * o + 60 * CKB_SHANNONS;
+        assert!(plan_replenish_ckb(tight, &[o, o]).is_err());
+        let just_enough = 2 * o + MIN_OCCUPIED_CAPACITY + PROVISIONAL_FEE_SHANNONS;
+        assert!(plan_replenish_ckb(just_enough, &[o, o]).is_ok());
+        // Per-output minimum and empty spec refused.
+        assert!(plan_replenish_ckb(100_000 * CKB_SHANNONS, &[60 * CKB_SHANNONS]).is_err());
+        assert!(plan_replenish_ckb(100_000 * CKB_SHANNONS, &[]).is_err());
+        // Overflow refused.
+        assert!(plan_replenish_ckb(u64::MAX, &[u64::MAX, u64::MAX]).is_err());
+    }
+
+    #[test]
+    fn replenish_select_plain_inputs_deterministic_largest_first() {
+        let mk = |idx: u32, cap_ckb: u64| {
+            let mut c = cell(cap_ckb * CKB_SHANNONS, None);
+            c.outpoint = OutPoint::new_builder()
+                .tx_hash(Byte32::from_slice(&[9u8; 32]).unwrap())
+                .index(idx)
+                .build();
+            c
+        };
+        let pool = vec![
+            mk(0, 20_000),
+            mk(1, 50_000),
+            mk(2, 20_000),
+            mk(3, 30_000),
+        ];
+        let refs: Vec<&RawCell> = pool.iter().collect();
+        // Needs 31,000 + 61 CKB change: 50,000 single input suffices (1 input).
+        let chosen = select_plain_inputs(&refs, &[31_000 * CKB_SHANNONS]).unwrap();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].capacity, 50_000 * CKB_SHANNONS);
+
+        // Needs 2×30,062: largest-first picks 50,000 + 30,000 deterministically.
+        let o = 30_062 * CKB_SHANNONS;
+        let chosen2 = select_plain_inputs(&refs, &[o, o]).unwrap();
+        assert_eq!(chosen2.len(), 2);
+        assert_eq!(chosen2[0].capacity, 50_000 * CKB_SHANNONS);
+        assert_eq!(chosen2[1].capacity, 30_000 * CKB_SHANNONS);
+        // Input order in candidates does not affect selection.
+        let mut reversed = pool.clone();
+        reversed.reverse();
+        let refs_rev: Vec<&RawCell> = reversed.iter().collect();
+        let chosen3 = select_plain_inputs(&refs_rev, &[o, o]).unwrap();
+        assert_eq!(cell_ids(&chosen2), cell_ids(&chosen3));
+
+        // Insufficient spendable pool fails closed.
+        assert!(select_plain_inputs(&refs, &[40_000 * CKB_SHANNONS, 40_000 * CKB_SHANNONS, 40_000 * CKB_SHANNONS]).is_err());
+    }
+
+    #[test]
+    fn replenish_finalize_and_post_build_invariants() {
+        let lock_self = Script::new_builder()
+            .code_hash(SIGHASH_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![1u8; 20]).pack())
+            .build();
+        let lock_dest = Script::new_builder()
+            .code_hash(SIGHASH_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![2u8; 20]).pack())
+            .build();
+        let inputs = vec![cell(200_000 * CKB_SHANNONS, None)];
+        let o = 30_062 * CKB_SHANNONS;
+        let planned = plan_replenish_ckb(inputs[0].capacity, &[o, o, o, o]).unwrap();
+        let dep = pudge::sighash_cell_dep();
+        let built = finalize(
+            &inputs,
+            &planned,
+            &lock_self,
+            &lock_dest,
+            false,
+            &dep,
+            CKB_SHANNONS / 100, // 0.01 CKB
+        )
+        .unwrap();
+        assert!(built.fee > 0 && built.fee <= CKB_SHANNONS / 100);
+        validate_replenish_ckb(&inputs, &built.final_outputs, &planned, built.fee).unwrap();
+        // Exact input cap == sum outputs + fee and tx hash commits to the raw tx.
+        let sum_out: u64 = built.final_outputs.iter().map(|p| p.capacity).sum();
+        assert_eq!(inputs[0].capacity, sum_out + built.fee);
+
+        // Tampered destination amount caught.
+        let mut bad = built.final_outputs.clone();
+        bad[0].capacity += 1;
+        let last_idx = bad.len() - 1;
+        bad[last_idx].capacity -= 1;
+        assert!(validate_replenish_ckb(&inputs, &bad, &planned, built.fee).is_err());
+
+        // Change below 61 CKB caught even if capacity conservation holds.
+        let fouts = vec![
+            PlannedOutput { capacity: inputs[0].capacity - 60 * CKB_SHANNONS - 2000, token_base: None, destination: true },
+            PlannedOutput { capacity: 60 * CKB_SHANNONS, token_base: None, destination: false },
+        ];
+        let err = validate_replenish_ckb(&inputs, &fouts, &fouts, 2000).unwrap_err();
+        assert!(err.contains("61 CKB"), "expected change-floor error, got: {err}");
+
+        // Wrong fee breaks conservation.
+        assert!(validate_replenish_ckb(&inputs, &built.final_outputs, &planned, built.fee + 1).is_err());
+    }
+
+    #[test]
+    fn replenish_choose_plan_pulls_extra_input_for_exact_fee() {
+        let lock_self = Script::new_builder()
+            .code_hash(SIGHASH_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![1u8; 20]).pack())
+            .build();
+        let lock_dest = Script::new_builder()
+            .code_hash(SIGHASH_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![2u8; 20]).pack())
+            .build();
+        let dep = pudge::sighash_cell_dep();
+        let o = 30_062 * CKB_SHANNONS;
+        // Cell 1 leaves 61 CKB + 650 shannons above specs: passes provisional
+        // (600 shannons) check in select_plain_inputs, but exact fee is higher.
+        let c1_cap = o + MIN_OCCUPIED_CAPACITY + 650;
+        let mut c1 = cell(c1_cap, None);
+        let mut c2 = cell(10_000 * CKB_SHANNONS, None);
+        c1.outpoint = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[11u8; 32]).unwrap()).index(0u32).build();
+        c2.outpoint = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[12u8; 32]).unwrap()).index(0u32).build();
+
+        // Sanity: coarse planner alone stops at 1 input.
+        let only_c1: Vec<&RawCell> = vec![&c1];
+        assert_eq!(select_plain_inputs(&only_c1, &[o]).unwrap().len(), 1);
+        assert!(choose_replenish_plan(&only_c1, &[o], &lock_self, &lock_dest, &dep, 1_000_000).is_err());
+
+        // With c2 available, exact sizing pulls it in and final change >= 61 CKB.
+        let both: Vec<&RawCell> = vec![&c2, &c1];
+        let (chosen, planned) = choose_replenish_plan(
+            &both, &[o], &lock_self, &lock_dest, &dep, 1_000_000,
+        )
+        .unwrap();
+        assert_eq!(chosen.len(), 2);
+        let built = finalize(
+            &chosen, &planned, &lock_self, &lock_dest, false, &dep, 1_000_000,
+        )
+        .unwrap();
+        validate_replenish_ckb(&chosen, &built.final_outputs, &planned, built.fee).unwrap();
+        assert!(built.final_outputs.last().unwrap().capacity >= MIN_OCCUPIED_CAPACITY);
+    }
+
+    #[test]
+    fn parse_ckb_exact_decimal_and_bounds() {
+        assert_eq!(parse_ckb("30062").unwrap(), 30_062 * CKB_SHANNONS);
+        assert_eq!(parse_ckb("0.01").unwrap(), 1_000_000);
+        assert_eq!(parse_ckb("0.00000001").unwrap(), 1);
+        assert_eq!(parse_ckb("99999999.99999999").unwrap(), 9_999_999_999_999_999);
+        assert_eq!(parse_ckb("100000000").unwrap(), 100_000_000 * CKB_SHANNONS);
+        // >8 decimals cannot be represented exactly: refuse instead of rounding.
+        assert!(parse_ckb("0.000000001").is_err());
+        assert!(parse_ckb("30062.123456789").is_err());
+        // Zero / negative / exponent / overflow / multiple dots refused.
+        assert!(parse_ckb("0").is_err());
+        assert!(parse_ckb("0.00000000").is_err());
+        assert!(parse_ckb("-1").is_err());
+        assert!(parse_ckb("1e5").is_err());
+        assert!(parse_ckb("100000000.00000001").is_err());
+        assert!(parse_ckb("1.2.3").is_err());
+        assert!(parse_ckb("").is_err());
+        assert!(parse_ckb("NaN").is_err());
+    }
+
+    #[test]
+    fn spendable_handles_huge_min_confirmations_without_overflow() {
+        let mut c = cell(1000 * CKB_SHANNONS, None);
+        c.block_number = 16;
+        let cells = vec![c.clone()];
+        // In debug builds u64 addition overflow panics; depth must not.
+        assert!(spendable(&cells, 4096, u64::MAX, &HashSet::new()).is_empty());
+        assert_eq!(spendable(&cells, 4096, 4, &HashSet::new()).len(), 1);
+        // tip == u64::MAX edge: block at tip has depth 0, block tip-5 has depth 5.
+        assert!(!is_confirmed(u64::MAX, u64::MAX, u64::MAX));
+        assert!(!is_confirmed(u64::MAX - 5, u64::MAX, 6));
+        assert!(is_confirmed(u64::MAX - 5, u64::MAX, 5));
+        assert!(!is_confirmed(u64::MAX, u64::MAX - 1, 0), "block above tip is not confirmed");
+    }
+
+    #[test]
+    fn pending_entry_kind_and_legacy_default_protect_no_ack_resend() {
+        // Legacy JSON without `kind` deserializes to None (must require ack).
+        let legacy: PendingEntry = serde_json::from_str(
+            r#"{"tag":"old","tx_hash":"0xabc","updated_at_unix":1}"#,
+        ).unwrap();
+        assert_eq!(legacy.kind, None);
+
+        let dir = std::env::temp_dir().join(format!("faucet-ops-kind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        with_pending_lock(&dir, "ckt1kind", || {
+            claim_locked(&dir, "ckt1kind", "rep-1", "0xabc", "replenish", &["aa:0".to_string()]).unwrap();
+            claim_locked(&dir, "ckt1kind", "sp-1", "0xdef", "split", &["bb:0".to_string()]).unwrap();
+            let p = load_pending_strict(&dir, "ckt1kind").unwrap();
+            assert_eq!(p["aa:0"].kind.as_deref(), Some("replenish"));
+            assert_eq!(p["bb:0"].kind.as_deref(), Some("split"));
+            Ok(())
+        }).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn choose_replenish_plan_destination_shortfall_does_not_pull_inputs() {
+        let lock_self = Script::new_builder()
+            .code_hash(SIGHASH_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![1u8; 20]).pack())
+            .build();
+        // Large-args custom destination lock needs MORE than 61 CKB occupied.
+        let lock_dest = Script::new_builder()
+            .code_hash(SIGHASH_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![2u8; 300]).pack())
+            .build();
+        let dep = pudge::sighash_cell_dep();
+        let pool: Vec<RawCell> = (0..5)
+            .map(|i| {
+                let mut c = cell(100_000 * CKB_SHANNONS, None);
+                c.outpoint = OutPoint::new_builder()
+                    .tx_hash(Byte32::from_slice(&[20u8; 32]).unwrap()).index(i as u32).build();
+                c
+            })
+            .collect();
+        let refs: Vec<&RawCell> = pool.iter().collect();
+        // Compute exact fee of the initial 1-input prefix and set max_fee to
+        // THAT exact value: any wrongly pulled extra input would push fee
+        // above max_fee ("超过上限"), so getting "输出 1 ... 低于实际占用"
+        // proves it failed immediately on destination WITHOUT looping.
+        let init_planned = plan_replenish_ckb(pool[0].capacity, &[MIN_OCCUPIED_CAPACITY]).unwrap();
+        // Compute exact 1-input fee via assemble + witness sizing (skips the
+        // occupied-capacity gate that fails on purpose for big-args dest_lock).
+        let draft = assemble(
+            &pool[..1], &init_planned, &lock_self, &lock_dest, false, &dep, PROVISIONAL_FEE_SHANNONS,
+        ).unwrap();
+        let w0 = WitnessArgs::new_builder().lock(Some(Bytes::from(vec![0u8; 65]).pack())).build();
+        let sized = draft.as_advanced_builder().set_witnesses(vec![w0.as_bytes().pack()]).build();
+        let init_fee = pudge::fee_for_weight(pudge::tx_weight(sized.data().as_bytes().len(), CYCLE_BUDGET))
+            + FEE_MARGIN_SHANNONS;
+        let err = choose_replenish_plan(
+            &refs, &[MIN_OCCUPIED_CAPACITY], &lock_self, &lock_dest, &dep, init_fee,
+        ).unwrap_err();
+        assert!(err.starts_with("输出 1 ") && err.contains("低于实际占用"), "expected immediate destination occupied error without pulling inputs, got: {err}");
+
+        // Direct flag assertions (independent of cycle-budget fee plateaus):
+        // destination shortfall must flag change_below_occupied = false; a
+        // change shortfall on standard locks must flag true.
+        let dest_short = finalize_detail(
+            &pool[..1], &init_planned, &lock_self, &lock_dest, false, &dep, 1_000_000,
+        ).err().expect("dest shortfall err");
+        assert!(!dest_short.change_below_occupied, "dest shortfall must not trigger input top-up");
+
+        let manual_plan = vec![
+            PlannedOutput { capacity: 99_960 * CKB_SHANNONS, token_base: None, destination: false },
+            PlannedOutput { capacity: 0, token_base: None, destination: false },
+        ];
+        let big_in = vec![cell(100_000 * CKB_SHANNONS, None)];
+        let chg_short = finalize_detail(
+            &big_in, &manual_plan, &lock_self, &lock_self, false, &dep, 1_000_000,
+        ).err().expect("change shortfall err");
+        assert!(chg_short.change_below_occupied, "change shortfall must flag change_below_occupied = true");
+    }
+
+    #[test]
+    fn no_ack_helper_rejects_split_claim_even_if_evidence_kind_replenish() {
+        let dir = std::env::temp_dir().join(format!("faucet-ops-noack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Ledger claimed by a REAL "split" command; if local evidence JSON
+        // `kind` were tampered from "split" to "replenish", cmd_resend's
+        // evidence fast-path sees "replenish" and calls this helper.
+        let ids = vec!["cc:0".to_string(), "cc:1".to_string()];
+        claim_pending(&dir, "ckt1hot", "split-tag", "0xabc", &ids).unwrap(); // helper records kind="split"
+        assert!(assert_claimed(&dir, "ckt1hot", "split-tag", "0xabc", &ids).is_ok());
+        let err = assert_no_ack_replay_allowed(&dir, "ckt1hot", "split-tag", "0xabc", &ids).unwrap_err();
+        assert!(err.contains("拒绝免 --sender-paused-ack 重播"));
+        // With ack present, normal assert_claimed_locked still passes.
+        assert!(assert_claimed_locked(&dir, "ckt1hot", "split-tag", "0xabc", &ids).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn decode_and_clear_committed_claims_bind_tx_and_inputs() {
+        use ckb_types::core::{Capacity, TransactionBuilder};
+        let op = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[0xabu8; 32]).unwrap()).index(3u32).build();
+        let lock = Script::new_builder()
+            .code_hash(SIGHASH_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![0x33u8; 20]).pack())
+            .build();
+        let tx_view = TransactionBuilder::default()
+            .input(CellInput::new_builder().previous_output(op.clone()).build())
+            .output(
+                CellOutput::new_builder()
+                    .lock(lock)
+                    .capacity(Capacity::shannons(61 * CKB_SHANNONS).pack())
+                    .build(),
+            )
+            .output_data(Bytes::new().pack())
+            .build();
+        // ev.tx_hash is raw-tx hash; ev.tx_hex is full molecule transaction.
+        let tx_hash = format!("0x{}", hex_encode(tx_view.hash().as_slice()));
+        let tx_hex = format!("0x{}", hex_encode(&tx_view.data().as_bytes()));
+        let expected_id = outpoint_id(&op);
+
+        let dir = std::env::temp_dir().join(format!("faucet-ops-statusclr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let wkey = "ckt1clr";
+        claim_locked(&dir, wkey, "tagA", &tx_hash, "replenish", std::slice::from_ref(&expected_id)).unwrap();
+
+        let mut ev = TxEvidence {
+            tag: "tagA".into(), kind: "replenish".into(), asset: "ckb".into(), network: "ckb_testnet".into(),
+            rpc: "http://127.0.0.1:1".into(), wallet_address: wkey.into(), destination_address: None,
+            inputs: vec![], outputs: vec![], fee_shannons: 0, tx_hash: tx_hash.clone(), tx_hex,
+            created_at_unix: 0, sent: true, sent_at_unix: Some(0), last_status: None,
+        };
+        let (_tx, ids) = decode_evidence_tx(&ev).unwrap();
+        assert_eq!(ids, vec![expected_id.clone()]);
+
+        // Conflicting ledger entry for SAME tag (different input/tx_hash):
+        // clear_committed_claims must refuse and clear NOTHING.
+        with_pending_lock(&dir, wkey, || {
+            let mut p = load_pending_strict(&dir, wkey)?;
+            p.insert("dd:9".to_string(), PendingEntry {
+                tag: "tagA".into(), tx_hash: "0xdeadbeef".into(),
+                updated_at_unix: 0, kind: Some("replenish".into()),
+            });
+            save_pending(&dir, wkey, &p)
+        }).unwrap();
+        assert!(clear_committed_claims(&dir, wkey, "tagA", &tx_hash, &ids).is_err());
+        assert_eq!(pending_count(&dir, wkey), 2, "nothing cleared on mismatch");
+
+        // Tampered ev.tx_hash pointing at another hash fails identity check:
+        ev.tx_hash = format!("0x{}", "11".repeat(32));
+        assert!(decode_evidence_tx(&ev).is_err());
+
+        // Clean up bogus entry, then real Committed cleanup clears exact entry.
+        clear_pending_tag(&dir, wkey, "tagA").unwrap();
+        claim_locked(&dir, wkey, "tagA", &tx_hash, "replenish", &[expected_id]).unwrap();
+        clear_committed_claims(&dir, wkey, "tagA", &tx_hash, &ids).unwrap();
+        assert_eq!(pending_count(&dir, wkey), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replenish_cli_arg_rules() {
+        let base = [
+            "faucet-ops", "replenish",
+            "--secrets", "/tmp/src.json",
+            "--to", "ckt1example",
+            "--tag", "rep-1",
+        ];
+        let ok1: Vec<&str> = base.iter().copied().chain(["--outputs", "30062,30062"]).collect();
+        assert!(Cli::try_parse_from(ok1).is_ok());
+
+        let ok2: Vec<&str> = base.iter().copied().chain(["--count", "4", "--amount", "30062"]).collect();
+        assert!(Cli::try_parse_from(ok2).is_ok());
+
+        // Missing denomination spec.
+        assert!(Cli::try_parse_from(base).is_err());
+        // Mixing --outputs with --count/--amount is refused.
+        let mix: Vec<&str> = base.iter().copied().chain(["--outputs", "30062", "--count", "2", "--amount", "30062"]).collect();
+        assert!(Cli::try_parse_from(mix).is_err());
+        // --count requires --amount and vice versa.
+        let c_only: Vec<&str> = base.iter().copied().chain(["--count", "4"]).collect();
+        assert!(Cli::try_parse_from(c_only).is_err());
+        let a_only: Vec<&str> = base.iter().copied().chain(["--amount", "30062"]).collect();
+        assert!(Cli::try_parse_from(a_only).is_err());
     }
 
     fn ledger_key_test_lock(short: &str) -> Script {
