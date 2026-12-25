@@ -989,3 +989,389 @@ async fn definite_rejection_and_input_conflict_are_terminal() {
         std::fs::remove_file(&db).ok();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Fault isolation and bounded concurrent reconciliation
+// ---------------------------------------------------------------------------
+
+struct CkbFailingEngine {
+    inner: MockEngine,
+    fail_ckb: AtomicBool,
+}
+
+impl faucet::engine::TxEngine for CkbFailingEngine {
+    fn supports(&self, asset: faucet::Asset) -> bool {
+        faucet::engine::TxEngine::supports(&self.inner, asset)
+    }
+
+    fn build_tx<'a>(
+        &'a self,
+        state: &'a FaucetState,
+        claims: &'a [faucet::ClaimRow],
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<faucet::engine::BuiltTx>, faucet::engine::EngineError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        if self.fail_ckb.load(Ordering::SeqCst)
+            && claims.first().map(|c| c.asset.as_str()) == Some("ckb")
+        {
+            Box::pin(async {
+                Err(faucet::engine::EngineError::Message(
+                    "injected CKB build failure".into(),
+                ))
+            })
+        } else {
+            faucet::engine::TxEngine::build_tx(&self.inner, state, claims)
+        }
+    }
+}
+
+#[tokio::test]
+async fn ckb_build_error_does_not_block_cwbtc_batch_in_same_tick() {
+    let db = temp_db("asset-isolation");
+    let state = test_state(&db).await;
+    seed_mock_inputs(&state, "asset-isolation", 4, 4).await.unwrap();
+    let app = build_app(state.clone());
+
+    let (s1, b1) = post_claim(
+        &app,
+        ip(11),
+        ckb_req("iso-ckb", &LockScript::short_address(&[0x61; 20]), 10_000),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    let (s2, b2) = post_claim(
+        &app,
+        ip(12),
+        cwbtc_req("iso-cwbtc", &LockScript::short_address(&[0x62; 20])),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+
+    let engine = Arc::new(CkbFailingEngine {
+        inner: MockEngine::new(),
+        fail_ckb: AtomicBool::new(true),
+    });
+    let sender = Sender::new(
+        state.clone(),
+        Arc::new(LocalNode::new(Duration::ZERO)),
+        engine.clone(),
+        SenderConfig {
+            max_recipients: 100,
+            poll_interval: Duration::from_millis(50),
+            confirm_after: Duration::ZERO,
+            replay_base: Duration::from_secs(2),
+            replay_max: Duration::from_secs(10),
+        },
+    );
+
+    // Tick 1: CKB build fails, cWBTC must still build and broadcast in the same tick.
+    let r1 = sender.tick().await.unwrap();
+    assert_eq!(r1.batches_created, 1, "cWBTC batch built despite CKB failure");
+    let ckb_id = b1["id"].as_i64().unwrap();
+    let cwbtc_id = b2["id"].as_i64().unwrap();
+    let (_, ckb_body) = get_claim(&app, ckb_id).await;
+    let (_, cwbtc_body) = get_claim(&app, cwbtc_id).await;
+    assert_eq!(ckb_body["status"], "queued", "failed CKB stays queued, not failed");
+    assert_eq!(cwbtc_body["status"], "broadcast", "cWBTC was batched and broadcast");
+
+    // Tick 2: once CKB recovers it is also batched and broadcast.
+    engine.fail_ckb.store(false, Ordering::SeqCst);
+    let r2 = sender.tick().await.unwrap();
+    assert_eq!(r2.batches_created, 1, "recovered CKB batches on next tick");
+    let (_, ckb_body2) = get_claim(&app, ckb_id).await;
+    assert_eq!(ckb_body2["status"], "broadcast");
+
+    drop(sender);
+    state.pool.close().await;
+    std::fs::remove_file(&db).ok();
+    for suffix in ["-wal", "-shm"] {
+        std::fs::remove_file(format!("{db}{suffix}")).ok();
+    }
+}
+
+struct SlowStatusNode {
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_seen: std::sync::atomic::AtomicUsize,
+}
+
+impl MockNode for SlowStatusNode {
+    fn send_transaction(&self, _tx_hash: &str, _tx_hex: &[u8]) -> RpcOutcome {
+        RpcOutcome::Accepted
+    }
+
+    fn tx_status(&self, _tx_hash: &str) -> RpcOutcome {
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_seen.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(60));
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        RpcOutcome::Accepted
+    }
+}
+
+#[tokio::test]
+async fn reconcile_status_lookups_run_concurrently_with_bound() {
+    let db = temp_db("reconcile-concurrency");
+    let state = test_state(&db).await;
+    // 10 in-flight broadcast batches for reconcile to check by hash.
+    for i in 0..10u8 {
+        sqlx::query(
+            "INSERT INTO batches (asset, tx_hash, tx_hex, status, created_at) \
+             VALUES ('ckb', ?, x'00', 'broadcast', 1)",
+        )
+        .bind(format!("0x{}", format!("{:02}", i).repeat(32)))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    let node = Arc::new(SlowStatusNode {
+        in_flight: std::sync::atomic::AtomicUsize::new(0),
+        max_seen: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let sender = Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(MockEngine::new()),
+        SenderConfig {
+            max_recipients: 100,
+            poll_interval: Duration::from_millis(50),
+            confirm_after: Duration::ZERO,
+            replay_base: Duration::from_secs(2),
+            replay_max: Duration::from_secs(10),
+        },
+    );
+
+    let r = sender.tick().await.unwrap();
+    assert_eq!(r.batches_created, 0, "no queued claims to build");
+    let max_seen = node.max_seen.load(Ordering::SeqCst);
+    assert!(
+        (2..=5).contains(&max_seen),
+        "status lookups should run concurrently but bounded at 5, observed max_in_flight={max_seen}"
+    );
+
+    drop(sender);
+    state.pool.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::remove_file(format!("{db}{suffix}")).ok();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Concurrent transition guards and non-overlapping run loop
+// ---------------------------------------------------------------------------
+
+struct StaleRejectNode {
+    calls: std::sync::atomic::AtomicUsize,
+    started_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl MockNode for StaleRejectNode {
+    fn send_transaction(&self, _tx_hash: &str, _tx_hex: &[u8]) -> RpcOutcome {
+        RpcOutcome::Accepted
+    }
+
+    fn tx_status(&self, _tx_hash: &str) -> RpcOutcome {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // Tick B's initial status lookup (started first, answered late):
+            // signal leader that B is blocked, then wait until A confirmed.
+            if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            self.release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("timed out waiting for test to release stale rejection");
+            return RpcOutcome::Rejected("stale backend pool rejection".into());
+        }
+        if n == 1 {
+            // Tick A's status lookup (runs while B is blocked): confirms.
+            return RpcOutcome::Confirmed;
+        }
+        // B's classify_rejection hash re-check: definitively not found.
+        RpcOutcome::NotFound("stale node view has no such tx".into())
+    }
+}
+
+#[tokio::test]
+async fn stale_rejection_after_confirm_cannot_mark_confirmed_batch_rejected() {
+    let db = temp_db("rejection-race");
+    let state = test_state(&db).await;
+    let app = build_app(state.clone());
+
+    // Seed one claim then put it into a broadcast batch directly so it is in-flight.
+    let (s, body) = post_claim(
+        &app,
+        ip(21),
+        ckb_req("race-claim", &LockScript::short_address(&[0x71; 20]), 10_000),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let claim_id = body["id"].as_i64().unwrap();
+
+    let batch_id: i64 = sqlx::query(
+        "INSERT INTO batches (asset, tx_hash, tx_hex, status, created_at, broadcast_at) \
+         VALUES ('ckb', ?, x'00', 'broadcast', 1, 1)",
+    )
+    .bind(format!("0x{}", "ab".repeat(32)))
+    .execute(&state.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    sqlx::query("UPDATE claims SET status = 'broadcast', batch_id = ? WHERE id = ?")
+        .bind(batch_id)
+        .bind(claim_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let node = Arc::new(StaleRejectNode {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        started_tx: std::sync::Mutex::new(Some(started_tx)),
+        release_rx: std::sync::Mutex::new(release_rx),
+    });
+    let cfg = || SenderConfig {
+        max_recipients: 100,
+        poll_interval: Duration::from_millis(50),
+        confirm_after: Duration::ZERO,
+        replay_base: Duration::from_secs(2),
+        replay_max: Duration::from_secs(10),
+    };
+    let sender_a = Arc::new(Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(MockEngine::new()),
+        cfg(),
+    ));
+    let sender_b = Arc::new(Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(MockEngine::new()),
+        cfg(),
+    ));
+
+    // B starts first and blocks inside its first tx_status (holds stale view).
+    let b_task = tokio::spawn({
+        let b = sender_b.clone();
+        async move { b.tick().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("B status lookup did not start within 5s")
+        .expect("started channel dropped");
+
+    // A runs and confirms the batch while B is still holding its stale result.
+    let ra = sender_a.tick().await.unwrap();
+    assert_eq!(ra.batches_confirmed, 1, "A confirmed the batch");
+
+    // Now release B to deliver its stale Rejected -> recheck NotFound sequence.
+    release_tx.send(()).unwrap();
+    let rb = tokio::time::timeout(Duration::from_secs(5), b_task)
+        .await
+        .expect("B tick timed out")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rb.batches_rejected, 0, "stale rejection must not count as a newly rejected batch");
+
+    let (b_status, rejected_at): (String, Option<i64>) =
+        sqlx::query_as("SELECT status, rejected_at FROM batches WHERE id = ?")
+            .bind(batch_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(b_status, "confirmed");
+    assert!(rejected_at.is_none(), "confirmed batch must never gain rejected_at from stale tick");
+
+    // Public API status stays self-consistent (confirmed / confirmed, no rejection_reason).
+    let (code, claim_body) = get_claim(&app, claim_id).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(claim_body["status"], "confirmed");
+    assert_eq!(claim_body["batch_status"], "confirmed");
+    assert!(claim_body["rejection_reason"].is_null());
+
+    drop((sender_a, sender_b, app));
+    state.pool.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::remove_file(format!("{db}{suffix}")).ok();
+    }
+}
+
+struct OverlapProbeNode {
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_in_flight: std::sync::atomic::AtomicUsize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl MockNode for OverlapProbeNode {
+    fn send_transaction(&self, _tx_hash: &str, _tx_hex: &[u8]) -> RpcOutcome {
+        RpcOutcome::Accepted
+    }
+
+    fn tx_status(&self, _tx_hash: &str) -> RpcOutcome {
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(60));
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        RpcOutcome::Accepted
+    }
+}
+
+#[tokio::test]
+async fn run_loop_never_overlaps_slow_ticks() {
+    let db = temp_db("no-overlap-run");
+    let state = test_state(&db).await;
+    sqlx::query(
+        "INSERT INTO batches (asset, tx_hash, tx_hex, status, created_at) \
+         VALUES ('ckb', ?, x'00', 'broadcast', 1)",
+    )
+    .bind(format!("0x{}", "cd".repeat(32)))
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let node = Arc::new(OverlapProbeNode {
+        in_flight: std::sync::atomic::AtomicUsize::new(0),
+        max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let sender = Arc::new(Sender::new(
+        state.clone(),
+        node.clone(),
+        Arc::new(MockEngine::new()),
+        SenderConfig {
+            max_recipients: 100,
+            // Poll much faster than the 60ms status lookup so any overlap bug
+            // (or timeout-cancelled tick overlapping) would fire immediately.
+            poll_interval: Duration::from_millis(5),
+            confirm_after: Duration::ZERO,
+            replay_base: Duration::from_secs(2),
+            replay_max: Duration::from_secs(10),
+        },
+    ));
+
+    let handle = tokio::spawn(sender.run());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    handle.abort();
+    let _ = handle.await;
+
+    assert!(node.calls.load(Ordering::SeqCst) >= 3, "loop ran multiple ticks");
+    assert_eq!(
+        node.max_in_flight.load(Ordering::SeqCst),
+        1,
+        "sender run loop must never overlap ticks even when poll interval < RPC latency"
+    );
+
+    state.pool.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::remove_file(format!("{db}{suffix}")).ok();
+    }
+}

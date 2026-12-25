@@ -60,9 +60,10 @@ use secp256k1::SecretKey;
 
 use crate::engine::{BuiltTx, EngineError, OccupiedInput, TxEngine};
 use crate::pudge::{
-    estimate_cycles, fee_for_weight, hex_encode, load_secrets, lock_to_address, occupied_outpoints,
-    outpoint_id, tx_weight, verify_network, PudgeConfig, PudgeEngine,
-    PudgeError, CKB_SHANNONS, FEE_MARGIN_SHANNONS, MIN_OCCUPIED_CAPACITY,
+    estimate_cycles, fee_for_weight, hex_encode, load_secrets, lock_to_address,
+    new_indexer_client, new_rpc_client, occupied_outpoints, outpoint_id, tx_weight, verify_network,
+    PudgeConfig, PudgeEngine, PudgeError, CKB_SHANNONS, FEE_MARGIN_SHANNONS,
+    MAX_CONSECUTIVE_LIVENESS_RPC_ERRORS, MIN_OCCUPIED_CAPACITY, RPC_TIMEOUT,
 };
 use crate::{Asset, ClaimRow, FaucetState, CWBTC_CLAIM_BASE};
 
@@ -557,6 +558,8 @@ pub fn build_signed_cwbtc_tx(
 struct PudgeCwbtcInner {
     rpc: String,
     indexer: String,
+    client: CkbRpcClient,
+    indexer_client: IndexerRpcClient,
     key: SecretKey,
     lock: Script,
     max_fee_shannons: u64,
@@ -565,11 +568,15 @@ struct PudgeCwbtcInner {
 
 impl PudgeCwbtcInner {
     fn connect(cfg: &PudgeConfig, secrets_path: &Path) -> Result<Self, PudgeError> {
-        verify_network(&CkbRpcClient::new(cfg.rpc.as_str()))?;
+        let client = new_rpc_client(&cfg.rpc, RPC_TIMEOUT)?;
+        verify_network(&client)?;
+        let indexer_client = new_indexer_client(&cfg.indexer, RPC_TIMEOUT)?;
         let secrets = load_secrets(secrets_path)?;
         Ok(Self {
             rpc: cfg.rpc.clone(),
             indexer: cfg.indexer.clone(),
+            client,
+            indexer_client,
             key: secrets.key,
             lock: secrets.lock,
             max_fee_shannons: cfg.max_fee_shannons,
@@ -584,7 +591,7 @@ impl PudgeCwbtcInner {
         &self,
         occupied: &HashSet<String>,
     ) -> Result<(Vec<LiveCell>, Vec<LiveCell>), PudgeError> {
-        let indexer = IndexerRpcClient::new(self.indexer.as_str());
+        let indexer = &self.indexer_client;
         let tip = indexer
             .get_indexer_tip()
             .map_err(|e| PudgeError::NodeUnavailable(format!("get_indexer_tip failed: {e}")))?
@@ -657,24 +664,49 @@ impl PudgeCwbtcInner {
             return Ok((Vec::new(), Vec::new()));
         }
         // Node-side liveness + lock/data verification before the SDK builder
-        // may touch any candidate.
-        let client = CkbRpcClient::new(self.rpc.as_str());
+        // may touch any candidate. Transport/RPC failures abort early after a
+        // few consecutive errors instead of timing out once per candidate.
         let mut verified_tokens = Vec::new();
-        for c in &token_cells {
-            if verify_candidate(&client, &self.lock, c, true) {
-                verified_tokens.push(c.clone());
-            }
-        }
         let mut verified_plain = Vec::new();
-        for c in &plain_cells {
-            if verify_candidate(&client, &self.lock, c, false) {
-                verified_plain.push(c.clone());
+        let mut consecutive_rpc_errors = 0u32;
+        let mut total_rpc_errors = 0u32;
+        for (is_token, list) in [(true, token_cells.as_slice()), (false, plain_cells.as_slice())] {
+            for c in list {
+                match verify_candidate(&self.client, &self.lock, c, is_token) {
+                    Ok(valid) => {
+                        // Successful get_live_cell RPC round-trip (whether the
+                        // cell is valid or dead) breaks any RPC-error streak.
+                        consecutive_rpc_errors = 0;
+                        if valid {
+                            if is_token {
+                                verified_tokens.push(c.clone());
+                            } else {
+                                verified_plain.push(c.clone());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        consecutive_rpc_errors += 1;
+                        total_rpc_errors += 1;
+                        if consecutive_rpc_errors >= MAX_CONSECUTIVE_LIVENESS_RPC_ERRORS {
+                            return Err(PudgeError::NodeUnavailable(format!(
+                                "{consecutive_rpc_errors} consecutive get_live_cell RPC failures \
+                                 in cWBTC candidate scan (last: {e}); aborting early"
+                            )));
+                        }
+                    }
+                }
             }
         }
-        if (!token_cells.is_empty() && verified_tokens.is_empty())
-            || (token_cells.len() + plain_cells.len() > 0
-                && verified_tokens.is_empty()
-                && verified_plain.is_empty())
+        // Only surface node-outage when RPC errors actually occurred; when
+        // all candidate token cells are simply spent/dead (stale indexer)
+        // with zero RPC errors, fall through to prefix selection which
+        // returns 0 -> Ok(None) so claims stay queued normally.
+        if total_rpc_errors > 0
+            && ((!token_cells.is_empty() && verified_tokens.is_empty())
+                || (token_cells.len() + plain_cells.len() > 0
+                    && verified_tokens.is_empty()
+                    && verified_plain.is_empty()))
         {
             return Err(PudgeError::NodeUnavailable(
                 "all candidate cWBTC wallet cells failed node liveness verification".into(),
@@ -693,11 +725,10 @@ impl PudgeCwbtcInner {
         if prefix == 0 {
             return Ok(None);
         }
-        let client = CkbRpcClient::new(self.rpc.as_str());
         build_signed_cwbtc_tx(
             &self.lock,
             &self.key,
-            Some(&client),
+            Some(&self.client),
             tokens,
             plain,
             &claims[..prefix],
@@ -760,36 +791,43 @@ pub fn select_cwbtc_prefix(claims: &[ClaimRow], tokens: &[LiveCell], plain: &[Li
     best
 }
 
-fn verify_candidate(client: &CkbRpcClient, lock: &Script, cell: &LiveCell, is_token: bool) -> bool {
-    let status = match client.get_live_cell(
-        json::OutPoint {
-            tx_hash: cell.out_point.tx_hash().unpack(),
-            index: {
-                let idx: u32 = cell.out_point.index().unpack();
-                idx.into()
+fn verify_candidate(
+    client: &CkbRpcClient,
+    lock: &Script,
+    cell: &LiveCell,
+    is_token: bool,
+) -> Result<bool, String> {
+    let status = client
+        .get_live_cell(
+            json::OutPoint {
+                tx_hash: cell.out_point.tx_hash().unpack(),
+                index: {
+                    let idx: u32 = cell.out_point.index().unpack();
+                    idx.into()
+                },
             },
-        },
-        true,
-    ) {
-        Ok(s) if s.status == "live" => s,
-        _ => return false,
-    };
-    let Some(info) = status.cell else { return false };
+            true,
+        )
+        .map_err(|e| format!("get_live_cell failed: {e}"))?;
+    if status.status != "live" {
+        return Ok(false);
+    }
+    let Some(info) = status.cell else { return Ok(false) };
     let output = CellOutput::from(info.output);
     let data = info
         .data
         .map(|d| d.content.into_bytes())
         .unwrap_or_default();
     if output.lock() != *lock || output.capacity() != cell.output.capacity() {
-        return false;
+        return Ok(false);
     }
-    if is_token {
+    Ok(if is_token {
         output.type_().to_opt().as_ref() == Some(&cwbtc_type_script())
             && token_amount(data.as_ref()).is_ok()
             && data.as_ref() == cell.output_data.as_ref()
     } else {
         output.type_().is_none() && data.is_empty()
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -860,7 +898,17 @@ impl PudgeRealEngine {
         ckb_cfg: &PudgeConfig,
         cwbtc_cfg: Option<&PudgeConfig>,
     ) -> Result<Self, PudgeError> {
-        let ckb = PudgeEngine::connect(ckb_cfg)?;
+        Self::connect_with_cell_dep_cache(ckb_cfg, cwbtc_cfg, None)
+    }
+
+    /// Like `connect`, optionally caching the resolved CKB sighash cell dep
+    /// on local disk so warm restarts skip the genesis block download.
+    pub fn connect_with_cell_dep_cache(
+        ckb_cfg: &PudgeConfig,
+        cwbtc_cfg: Option<&PudgeConfig>,
+        cache_path: Option<&Path>,
+    ) -> Result<Self, PudgeError> {
+        let ckb = PudgeEngine::connect_with_cell_dep_cache(ckb_cfg, cache_path)?;
         let cwbtc = match cwbtc_cfg {
             Some(cw_cfg) => {
                 let engine = PudgeCwbtcEngine::connect(cw_cfg, &cw_cfg.secrets_path)?;

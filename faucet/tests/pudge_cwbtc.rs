@@ -44,7 +44,7 @@ use faucet::pudge::{PudgeConfig, PudgeError, PudgeNode, CKB_SHANNONS};
 use faucet::pudge_cwbtc::{
     build_signed_cwbtc_tx, cwbtc_cell_dep, cwbtc_recipient_outputs, cwbtc_type_script,
     pudge_address_of_lock, select_cwbtc_prefix, token_amount, validate_cwbtc_tx,
-    verify_hot_wallet_signature, PudgeRealEngine, RECIPIENT_CAPACITY_SHANNONS,
+    verify_hot_wallet_signature, PudgeCwbtcEngine, PudgeRealEngine, RECIPIENT_CAPACITY_SHANNONS,
 };
 use faucet::routes::router;
 use faucet::sender::{Sender, SenderConfig};
@@ -1135,7 +1135,7 @@ async fn restart_after_send_timeout_replays_persisted_cwbtc_tx() {
         index_lag: None,
     })
     .await;
-    let node = Arc::new(PudgeNode::from_rpc(url.clone()));
+    let node = Arc::new(PudgeNode::from_rpc(url.clone()).unwrap());
 
     let db = temp_db("cwbtc-restart-replay");
     let clock = Arc::new(AtomicI64::new(T0));
@@ -1385,7 +1385,7 @@ async fn lagging_index_never_reuses_in_flight_batch_inputs() {
         index_lag: Some(lag.clone()),
     })
     .await;
-    let node = Arc::new(PudgeNode::from_rpc(url.clone()));
+    let node = Arc::new(PudgeNode::from_rpc(url.clone()).unwrap());
 
     let db = temp_db("cwbtc-lagging-index");
     let clock = Arc::new(AtomicI64::new(T0));
@@ -1537,4 +1537,125 @@ async fn lagging_index_never_reuses_in_flight_batch_inputs() {
     std::fs::remove_file(&db).ok();
     std::fs::remove_dir_all(&dir).ok();
     server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// cWBTC candidate liveness error classification regression tests
+// ---------------------------------------------------------------------------
+
+async fn run_cwbtc_liveness_scenario(interleaved: bool, cell_count: u8) -> (Result<Option<faucet::engine::BuiltTx>, faucet::engine::EngineError>, usize) {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone)]
+    struct CwLivenessStub {
+        calls: Arc<AtomicUsize>,
+        interleaved: bool,
+        cell_count: u8,
+    }
+
+    async fn handler(State(stub): State<CwLivenessStub>, Json(req): Json<Value>) -> axum::response::Response {
+        let method = req["method"].as_str().unwrap_or("");
+        let params = req["params"].as_array().cloned().unwrap_or_default();
+        let id = req["id"].clone();
+        match method {
+            "get_blockchain_info" => Json(json!({"jsonrpc":"2.0","id":id,"result":{
+                "chain": "ckb_testnet", "alerts": [], "difficulty": "0x1", "epoch": "0x1",
+                "is_initial_block_download": false, "median_time": "0x1"
+            }})).into_response(),
+            "get_block_hash" => Json(json!({"jsonrpc":"2.0","id":id,"result": faucet::pudge::PUDGE_GENESIS_HASH})).into_response(),
+            "get_indexer_tip" => Json(json!({"jsonrpc":"2.0","id":id,"result": {
+                "block_hash": format!("0x{}", "11".repeat(32)), "block_number": "0x1000"
+            }})).into_response(),
+            "get_cells" => {
+                let lock_script = params[0]["script"].clone();
+                let type_script = serde_json::to_value(ckb_jsonrpc_types::Script::from(cwbtc_type_script())).unwrap();
+                let data_hex: String = TOKEN_100.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                let objects: Vec<Value> = (0..stub.cell_count)
+                    .map(|i| json!({
+                        "block_number": "0x10",
+                        "out_point": {"index": "0x0", "tx_hash": format!("0x{}", format!("{:02}", i + 1).repeat(32))},
+                        "output": {
+                            "capacity": format!("0x{:x}", 200u64 * CKB_SHANNONS),
+                            "lock": lock_script,
+                            "type": type_script
+                        },
+                        "output_data": format!("0x{data_hex}"),
+                        "tx_index": "0x0"
+                    }))
+                    .collect();
+                Json(json!({"jsonrpc":"2.0","id":id,"result": {"last_cursor": "0x", "objects": objects}})).into_response()
+            }
+            "get_live_cell" => {
+                let n = stub.calls.fetch_add(1, Ordering::SeqCst);
+                if stub.interleaved && n % 2 == 0 {
+                    Json(json!({"jsonrpc":"2.0","id":id,"error": {"code": -32000, "message": "transient RPC error"}})).into_response()
+                } else {
+                    Json(json!({"jsonrpc":"2.0","id":id,"result": {"status": "dead", "cell": null}})).into_response()
+                }
+            }
+            _ => Json(json!({"jsonrpc":"2.0","id":id,"error": {"code": -32601, "message": "unexpected"}})).into_response(),
+        }
+    }
+
+    let stub = CwLivenessStub { calls: Arc::new(AtomicUsize::new(0)), interleaved, cell_count };
+    let calls_ref = stub.calls.clone();
+    let app = Router::new().route("/", post(handler)).with_state(stub);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    let dir = std::env::temp_dir().join(format!("faucet-cw-liveness-{}-{}", std::process::id(), cell_count));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sk = SecretKey::from_slice(&[0x66; 32]).unwrap();
+    let key_path = write_key_file(&dir, "cw.json", &sk);
+    let cfg = PudgeConfig {
+        rpc: format!("http://{addr}"),
+        indexer: format!("http://{addr}"),
+        secrets_path: key_path.clone(),
+        ..Default::default()
+    };
+    let engine = tokio::task::spawn_blocking(move || PudgeCwbtcEngine::connect(&cfg, &key_path))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let db = temp_db("cw-liveness");
+    let state = Arc::new(FaucetState {
+        pool: connect(&db).await.unwrap(),
+        now: Arc::new(|| T0),
+        quotas: QuotaConfig::default(),
+        mode: ServiceMode::PudgeReal,
+        cwbtc_real: true,
+    });
+
+    let res = engine.build_tx(&state, &[cwbtc_claim(1, [0x51; 20])]).await;
+    let calls = calls_ref.load(Ordering::SeqCst);
+
+    handle.abort();
+    state.pool.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::remove_file(format!("{db}{suffix}")).ok();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    (res, calls)
+}
+
+#[tokio::test]
+async fn cwbtc_interleaved_dead_resets_rpc_streak() {
+    let (res, calls) = run_cwbtc_liveness_scenario(true, 7).await;
+    assert_eq!(calls, 7, "must scan all 7 candidates when dead cells break RPC error streaks");
+    let err = res.unwrap_err();
+    assert!(
+        err.to_string().contains("all candidate cWBTC wallet cells failed")
+            && !err.to_string().contains("consecutive get_live_cell"),
+        "expected summary node-unavailable error after full scan, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn cwbtc_all_dead_cells_with_zero_rpc_errors_stay_queued_not_error() {
+    let (res, calls) = run_cwbtc_liveness_scenario(false, 5).await;
+    assert_eq!(calls, 5);
+    let built = res.expect("all-dead cWBTC cells must be normal insufficiency (Ok(None)), not Err");
+    assert!(built.is_none(), "claims remain queued when all token cells are spent");
 }

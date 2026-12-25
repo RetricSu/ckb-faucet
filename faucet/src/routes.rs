@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::json;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 use crate::static_files;
 use crate::{
@@ -44,6 +44,9 @@ struct HistoryQueryRaw {
 
 const HISTORY_DEFAULT_LIMIT: u32 = 20;
 const HISTORY_MAX_LIMIT: u32 = 50;
+/// Claim payloads are tiny (address <=120B, request_id <=128B): cap bodies at
+/// 16 KiB instead of axum's 2 MiB default to reject junk bodies early.
+const MAX_CLAIM_BODY_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy)]
 struct ProxyHops(u8);
@@ -57,7 +60,10 @@ pub fn router_with_proxy_hops(state: Arc<FaucetState>, hops: u8) -> Router {
     // Static claim page (architecture §7 stage 2, same-origin dual tabs):
     // `static_files` owns the `/` HTML/CSS/JS routes; this module keeps the API.
     Router::new()
-        .route("/api/claims", post(submit_claim_handler))
+        .route(
+            "/api/claims",
+            post(submit_claim_handler).layer(DefaultBodyLimit::max(MAX_CLAIM_BODY_BYTES)),
+        )
         .route_layer(Extension(ProxyHops(hops)))
         .route("/api/claims/history", get(list_claim_history_handler))
         .route("/api/claims/{id}", get(get_claim_handler))
@@ -93,10 +99,22 @@ fn sanitize_log_field(input: &str, max_chars: usize) -> String {
 }
 
 fn is_low_noise_path(path: &str) -> bool {
-    matches!(path, "/healthz" | "/app.css" | "/app.js" | "/favicon.ico") || path.starts_with("/assets/")
+    matches!(
+        path,
+        "/healthz"
+            | "/app.css"
+            | "/app.js"
+            | "/favicon.ico"
+            | "/api/claims/history"
+            | "/api/stats"
+    ) || path.starts_with("/assets/")
+        || path.starts_with("/api/claims/")
 }
 
-async fn log_http_request(hops: u8, req: Request, next: Next) -> Response {
+/// Access logging + baseline security headers + explicit no-store on dynamic
+/// endpoints. Also applied to `/api/stats` by `monitor_api::attach` (public so
+/// the binary's optional monitor module shares the exact same policy).
+pub async fn log_http_request(hops: u8, req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
     let path = sanitize_log_field(&raw_path, 256);
@@ -107,7 +125,20 @@ async fn log_http_request(hops: u8, req: Request, next: Next) -> Response {
     let resolved_ip = peer_ip.and_then(|peer| client_ip(peer, req.headers(), hops));
     let start = Instant::now();
 
-    let resp = next.run(req).await;
+    let mut resp = next.run(req).await;
+
+    {
+        let headers = resp.headers_mut();
+        headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+        headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+        headers.insert(
+            "referrer-policy",
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        );
+        if raw_path.starts_with("/api/") || raw_path == "/healthz" {
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
+    }
 
     let status = resp.status().as_u16();
     let latency_ms = start.elapsed().as_millis() as u64;
@@ -128,8 +159,11 @@ async fn log_http_request(hops: u8, req: Request, next: Next) -> Response {
             client_ip = %client_str,
             "http request"
         );
-    } else if status >= 400 {
-        warn!(
+    } else if status >= 400 && !is_low_noise_path(&raw_path) {
+        // One bounded INFO line per non-low-noise 4xx (no WARN storm on
+        // validation failures, quota 429s or internet 404 scans). Detailed
+        // rejection reasons live in handler debug! logs.
+        info!(
             method = %method,
             path = %path,
             status,
@@ -187,7 +221,15 @@ fn error_response(err: &SubmitError) -> Response {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
     };
-    let body = json!({ "error": code, "detail": err.to_string() });
+    let body = json!({
+        "error": code,
+        "detail": match err {
+            // Never echo raw sqlx error strings (lock/constraint/pool internals)
+            // to unauthenticated callers; they are already in server error! logs.
+            SubmitError::Internal(_) => "internal error".to_string(),
+            _ => sanitize_log_field(&err.to_string(), 256),
+        },
+    });
     (status, Json(body)).into_response()
 }
 
@@ -223,7 +265,7 @@ async fn submit_claim_handler(
     Json(body): Json<ClaimRequest>,
 ) -> Response {
     let Some(ip) = client_ip(peer.ip(), &headers, hops) else {
-        warn!(
+        debug!(
             peer_ip = %peer.ip().to_canonical(),
             proxy_hops = hops,
             "claim rejected: missing or invalid X-Forwarded-For"
@@ -241,7 +283,7 @@ async fn submit_claim_handler(
     ) {
         Ok(c) => c,
         Err(e) => {
-            warn!(
+            debug!(
                 client_ip = %ip,
                 asset = %sanitize_log_field(&body.asset, 32),
                 address = %sanitize_log_field(&body.address, 128),
@@ -274,7 +316,7 @@ async fn submit_claim_handler(
         }
         Err(e) => {
             if !matches!(e, SubmitError::Internal(_)) {
-                warn!(
+                debug!(
                     client_ip = %ip,
                     asset = %sanitize_log_field(&body.asset, 32),
                     address = %sanitize_log_field(&body.address, 128),
@@ -646,7 +688,7 @@ mod tests {
             let resp = app.clone().oneshot(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
 
-            // 3. 404 request logs at WARN.
+            // 3. 404 request logs once at INFO (not WARN).
             let resp = app
                 .oneshot(
                     Request::builder()
@@ -677,11 +719,12 @@ mod tests {
             "missing expected INFO access log fields: {output}"
         );
         assert!(
-            output.contains("WARN")
+            output.contains("INFO")
                 && output.contains("path=/does-not-exist")
                 && output.contains("status=404"),
-            "missing expected WARN 404 log: {output}"
+            "missing expected INFO 404 access log: {output}"
         );
+        assert!(!output.contains("WARN"), "no 4xx WARN logs expected: {output}");
     }
 
     #[test]
@@ -691,6 +734,235 @@ mod tests {
             r"ok\nFAKE INFO line\r\u{1b}[31m"
         );
         assert_eq!(sanitize_log_field("abcdefghij", 5), "abcde...");
+    }
+
+    fn temp_db_path(tag: &str) -> String {
+        std::env::temp_dir()
+            .join(format!(
+                "faucet-routes-{tag}-{}-{}.db",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn cleanup_db_files(db: &str) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db}{suffix}"));
+        }
+    }
+
+    async fn test_file_state(tag: &str, quotas: crate::QuotaConfig) -> (Arc<FaucetState>, String) {
+        let db = temp_db_path(tag);
+        let pool = crate::connect(&db).await.unwrap();
+        let state = Arc::new(FaucetState {
+            pool,
+            now: Arc::new(|| 1_800_000_000),
+            quotas,
+            mode: crate::ServiceMode::PudgeReal,
+            cwbtc_real: true,
+        });
+        (state, db)
+    }
+
+    async fn post_claim_from(app: &Router, peer: IpAddr, body: serde_json::Value) -> axum::response::Response {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/claims")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(SocketAddr::new(peer, 12345)))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    fn ckb_body(addr: &str, req_id: &str) -> serde_json::Value {
+        json!({"asset": "ckb", "address": addr, "amount": 10_000, "request_id": req_id})
+    }
+
+    #[test]
+    fn quota_ip_key_canonicalizes_ipv4_and_groups_ipv6_slash64() {
+        assert_eq!(crate::quota_ip_key("203.0.113.9".parse().unwrap()), "203.0.113.9");
+        assert_eq!(
+            crate::quota_ip_key("::ffff:203.0.113.9".parse().unwrap()),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            crate::quota_ip_key("2001:db8:abcd:1234:dead:beef:1:2".parse().unwrap()),
+            "2001:db8:abcd:1234::"
+        );
+        assert_ne!(
+            crate::quota_ip_key("2001:db8:abcd:1234::1".parse().unwrap()),
+            crate::quota_ip_key("2001:db8:abcd:1235::1".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_slash64_shares_ip_quota_in_http_handler() {
+        let quotas = crate::QuotaConfig {
+            ckb_ip_24h: 10_000,
+            ..crate::QuotaConfig::default()
+        };
+        let (state, db) = test_file_state("ipv6-quota", quotas).await;
+        let app = router(state.clone());
+        let a = crate::address::LockScript::short_address(&[0x31; 20]);
+        let b = crate::address::LockScript::short_address(&[0x32; 20]);
+
+        let r1 = post_claim_from(&app, "2001:db8:1111:2222::1".parse().unwrap(), ckb_body(&a, "v6-1")).await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        // Same /64, different interface ID and different recipient address -> still IP-limited.
+        let r2 = post_claim_from(&app, "2001:db8:1111:2222::9999".parse().unwrap(), ckb_body(&b, "v6-2")).await;
+        assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
+        // Different /64 -> independent IP bucket.
+        let r3 = post_claim_from(&app, "2001:db8:1111:3333::1".parse().unwrap(), ckb_body(&b, "v6-3")).await;
+        assert_eq!(r3.status(), StatusCode::OK);
+
+        let stored: Vec<String> = sqlx::query_scalar("SELECT source_ip FROM claims ORDER BY id")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, vec!["2001:db8:1111:2222::", "2001:db8:1111:3333::"]);
+        cleanup_db_files(&db);
+    }
+
+    #[tokio::test]
+    async fn security_cache_headers_body_limit_and_error_detail_hardening() {
+        let (state, db) = test_file_state("headers-limits", crate::QuotaConfig::default()).await;
+        let app = router(state.clone());
+
+        let home = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(home.status(), StatusCode::OK);
+        assert_eq!(home.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(home.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(home.headers()["x-frame-options"], "DENY");
+        assert_eq!(home.headers()["referrer-policy"], "strict-origin-when-cross-origin");
+
+        for (path, expected_cc) in [
+            ("/api/config", "no-store"),
+            ("/api/claims/history", "no-store"),
+            ("/api/claims/1", "no-store"),
+            ("/healthz", "no-store"),
+            ("/app.css", "no-cache"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], expected_cc, "path {path}");
+            assert_eq!(resp.headers()["x-content-type-options"], "nosniff", "path {path}");
+        }
+
+        // Oversized request_id (>128 chars, still well under 16 KiB body cap):
+        // 400 detail must be bounded, not an echo of the full 5,000-char input.
+        let addr = crate::address::LockScript::short_address(&[0x41; 20]);
+        let long_resp = post_claim_from(
+            &app,
+            "203.0.113.10".parse().unwrap(),
+            ckb_body(&addr, &"r".repeat(5_000)),
+        )
+        .await;
+        assert_eq!(long_resp.status(), StatusCode::BAD_REQUEST);
+        let long_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(long_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let detail = long_json["detail"].as_str().unwrap();
+        assert!(detail.len() <= 260, "detail not bounded: {} chars", detail.len());
+
+        // >16 KiB JSON body rejected before JSON handler runs (413).
+        let huge = serde_json::json!({
+            "asset": "ckb", "address": addr, "amount": 10_000, "request_id": "x".repeat(32_000)
+        });
+        let too_big = post_claim_from(&app, "203.0.113.11".parse().unwrap(), huge).await;
+        assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Internal DB/pool failure: generic public detail, no sqlx internals.
+        state.pool.close().await;
+        let internal = post_claim_from(
+            &app,
+            "203.0.113.12".parse().unwrap(),
+            ckb_body(&addr, "internal-test"),
+        )
+        .await;
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let internal_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(internal.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(internal_json["error"], "internal_error");
+        assert_eq!(internal_json["detail"], "internal error");
+
+        cleanup_db_files(&db);
+    }
+
+    #[tokio::test]
+    async fn client_errors_log_once_at_info_and_poll_paths_are_low_noise() {
+        use tracing::instrument::WithSubscriber;
+
+        let buf = SharedBuf::default();
+        let subscriber = log_dispatch("faucet=info", buf.clone());
+        let quotas = crate::QuotaConfig {
+            ckb_ip_24h: 10_000,
+            ..crate::QuotaConfig::default()
+        };
+        let (state, db) = test_file_state("log-policy", quotas).await;
+        let app = router(state);
+        let ip: IpAddr = "203.0.113.50".parse().unwrap();
+        let addr_a = crate::address::LockScript::short_address(&[0x51; 20]);
+        let addr_b = crate::address::LockScript::short_address(&[0x52; 20]);
+
+        async {
+            // Low-noise read paths: logged at debug only -> absent at info.
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri("/api/claims/history").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri("/api/claims/1").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+            // 400 validation failure, 200 accepted claim, 429 quota rejection.
+            assert_eq!(
+                post_claim_from(&app, ip, ckb_body("ckt1bad", "bad-1")).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                post_claim_from(&app, ip, ckb_body(&addr_a, "ok-1")).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_claim_from(&app, ip, ckb_body(&addr_b, "quota-1")).await.status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let access_lines: Vec<&str> = output
+            .lines()
+            .filter(|l| l.contains(": http request"))
+            .collect();
+        assert_eq!(
+            access_lines.len(),
+            3,
+            "expected exactly 3 access log lines (2 poll reads suppressed at info): {output}"
+        );
+        assert!(access_lines.iter().all(|l| l.contains("INFO")));
+        assert!(!output.contains("WARN"), "4xx must not emit WARN: {output}");
+        assert!(!output.contains("claim validation failed"), "handler detail is debug-only: {output}");
+        assert!(!output.contains("claim rejected"), "handler rejection detail is debug-only: {output}");
+        cleanup_db_files(&db);
     }
 
     #[tokio::test]

@@ -76,6 +76,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # Bound container stdout/stderr JSON logs so request floods or 4xx bursts
+    # can never fill the host disk (which would break SQLite writes).
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
 
   faucet-ops:
     profiles: ["ops"]

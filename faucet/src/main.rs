@@ -31,6 +31,7 @@
 mod monitor_api;
 
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use faucet::config::{usage, FaucetConfig};
@@ -123,9 +124,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Connect + gate the node and load key file(s) up front so wallet
         // separation (cWBTC wallet != CKB wallet) and 0600 permissions are
         // enforced even in intake-only (--no-sender) real mode.
-        let engine = PudgeRealEngine::connect(
+        // Cache the resolved sighash cell dep next to the DB on the persistent
+        // volume so warm restarts skip re-downloading the ~2.3 MB genesis block.
+        let cell_dep_cache = PathBuf::from(format!("{db}.pudge-cell-dep.json"));
+        let engine = PudgeRealEngine::connect_with_cell_dep_cache(
             pudge,
             if real_cwbtc { Some(&cwbtc_pudge) } else { None },
+            Some(&cell_dep_cache),
         )
         .map_err(|e| format!("real Pudge mode: cannot connect/gate node: {e}"))?;
         // Claim the dedicated DB for real Pudge mode even under --no-sender,
@@ -140,7 +145,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if sender_on {
             let ckb_wallet = engine.ckb_wallet_address();
             let cwbtc_wallet = engine.cwbtc_wallet_address();
-            let node = Arc::new(PudgeNode::from_rpc(engine.rpc_url()));
+            let node = Arc::new(PudgeNode::from_rpc(engine.rpc_url())?);
             let sender = Arc::new(Sender::new(
                 state.clone(),
                 node,
@@ -210,7 +215,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let app = router_with_proxy_hops(state.clone(), resolved.trusted_proxy_hops);
-    let app = monitor_api::attach(app, state.pool.clone(), resolved.stats_enabled);
+    let app = monitor_api::attach(app, state.pool.clone(), resolved.stats_enabled, resolved.trusted_proxy_hops);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!(
         addr = %addr,
@@ -222,8 +227,70 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+/// Resolve on SIGINT (Ctrl+C) or SIGTERM (`docker compose stop`) so in-flight
+/// short HTTP requests can finish before the process exits (within Compose's
+/// `stop_grace_period: 30s`).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(format!("SIGINT handler registration failed: {e}")),
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => match sig.recv().await {
+                Some(_) => Ok(()),
+                None => Err("SIGTERM stream closed unexpectedly".to_string()),
+            },
+            Err(e) => Err(format!("SIGTERM handler registration failed: {e}")),
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<Result<(), String>>();
+    shutdown_signal_from(ctrl_c, terminate).await;
+}
+
+/// Compose two shutdown signal futures. An error in registering (or receiving
+/// from) one handler must NEVER complete that branch immediately: an async
+/// block returning early on `if let Ok`/`let _ =` would make `tokio::select!`
+/// treat handler-registration failure as a shutdown signal and stop the
+/// service right after startup. Instead log and pend forever on the broken
+/// branch so the other signal handler keeps working.
+async fn shutdown_signal_from<C, T>(ctrl_c: C, terminate: T)
+where
+    C: std::future::Future<Output = Result<(), String>>,
+    T: std::future::Future<Output = Result<(), String>>,
+{
+    let ctrl_c = async move {
+        match ctrl_c.await {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "SIGINT shutdown trigger unavailable; continuing with other signals");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    let terminate = async move {
+        match terminate.await {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "SIGTERM shutdown trigger unavailable; continuing with other signals");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    info!("faucet shutdown signal received; draining in-flight HTTP requests");
 }
 
 #[cfg(test)]
@@ -237,6 +304,39 @@ mod tests {
             assert_eq!(filter.to_string(), DEFAULT_LOG_FILTER);
         }
         assert_eq!(build_env_filter(Some("faucet=debug")).to_string(), "faucet=debug");
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_registration_errors_never_trigger_immediate_shutdown() {
+        use std::time::Duration;
+
+        // Both handlers fail to register: combined future must stay pending.
+        let both_err = shutdown_signal_from(
+            async { Err("sigint err".to_string()) },
+            async { Err("sigterm err".to_string()) },
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(60), both_err).await.is_err());
+
+        // One fails immediately, other is still listening: must NOT shut down.
+        let one_err_one_pending = shutdown_signal_from(
+            async { Err("sigterm err".to_string()) },
+            std::future::pending::<Result<(), String>>(),
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(60), one_err_one_pending)
+            .await
+            .is_err());
+
+        // One fails, other later receives signal: must still shut down cleanly.
+        let one_err_one_signal = shutdown_signal_from(
+            async { Err("sigterm err".to_string()) },
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(())
+            },
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(2), one_err_one_signal)
+            .await
+            .is_ok());
     }
 }
 

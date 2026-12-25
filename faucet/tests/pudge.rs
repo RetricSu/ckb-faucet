@@ -1202,3 +1202,193 @@ async fn failed_persistence_never_broadcasts() {
     assert_eq!(count(&state, "SELECT COUNT(*) FROM input_occupancies").await, 0);
     std::fs::remove_file(&db).ok();
 }
+
+// ---------------------------------------------------------------------------
+// Candidate liveness RPC failure circuit breaker (offline stub)
+// ---------------------------------------------------------------------------
+
+fn liveness_stub_genesis() -> Value {
+    let script =
+        json!({"code_hash": format!("0x{}", "00".repeat(32)), "hash_type": "type", "args": "0x"});
+    let cell = |t: Value| json!({"capacity": "0x0", "lock": script, "type": t});
+    let tx = |outputs: Vec<Value>| {
+        let n = outputs.len();
+        let data = vec!["0x"; n];
+        json!({
+            "hash": format!("0x{}", "55".repeat(32)), "version": "0x0", "cell_deps": [], "header_deps": [],
+            "inputs": [{"previous_output": {"tx_hash": format!("0x{}", "00".repeat(32)), "index": "0xffffffff"}, "since": "0x0"}],
+            "outputs": outputs, "outputs_data": data, "witnesses": []
+        })
+    };
+    json!({
+        "header": {
+            "hash": format!("0x{}", "44".repeat(32)), "version": "0x0", "compact_target": "0x1", "timestamp": "0x0", "number": "0x0",
+            "epoch": "0x0", "parent_hash": format!("0x{}", "00".repeat(32)),
+            "extra_hash": format!("0x{}", "00".repeat(32)),
+            "dao": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "transactions_root": format!("0x{}", "00".repeat(32)),
+            "witnesses_root": format!("0x{}", "00".repeat(32)),
+            "uncles_root": format!("0x{}", "00".repeat(32)),
+            "proposals_hash": format!("0x{}", "00".repeat(32)),
+            "nonce": "0x0", "uncles_count": "0x0", "proposals_count": "0x0"
+        },
+        "uncles": [], "proposals": [],
+        "transactions": [
+            tx(vec![
+                cell(Value::Null),
+                cell(json!({"code_hash": "0x00000000000000000000000000000000000000000000000000545950455f4944", "hash_type": "type", "args": "0x8536c9d5d908bd89fc70099e4284870708b6632356aad98734fcf43f6f71c304"})),
+                cell(json!({"code_hash": format!("0x{}", "22".repeat(32)), "hash_type": "type", "args": "0x"})),
+                cell(Value::Null),
+                cell(json!({"code_hash": format!("0x{}", "33".repeat(32)), "hash_type": "type", "args": "0x"})),
+            ]),
+            tx(vec![cell(Value::Null), cell(Value::Null)])
+        ]
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivenessScenario {
+    AllRpcError,
+    InterleaveErrorAndDead,
+    AllDead,
+}
+
+async fn run_ckb_liveness_scenario(scenario: LivenessScenario, cell_count: u8) -> (Result<Option<faucet::engine::BuiltTx>, EngineError>, usize) {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone)]
+    struct LivenessStub {
+        live_cell_calls: Arc<AtomicUsize>,
+        scenario: LivenessScenario,
+        cell_count: u8,
+    }
+
+    async fn handler(State(stub): State<LivenessStub>, Json(req): Json<Value>) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let method = req["method"].as_str().unwrap_or("");
+        let params = req["params"].as_array().cloned().unwrap_or_default();
+        let id = req["id"].clone();
+        match method {
+            "get_blockchain_info" => Json(json!({"jsonrpc":"2.0","id":id,"result":{
+                "chain": faucet::pudge::PUDGE_CHAIN_NAME, "alerts": [], "difficulty": "0x1", "epoch": "0x1",
+                "is_initial_block_download": false, "median_time": "0x1"
+            }})).into_response(),
+            "get_block_hash" => Json(json!({"jsonrpc":"2.0","id":id,"result": faucet::pudge::PUDGE_GENESIS_HASH})).into_response(),
+            "get_block_by_number" => Json(json!({"jsonrpc":"2.0","id":id,"result": liveness_stub_genesis()})).into_response(),
+            "get_indexer_tip" => Json(json!({"jsonrpc":"2.0","id":id,"result": {
+                "block_hash": format!("0x{}", "11".repeat(32)), "block_number": "0x1000"
+            }})).into_response(),
+            "get_cells" => {
+                let lock_script = params[0]["script"].clone();
+                let objects: Vec<Value> = (0..stub.cell_count)
+                    .map(|i| json!({
+                        "block_number": "0x10",
+                        "out_point": {"index": "0x0", "tx_hash": format!("0x{}", format!("{:02}", i + 1).repeat(32))},
+                        "output": {
+                            "capacity": format!("0x{:x}", 100_000u64 * CKB_SHANNONS),
+                            "lock": lock_script,
+                            "type": null
+                        },
+                        "output_data": "0x",
+                        "tx_index": "0x0"
+                    }))
+                    .collect();
+                Json(json!({"jsonrpc":"2.0","id":id,"result": {"last_cursor": "0x", "objects": objects}})).into_response()
+            }
+            "get_live_cell" => {
+                let n = stub.live_cell_calls.fetch_add(1, Ordering::SeqCst);
+                match stub.scenario {
+                    LivenessScenario::AllRpcError => Json(json!({"jsonrpc":"2.0","id":id,"error": {"code": -32000, "message": "simulated node outage"}})).into_response(),
+                    LivenessScenario::InterleaveErrorAndDead => {
+                        if n % 2 == 0 {
+                            Json(json!({"jsonrpc":"2.0","id":id,"error": {"code": -32000, "message": "transient RPC error"}})).into_response()
+                        } else {
+                            Json(json!({"jsonrpc":"2.0","id":id,"result": {"status": "dead", "cell": null}})).into_response()
+                        }
+                    }
+                    LivenessScenario::AllDead => {
+                        Json(json!({"jsonrpc":"2.0","id":id,"result": {"status": "dead", "cell": null}})).into_response()
+                    }
+                }
+            }
+            _ => Json(json!({"jsonrpc":"2.0","id":id,"error": {"code": -32601, "message": "unknown method"}})).into_response(),
+        }
+    }
+
+    let stub_state = LivenessStub {
+        live_cell_calls: Arc::new(AtomicUsize::new(0)),
+        scenario,
+        cell_count,
+    };
+    let calls_handle = stub_state.live_cell_calls.clone();
+    let app = Router::new().route("/", post(handler)).with_state(stub_state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    let dir = std::env::temp_dir().join(format!("faucet-liveness-scenario-{}-{}", std::process::id(), cell_count));
+    std::fs::create_dir_all(&dir).unwrap();
+    let secrets = write_secrets(
+        &dir,
+        &format!("ckb-{:?}.json", scenario),
+        0o600,
+        &json!({"private_key": format!("0x{}", "42".repeat(32)), "address": ""}).to_string(),
+    );
+    let cfg = faucet::pudge::PudgeConfig {
+        rpc: format!("http://{addr}"),
+        indexer: format!("http://{addr}"),
+        secrets_path: secrets,
+        ..Default::default()
+    };
+    let engine = tokio::task::spawn_blocking(move || PudgeEngine::connect(&cfg))
+        .await
+        .unwrap()
+        .unwrap();
+    let db = temp_db(&format!("liveness-scenario-{:?}", scenario));
+    let state = test_state(&db, ServiceMode::PudgeReal).await;
+    let claims = vec![claim_row(1, "ckb", 10_000, &[0x11; 20])];
+
+    let res = engine.build_tx(&state, &claims).await;
+    let calls = calls_handle.load(Ordering::SeqCst);
+
+    handle.abort();
+    state.pool.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::remove_file(format!("{db}{suffix}")).ok();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    (res, calls)
+}
+
+#[tokio::test]
+async fn engine_aborts_candidate_scan_after_consecutive_rpc_failures() {
+    let (res, calls) = run_ckb_liveness_scenario(LivenessScenario::AllRpcError, 10).await;
+    let err = res.unwrap_err();
+    assert!(
+        err.to_string().contains("consecutive get_live_cell RPC failures"),
+        "expected early circuit-break error, got: {err}"
+    );
+    assert_eq!(calls, 3, "must abort after 3 consecutive RPC failures instead of scanning all 10 cells");
+}
+
+#[tokio::test]
+async fn interleaved_dead_cells_reset_rpc_failure_streak_without_false_outage_label() {
+    // Pattern: err, dead, err, dead, err, dead, err (7 checks total).
+    // Dead cells are successful RPC responses, so they MUST reset the
+    // consecutive RPC error streak (never reaches 3 -> scans all 7 cells).
+    let (res, calls) = run_ckb_liveness_scenario(LivenessScenario::InterleaveErrorAndDead, 7).await;
+    assert_eq!(calls, 7, "interleaved dead cells reset streak; must scan all 7 candidates without early abort");
+    let err = res.unwrap_err();
+    assert!(
+        err.to_string().contains("4 RPC errors") && !err.to_string().contains("consecutive get_live_cell RPC failures"),
+        "expected non-consecutive verification failure summary, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn all_dead_candidates_with_zero_rpc_errors_return_ok_none_not_node_outage() {
+    let (res, calls) = run_ckb_liveness_scenario(LivenessScenario::AllDead, 5).await;
+    assert_eq!(calls, 5, "all 5 dead candidates checked");
+    let built = res.expect("all-dead cells are normal insufficient spendable inventory, not an error");
+    assert!(built.is_none(), "claims stay queued via Ok(None) when every candidate is dead");
+}

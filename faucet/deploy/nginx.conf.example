@@ -1,0 +1,138 @@
+# Example public ingress for the CKB Pudge faucet (nginx).
+#
+# What this adds in front of the loopback-bound faucet container:
+#   * Per-IP request rate limits on POST /api/claims and other /api/ routes
+#     PLUS global backstop rate limits (so rotating IPv6 addresses within a
+#     /64 or using botnets cannot bypass the per-IP key).
+#   * Per-IP concurrent connection cap + slow-client header/body timeouts.
+#   * Default-deny of /api/stats on public ingress (monitoring scrapes locally
+#     or through an internal path, never from the public internet).
+#   * Upstream HTTP keep-alive to the faucet container.
+#   * Safe X-Forwarded-For handling: OVERWRITES XFF with the real peer IP
+#     ($remote_addr), discarding any client-supplied X-Forwarded-For.
+#
+# REQUIRED matching faucet setting in faucet/.env when using THIS file alone
+# (internet client -> this nginx -> faucet container, exactly 1 proxy hop):
+#     FAUCET_TRUSTED_PROXY_HOPS=1
+# Then apply with: cd faucet && docker compose up -d --no-build faucet
+# If nginx itself sits behind another proxy (e.g. Cloudflare -> ALB -> nginx),
+# do NOT use this file's $remote_addr XFF overwrite blindly — set trusted hops
+# for the exact chain and enforce that only trusted proxies can reach nginx
+# (and only ALB/proxy IPs can reach the faucet port).
+#
+# Usage (HTTP example behind Cloudflare/ALB TLS or for local staging):
+#   sudo cp faucet/deploy/nginx.conf.example /etc/nginx/nginx.conf
+#   sudo nginx -t && sudo systemctl reload nginx
+# For a server that already has an nginx.conf with an http {} block, copy the
+# limit_req_zone / limit_conn_zone / upstream lines into http {} and the server
+# block (or its location blocks) into your existing server {}.
+
+worker_processes auto;
+
+events {
+    worker_connections 2048;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+
+    sendfile on;
+    keepalive_timeout 65s;
+
+    # Never let a client trick the log into multi-line junk.
+    log_format faucet_main '$remote_addr - [$time_local] "$request" $status '
+                           '$body_bytes_sent rt=$request_time';
+
+    access_log /var/log/nginx/faucet-access.log faucet_main;
+
+    # Per-IP rate limits. Single-IP quotas still apply in the app on top of these.
+    limit_req_zone $binary_remote_addr zone=faucet_claim:10m rate=10r/s;
+    limit_req_zone $binary_remote_addr zone=faucet_api:10m rate=30r/s;
+    # Global backstop rate limits (constant string key shared by all clients).
+    # Why both: stock nginx keys $binary_remote_addr are full 128-bit IPv6
+    # addresses, so an attacker rotating suffixes inside one IPv6 /64 can
+    # bypass per-IP keys (normalizing IPv6 to /64 reliably needs Lua/njs or
+    # proxy-layer logic; regex on text is unreliable with '::' compression).
+    # A global ceiling caps total requests reaching Axum / SQLite regardless
+    # of IP rotation. API 500 r/s covers ~700 simultaneously-polling tabs with
+    # active claims (~0.72 r/s/tab from 1.5s claim polls + 20s history refresh),
+    # or >10,000 history-only browsing tabs (0.05 r/s/tab) — tune to expected
+    # audience. Claim write 50 r/s sustained is far above normal faucet demand
+    # while staying far below SQLite write-lock saturation.
+    limit_req_zone "faucet_global_claim" zone=faucet_claim_global:10m rate=50r/s;
+    limit_req_zone "faucet_global_api" zone=faucet_api_global:10m rate=500r/s;
+    limit_req_status 429;
+
+    # Per-IP and global concurrent connection caps.
+    limit_conn_zone $binary_remote_addr zone=faucet_conn:10m;
+    limit_conn_zone "faucet_global_conn" zone=faucet_global_conn:10m;
+    limit_conn_status 429;
+
+    upstream faucet_backend {
+        server 127.0.0.1:3000;
+        keepalive 32;
+    }
+
+    # HTTP entry point (put TLS termination in front of this, or see HTTPS block
+    # template at the bottom and set ssl_certificate paths).
+    server {
+        listen 80 default_server;
+        server_name _;
+
+        client_header_timeout 10s;
+        client_body_timeout 10s;
+        client_max_body_size 64k;
+
+        limit_conn faucet_conn 40;
+        # Global connection ceiling (tune to host file-descriptor/memory budget).
+        limit_conn faucet_global_conn 2000;
+
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        # Overwrite (do not append) client-supplied XFF at this edge.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_read_timeout 30s;
+
+        # Operational queue metrics must not be publicly readable even if
+        # FAUCET_STATS_ENABLED is turned on in .env.
+        location = /api/stats {
+            return 404;
+        }
+
+        # Write endpoint: per-IP AND global rate limits (both must allow).
+        location = /api/claims {
+            limit_req zone=faucet_claim burst=20 nodelay;
+            limit_req zone=faucet_claim_global burst=200 nodelay;
+            proxy_pass http://faucet_backend;
+        }
+
+        # Read-only JSON APIs (polling / history / config): per-IP + global cap.
+        location /api/ {
+            limit_req zone=faucet_api burst=60 nodelay;
+            limit_req zone=faucet_api_global burst=1000 nodelay;
+            proxy_pass http://faucet_backend;
+        }
+
+        # Liveness and static claim page / assets (in-memory, cheap).
+        location / {
+            proxy_pass http://faucet_backend;
+        }
+    }
+
+    # Optional: nginx terminating TLS itself (replace listen 80 above or add
+    # `listen 443 ssl;` and fill in certificate paths).
+    #
+    # server {
+    #     listen 443 ssl;
+    #     http2 on;
+    #     server_name faucet.example.org;
+    #     ssl_certificate     /etc/ssl/faucet/fullchain.pem;
+    #     ssl_certificate_key /etc/ssl/faucet/privkey.pem;
+    #     add_header Strict-Transport-Security "max-age=31536000" always;
+    #     # ... copy the same client_* / limit_conn / proxy_set_header and
+    #     # location blocks from the server block above ...
+    # }
+}
