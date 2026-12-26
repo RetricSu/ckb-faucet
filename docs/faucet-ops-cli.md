@@ -51,7 +51,7 @@ docker run --rm -v "$PWD/keys:/keys:ro" -v faucet-ops-evidence:/evidence \
 
 ## `--secrets` 密钥文件 JSON 格式与权限
 
-`cells` / `split` / `sweep` / `replenish` 的 `--secrets`（以及 `--to` 传密钥文件路径时）统一读取 `load_secrets` 定义的格式。**它就是你写的裸私钥 JSON，不是加密 keystore，也不接受助记词**：
+`cells` / `split` / `sweep` / `replenish` 的 `--secrets`（以及 `--to` 传密钥文件路径时）统一读取 `load_secrets` 定义的格式。**它与服务端启动热钱包读取的是同一份加载器、同一个 JSON 结构**：服务本体 `faucet` 的 CKB / cWBTC 热钱包（`pudge.rs` 与 `pudge_cwbtc.rs`）、`inventory_snapshot`、`faucet-ops` 全部调用 `faucet::pudge::load_secrets`；在 Compose 里 `faucet` 与 `faucet-ops` 挂载的也是同一个 `/run/secrets/ckb-hot.json`（以及双资产时的 `/run/secrets/cwbtc-hot.json`），`.env` 里配的 `FAUCET_CKB_SECRET_FILE` / `FAUCET_CWBTC_SECRET_FILE` 就是同一个宿主 JSON 文件的路径。所以**起服务的热钱包 JSON 可以直接拿给 `faucet-ops` 用，无需改格式**（区别只在于 `replenish` 设计上让 `--secrets` 传**外部出资钱包**、热钱包只给 `--to` 公开地址）。格式本身是裸私钥 JSON，**不是加密 keystore，也不接受助记词**：
 
 ```json
 {
