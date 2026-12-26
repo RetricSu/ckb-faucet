@@ -49,6 +49,29 @@ docker run --rm -v "$PWD/keys:/keys:ro" -v faucet-ops-evidence:/evidence \
   faucet-ops:local cells --secrets /keys/ckb-hot.json
 ```
 
+## `--secrets` 密钥文件 JSON 格式与权限
+
+`cells` / `split` / `sweep` / `replenish` 的 `--secrets`（以及 `--to` 传密钥文件路径时）统一读取 `load_secrets` 定义的格式。**它就是你写的裸私钥 JSON，不是加密 keystore，也不接受助记词**：
+
+```json
+{
+  "private_key": "0x<64位十六进制私钥>",
+  "address": "ckt1qz...该私钥对应的钱包地址..."
+}
+```
+
+字段与校验规则（与 `faucet/src/pudge.rs` `PudgeSecretsFile` / `load_secrets` 严格一致）：
+
+- **`private_key`（必填）**：32 字节 secp256k1 私钥的 hex 字符串，64 个十六进制字符，带 `0x` 前缀或不带都可以。`ckb-cli` 默认生成的加密 keystore 文件（含 `crypto`/`CipherText` 等字段）**不能直接传**，需先导出为上面的裸 hex 形式。
+- **`address`（字段名必须存在，值可为空字符串 `""`）**：
+  - 填地址时：必须是该私钥对应的钱包地址，`ckt1qy…` 旧短地址和 `ckt1qz…` CKB2021 长地址都接受（按解码后的 lock script 比对，字符串编码不同不算不匹配）；地址与私钥推导不符直接报错退出。
+  - 填 `""` 时：只按 `private_key` 推导地址（后续输出统一显示 `ckt1qz…` 长地址）。
+  - **易踩坑**：`PudgeSecretsFile` 的 `address` 是必填 `String`，所以**只写 `private_key`、把 `"address"` 键整个省掉会报 JSON 解析失败**；想只按私钥推导时请显式写 `"address": ""`。多余的顶层字段会被忽略。
+- **文件权限**：必须是常规文件且权限位 `mode & 0o077 == 0`（即 `chmod 600` 或 `chmod 400`），否则直接报错拒绝。原生 Linux Docker 容器以非 root（默认 UID/GID `10001`）运行时，还要保证容器用户能读该文件（`chown 10001:10001 <file> && chmod 600 <file>`）。
+- **私钥来源与落盘建议**：
+  - 如果手上有裸 hex 私钥（如 `ckb-cli account export` 导出的 hex 私钥、自己的钱包备份）：用编辑器写入上面的 JSON，**立即 `chmod 600`**；避免把私钥直接贴在命令行参数里（会留在 shell history / `ps`）。
+  - 本地开发/离线演练可用 `offckb accounts` 打印的 `privkey` 与 `address` 直接组成该 JSON（**offckb 内置账户私钥公开已知，仅限本地 devnet 测试，绝不能放真实资产**）。
+
 ## 常用命令
 
 ```sh

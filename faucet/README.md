@@ -38,7 +38,7 @@ GHCR 镜像提供真实 Pudge 领取页面、申请 API 和批量发送器。本
 {"private_key": "0x<64-hex>", "address": "ckt1<对应地址>"}
 ```
 
-`address` 填与该私钥对应的钱包地址即可，旧版短地址（`ckt1qy…`）和 CKB2021 长地址（`ckt1qz…`）都接受（留空 `""` 则只按私钥推导）；校验按锁脚本比对，服务日志与运维工具输出的钱包地址统一为 CKB2021 长地址，链上钱包和余额不变。
+`address` 字段名必须写在 JSON 里，其值填与该私钥对应的钱包地址即可：旧版短地址（`ckt1qy…`）和 CKB2021 长地址（`ckt1qz…`）都接受；把值设为 `""` 则只按私钥推导（省略 `"address"` 这个字段名会报 JSON 解析错误）。校验按锁脚本比对，服务日志与运维工具输出的钱包地址统一为 CKB2021 长地址，链上钱包和余额不变。`faucet-ops` 各命令的 `--secrets` 也使用同一格式与 `0600` 权限要求（详见 [`docs/faucet-ops-cli.md`](../docs/faucet-ops-cli.md)）。
 
 ```sh
 docker compose pull && docker compose up -d --no-build

@@ -164,6 +164,8 @@ enum Cmd {
     /// not need hot-wallet keys, sender pause or `--sender-paused-ack`.
     Replenish {
         /// 0600 JSON key file of the EXTERNAL source funding wallet.
+        /// JSON: {"private_key": "0x<64-hex>", "address": "ckt1..." or ""}
+        /// ("address" key must exist, value may be ""; not an encrypted keystore).
         #[arg(long)]
         secrets: PathBuf,
         /// Target hot wallet Pudge address (`ckt1...`), or a 0600 JSON key
