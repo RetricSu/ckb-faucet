@@ -1,6 +1,6 @@
 [package]
 name = "faucet"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 # Keep `cargo run --manifest-path faucet/Cargo.toml -- --help` working now that
 # a second binary (faucet-ops) exists in this package.
