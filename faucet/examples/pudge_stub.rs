@@ -338,34 +338,48 @@ async fn rpc_handler(
                     }
                     let mut output_capacity = 0u64;
                     let mut output_token = 0u128;
+                    // Hold pending_change across the auto_confirm check and push
+                    // so toggling auto_confirm + draining pending_change (which
+                    // happens under this same mutex) is atomic with it.
+                    // Lock order everywhere: spent -> pending_change -> ckb/cwbtc.
+                    let mut pending_guard = state.pending_change.lock().unwrap();
                     for (idx, (output, data)) in view.outputs().into_iter().zip(view.outputs_data()).enumerate() {
                         let cap: u64 = output.capacity().unpack();
                         output_capacity += cap;
                         if output.type_() == cwbtc_type_script().into() && data.raw_data().len() == 16 {
                             output_token += u128::from_le_bytes(data.raw_data().as_ref().try_into().unwrap());
                         }
-                        // Materialize same-wallet change outputs only once
-                        // the transaction is committed (never while pending).
+                        // Materialize outputs to tracked wallet locks only
+                        // once committed (never while pending). Byte-identical
+                        // replays (`resend`) have the same tx_hash and output
+                        // index: dedupe by outpoint so a replay never credits
+                        // the same cell twice (one tx can only commit once).
                         if output.lock() == state.ckb_lock || output.lock() == state.cwbtc_lock {
                             let op = OutPoint::new_builder()
                                 .tx_hash(view.hash())
                                 .index(idx as u32)
                                 .build();
+                            let cell = (op, output.clone(), data.raw_data().to_vec());
                             if state.auto_confirm.load(Ordering::SeqCst) {
-                                let cell = (op, output.clone(), data.raw_data().to_vec());
-                                if output.lock() == state.ckb_lock {
-                                    state.ckb.lock().unwrap().cells.push(cell);
+                                let target = if output.lock() == state.ckb_lock {
+                                    &state.ckb
                                 } else {
-                                    state.cwbtc.lock().unwrap().cells.push(cell);
+                                    &state.cwbtc
+                                };
+                                let mut w = target.lock().unwrap();
+                                if !w.cells.iter().any(|(existing, _, _)| *existing == cell.0) {
+                                    w.cells.push(cell);
                                 }
-                            } else {
-                                state.pending_change.lock().unwrap().push((op, output.clone(), data.raw_data().to_vec()));
+                            } else if !pending_guard.iter().any(|(existing, _, _)| *existing == cell.0) {
+                                pending_guard.push(cell);
                             }
                         }
                     }
+                    drop(pending_guard);
                     drop(spent);
                     state.sends.lock().unwrap().push(json!({
                         "tx_hash": hash,
+                        "tx_hex": format!("0x{}", hex_encode(&view.data().as_bytes())),
                         "kind": if is_cwbtc { "cwbtc" } else { "ckb" },
                         "inputs": view.inputs().len(),
                         "outputs": view.outputs().len(),
@@ -383,6 +397,10 @@ async fn rpc_handler(
         }
         "get_transaction" => {
             let requested = params[0].as_str().unwrap_or("").trim_start_matches("0x");
+            // Hold pending_change while reading auto_confirm so a concurrent
+            // auto_confirm=true + drain cannot report Committed before its
+            // outputs are materialized. Lock order: pending_change -> sends.
+            let _pending_guard = state.pending_change.lock().unwrap();
             let sends = state.sends.lock().unwrap();
             if sends.iter().any(|s| s["tx_hash"].as_str().unwrap_or("").trim_start_matches("0x") == requested) {
                 let auto = state.auto_confirm.load(Ordering::SeqCst);
@@ -410,13 +428,18 @@ async fn rpc_handler(
     Json(json!({"jsonrpc": "2.0", "id": req["id"].clone(), "result": result})).into_response()
 }
 
-fn commit_pending_change(state: &StubState) {
-    let mut pending = state.pending_change.lock().unwrap();
+/// Caller MUST hold `state.pending_change` lock and have set `auto_confirm`
+/// to true before calling, so `send_transaction` cannot interleave a push.
+fn commit_pending_change_locked(state: &StubState, pending: &mut Vec<CellTuple>) {
     for (op, output, data) in pending.drain(..) {
-        if output.lock() == state.ckb_lock {
-            state.ckb.lock().unwrap().cells.push((op, output, data));
+        let target = if output.lock() == state.ckb_lock {
+            &state.ckb
         } else {
-            state.cwbtc.lock().unwrap().cells.push((op, output, data));
+            &state.cwbtc
+        };
+        let mut w = target.lock().unwrap();
+        if !w.cells.iter().any(|(existing, _, _)| *existing == op) {
+            w.cells.push((op, output, data));
         }
     }
 }
@@ -431,10 +454,12 @@ async fn control_handler(
         state.report_rejected.store(v, Ordering::SeqCst);
     }
     if let Some(v) = body.get("auto_confirm").and_then(Value::as_bool) {
+        let mut pending = state.pending_change.lock().unwrap();
         state.auto_confirm.store(v, Ordering::SeqCst);
         if v {
-            commit_pending_change(&state);
+            commit_pending_change_locked(&state, &mut pending);
         }
+        drop(pending);
     }
     if let Some(lag) = body.get("indexer_lag").and_then(Value::as_bool) {
         let mut snap = state.lag_snapshot.lock().unwrap();

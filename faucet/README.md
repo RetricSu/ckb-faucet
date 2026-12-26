@@ -38,7 +38,7 @@ GHCR 镜像提供真实 Pudge 领取页面、申请 API 和批量发送器。本
 {"private_key": "0x<64-hex>", "address": "ckt1<对应地址>"}
 ```
 
-`address` 填与该私钥对应的钱包地址即可，旧版短地址（`ckt1qy…`）和 CKB2021 长地址（`ckt1qz…`）都接受（留空 `""` 则只按私钥推导）；校验按锁脚本比对，服务日志与运维工具输出的钱包地址统一为 CKB2021 长地址，链上钱包和余额不变。
+`address` 字段名必须写在 JSON 里，其值填与该私钥对应的钱包地址即可：旧版短地址（`ckt1qy…`）和 CKB2021 长地址（`ckt1qz…`）都接受；把值设为 `""` 则只按私钥推导（省略 `"address"` 这个字段名会报 JSON 解析错误）。校验按锁脚本比对，服务日志与运维工具输出的钱包地址统一为 CKB2021 长地址，链上钱包和余额不变。`faucet-ops` 各命令的 `--secrets` 也使用同一格式与 `0600` 权限要求（详见 [`docs/faucet-ops-cli.md`](../docs/faucet-ops-cli.md)）。
 
 ```sh
 docker compose pull && docker compose up -d --no-build
@@ -114,7 +114,7 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 
 ## 6. 健康检查、验证与运维入口
 
-- 在已配置的部署目录执行 `docker compose run --rm faucet-ops cells --secrets /run/secrets/ckb-hot.json` 只读盘点。拆分、回收和重播前请先阅读 [faucet-ops 维护步骤](../docs/faucet-ops-cli.md)。
+- 在已配置的部署目录执行 `docker compose run --rm faucet-ops cells --secrets /run/secrets/ckb-hot.json` 只读盘点。外部出资钱包一笔多输出补仓/预拆备货用 `replenish`（无需暂停发送器、不读热钱包私钥）；热钱包原地拆分、回收和其重播前先阅读 [faucet-ops 维护步骤](../docs/faucet-ops-cli.md)。
 - **健康检查**：`GET /healthz` 仅返回固定 `200 {"status":"ok"}`（liveness），不查 SQLite/钱包/节点、不触发发放、不暴露库存。`/api/config` 返回 `mode`（`pudge-real`）、`network`（`ckb_testnet`）、`assets`（`["ckb","cwbtc"]` 或 `["ckb"]`）与 `explorer`。**当前未实现 readiness 探针**：进程 healthy 不代表热钱包有余额或节点同步完成，可发状态请结合日志、浏览器状态轨与库存盘点判断。
 - **只读库存盘点与人工补仓**：值班直接执行步骤见 [双资产人工补仓值班 Runbook](../docs/dual-asset-replenishment-runbook.md)；字段与选币口径见 [库存盘点与人工补仓操作稿](../docs/inventory-and-manual-replenishment.md)。只读 CLI（不建库、不迁移、不写库，默认仅允许 loopback RPC）：
 

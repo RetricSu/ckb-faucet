@@ -2,8 +2,8 @@
 #
 # The runtime faucet image intentionally contains ONLY the `faucet` service
 # binary (see Dockerfile). This separate image ships the hot-wallet
-# maintenance CLI (split UTXOs / sweep test funds) so ops can run it anywhere
-# without a Rust toolchain:
+# maintenance CLI (split UTXOs / sweep test funds / replenish from an
+# external funding wallet) so ops can run it anywhere without a Rust toolchain:
 #
 #   docker build -f faucet/Dockerfile.ops -t faucet-ops:local faucet/
 #   docker run --rm -v "$PWD/keys:/keys:ro" faucet-ops:local \
