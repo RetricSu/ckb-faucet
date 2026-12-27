@@ -999,6 +999,13 @@ fn ops_replenish_cwbtc_against_stub() {
         "--asset", "cwbtc", "--outputs", "200", "--tag", "c-neg-mix1",
     ]);
     assert_eq!(code, Some(1));
+    // Missing --count on cwbtc must explain --count (not a confusing --outputs missing error).
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--token-amount", "100", "--cell-capacity", "200", "--tag", "c-neg-nocount",
+    ]);
+    assert_eq!(code, Some(1), "missing --count for cwbtc must exit 1:\n{out}");
+    assert!(out.contains("--count") && !out.contains("--outputs <OUTPUTS>"), "error must guide --count clearly:\n{out}");
     let (code, out) = ops(&[
         "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
         "--asset", "ckb", "--count", "1", "--token-amount", "100", "--tag", "c-neg-mix2",

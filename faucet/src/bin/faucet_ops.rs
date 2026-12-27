@@ -190,7 +190,6 @@ enum Cmd {
         #[arg(
             long,
             value_delimiter = ',',
-            required_unless_present = "count",
             conflicts_with_all = ["count", "amount", "token_amount", "cell_capacity"]
         )]
         outputs: Vec<String>,
@@ -953,60 +952,14 @@ fn now_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
-/// Exact decimal CKB -> shannons conversion (avoids f64 multiplication
-/// rounding off by 1 shannon on 8-decimal amounts). Accepts plain decimal
-/// notation (`30062`, `0.01`, `30.12345678`); rejects >8 fractional digits,
-/// exponent notation, non-positive values, and amounts above 100,000,000 CKB
-/// (same upper bound as before).
-fn parse_ckb(s: &str) -> Result<u64, String> {
-    const MAX_CKB_SHANNONS: u64 = 100_000_000 * CKB_SHANNONS;
+/// Shared exact 8-decimal plain-notation parser to integer base units.
+/// Rejects empty/non-digit/`+`/`-` signs, >8 fractional digits, multiple dots,
+/// scientific notation, zero, overflow of u64, and `total > max_base`.
+fn parse_exact_8dec_base(s: &str, max_base: u64, unit_label: &str) -> Result<u64, String> {
     let t = s.trim();
-    let bad = || format!("无效 CKB 金额（需为普通十进制、最多 8 位小数，不支持科学计数法）: {s}");
+    let bad = || format!("无效 {unit_label} 数值（需为普通十进制、最多 8 位小数，不支持科学计数法）: {s}");
     if t.is_empty() || t.starts_with('-') || t.starts_with('+') {
-        return Err(format!("CKB 金额超出范围或格式非法: {s}"));
-    }
-    let (int_part, frac_part) = match t.split_once('.') {
-        Some((i, f)) if !f.contains('.') => (i, f),
-        None => (t, ""),
-        _ => return Err(bad()),
-    };
-    if (int_part.is_empty() && frac_part.is_empty()) || !int_part.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(bad());
-    }
-    if !frac_part.bytes().all(|b| b.is_ascii_digit()) || frac_part.len() > 8 {
-        return Err(bad());
-    }
-    let whole: u64 = if int_part.is_empty() {
-        0
-    } else {
-        int_part.parse().map_err(|_| bad())?
-    };
-    let mut frac_shannons: u64 = if frac_part.is_empty() {
-        0
-    } else {
-        frac_part.parse().map_err(|_| bad())?
-    };
-    for _ in frac_part.len()..8 {
-        frac_shannons *= 10;
-    }
-    let total = whole
-        .checked_mul(CKB_SHANNONS)
-        .and_then(|v| v.checked_add(frac_shannons))
-        .ok_or_else(|| format!("CKB 金额超出范围: {s}"))?;
-    if total == 0 || total > MAX_CKB_SHANNONS {
-        return Err(format!("CKB 金额超出范围（需在 (0, 100000000] CKB 内）: {s}"));
-    }
-    Ok(total)
-}
-
-/// Exact decimal cWBTC -> integer base units (`1 cWBTC = 100_000_000 base`,
-/// 8 decimals, same base scale as CKB shannons). Rejects >8 decimals, exponent
-/// notation, zero/negative values, and values whose base units overflow u64.
-fn parse_cwbtc(s: &str) -> Result<u64, String> {
-    let t = s.trim();
-    let bad = || format!("无效 cWBTC 代币数量（单位 cWBTC，需为普通十进制、最多 8 位小数，不支持科学计数法）: {s}");
-    if t.is_empty() || t.starts_with('-') || t.starts_with('+') {
-        return Err(format!("cWBTC 代币数量格式或范围非法: {s}"));
+        return Err(format!("{unit_label} 数值格式或范围非法: {s}"));
     }
     let (int_part, frac_part) = match t.split_once('.') {
         Some((i, f)) if !f.contains('.') => (i, f),
@@ -1027,11 +980,23 @@ fn parse_cwbtc(s: &str) -> Result<u64, String> {
     let total = whole
         .checked_mul(CKB_SHANNONS)
         .and_then(|v| v.checked_add(frac))
-        .ok_or_else(|| format!("cWBTC 代币数量 base 超出 u64 范围: {s}"))?;
-    if total == 0 {
-        return Err(format!("cWBTC 代币数量必须 > 0: {s}"));
+        .ok_or_else(|| format!("{unit_label} 数值超出 u64 范围: {s}"))?;
+    if total == 0 || total > max_base {
+        return Err(format!("{unit_label} 数值超出允许范围 (0, {max_base}] base: {s}"));
     }
     Ok(total)
+}
+
+/// Exact decimal CKB -> shannons (up to 8 decimals, <= 100,000,000 CKB).
+fn parse_ckb(s: &str) -> Result<u64, String> {
+    const MAX_CKB_SHANNONS: u64 = 100_000_000 * CKB_SHANNONS;
+    parse_exact_8dec_base(s, MAX_CKB_SHANNONS, "CKB 金额").map_err(|_| format!("无效或超范围 CKB 金额（需在 (0, 100000000] CKB 内、最多 8 位小数且不支持科学计数法）: {s}"))
+}
+
+/// Exact decimal cWBTC -> integer base units (`1 cWBTC = 100_000_000 base`,
+/// max 8 decimals, >0, base units must fit in u64).
+fn parse_cwbtc(s: &str) -> Result<u64, String> {
+    parse_exact_8dec_base(s, u64::MAX, "cWBTC 代币数量")
 }
 
 fn parse_outpoint(s: &str) -> Result<OutPoint, String> {
@@ -2407,10 +2372,12 @@ fn cmd_replenish(
 
 /// Bind `replenish` evidence public metadata (`asset`, input outpoints,
 /// per-output capacity/token_base, fee) to the decoded persisted `tx_hex`
-/// before any `status`/`resend` trust decision. In particular, changing
-/// `asset` between `ckb` and `cwbtc` (or editing `outputs`/`fee_shannons`)
-/// without rebuilding a valid signed tx fails closed here. Legacy `ckb`
-/// evidence produced by `execute` satisfies every check unchanged.
+/// before any `resend` trust decision. Note: this is a metadata-integrity
+/// binding (input `capacity_shannons` comes from evidence, cross-checked for
+/// fee self-consistency against `tx_hex` outputs; replay itself never trusts
+/// metadata for amounts — it only broadcasts the exact `tx_hex` whose raw
+/// hash matches `ev.tx_hash` and whose inputs are ledger-claimed). Legacy
+/// `ckb` evidence produced by `execute` satisfies every check unchanged.
 fn validate_replenish_evidence_tx_consistency(
     ev: &TxEvidence,
     tx: &ckb_types::packed::Transaction,
@@ -2440,7 +2407,7 @@ fn validate_replenish_evidence_tx_consistency(
     let mut has_token_out = false;
     for (i, (e_out, (out, data))) in ev.outputs.iter().zip(raw_outputs.iter().zip(raw_datas.iter())).enumerate() {
         let cap: u64 = out.capacity().unpack();
-        let actual_tok = if out.type_().to_opt().is_some() && data.raw_data().len() == 16 {
+        let actual_tok = if out.type_().to_opt().as_ref() == Some(&cwbtc_type_script()) {
             token_amount(data.raw_data().as_ref()).ok()
         } else {
             None
@@ -3439,17 +3406,28 @@ mod tests {
         let ok2: Vec<&str> = base.iter().copied().chain(["--count", "4", "--amount", "30062"]).collect();
         assert!(Cli::try_parse_from(ok2).is_ok());
 
-        // Missing denomination spec: clap requires --outputs or --count.
-        assert!(Cli::try_parse_from(base).is_err());
+        // Missing denomination spec: pure spec parser reports clear error.
+        let cli_missing = Cli::try_parse_from(base).unwrap();
+        if let Cmd::Replenish { asset, outputs, count, amount, token_amount, cell_capacity, .. } = &cli_missing.cmd {
+            assert!(parse_replenish_spec(*asset, outputs, *count, amount.as_deref(), token_amount.as_deref(), cell_capacity.as_deref()).is_err());
+        }
         // Mixing --outputs with --count/--amount is refused by clap.
         let mix: Vec<&str> = base.iter().copied().chain(["--outputs", "30062", "--count", "2", "--amount", "30062"]).collect();
         assert!(Cli::try_parse_from(mix).is_err());
-        // --count alone (without --amount or cwbtc params) / --amount alone refused.
-        assert!(Cli::try_parse_from(base.iter().copied().chain(["--amount", "30062"]).collect::<Vec<_>>()).is_err());
-        let argv: Vec<&str> = base.iter().copied().chain(["--count", "4"]).collect();
+        // --count alone / --amount alone refused by pure spec parser with clear error.
+        for extra in [["--count", "4"].as_slice(), ["--amount", "30062"].as_slice()] {
+            let argv: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+            let cli = Cli::try_parse_from(argv).unwrap();
+            if let Cmd::Replenish { asset, outputs, count, amount, token_amount, cell_capacity, .. } = &cli.cmd {
+                assert!(parse_replenish_spec(*asset, outputs, *count, amount.as_deref(), token_amount.as_deref(), cell_capacity.as_deref()).is_err());
+            }
+        }
+        // cwbtc missing --count must produce the --count guidance, NOT a bogus --outputs error.
+        let argv: Vec<&str> = base.iter().copied().chain(["--asset", "cwbtc", "--token-amount", "100", "--cell-capacity", "200"]).collect();
         let cli = Cli::try_parse_from(argv).unwrap();
         if let Cmd::Replenish { asset, outputs, count, amount, token_amount, cell_capacity, .. } = &cli.cmd {
-            assert!(parse_replenish_spec(*asset, outputs, *count, amount.as_deref(), token_amount.as_deref(), cell_capacity.as_deref()).is_err());
+            let err = parse_replenish_spec(*asset, outputs, *count, amount.as_deref(), token_amount.as_deref(), cell_capacity.as_deref()).unwrap_err();
+            assert!(err.contains("--count") && !err.contains("--outputs a"), "{err}");
         }
     }
 
