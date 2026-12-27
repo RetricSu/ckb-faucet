@@ -139,7 +139,7 @@ curl -fsS http://127.0.0.1:3000/api/config   # {"mode":"pudge-real","assets":["c
 - **库存不足与找零**：余额不足时申请保留 `queued` 并等待同热钱包补仓；找零回到本钱包后同样需满足确认深度才会被选中。程序不自动跨钱包调拨或补充热钱包。
 - **重播与超时**：发送器先持久化签名交易再广播；状态超时（`Unclear`）只记录证据并保持原状态，只有节点明确查无（`NotFound`）才按退避（30s 起、封顶 900s、上限 50 次）重播**同一份存库字节**。
 - **cWBTC 收款地址**：只接受标准 Pudge `secp256k1-blake160` sighash 锁（正确 code_hash、`hash_type=type`、20 字节 args，legacy 短地址与 CKB2021 全地址等价）；CKB 另接受 full-data / full-type 编码，拒绝主网与 multisig / ACP 短索引。
-- **旧 API 兼容**：`GET /api/claims/{id}`、`POST /api/claims`、`GET /api/config`、`GET /healthz` 已实现；旧站 `/claim_events` 等历史路由兼容不在本版范围内（见 [架构 §3](../docs/architecture.md)）。
+- **旧版 offckb**：`POST /claim_events` 返回 HTTP `410 Gone` 和 JSON 错误 `legacy_api_retired`，`detail` 提示升级到支持新版水龙头 API 的 offckb。该路由不会创建领取申请。offckb 0.5.1 遇到此响应时只显示 HTTP 状态码和请求 URL，可直接检查 JSON 响应查看完整提示。
 
 ## 8. 接口、额度与发送器状态机
 
