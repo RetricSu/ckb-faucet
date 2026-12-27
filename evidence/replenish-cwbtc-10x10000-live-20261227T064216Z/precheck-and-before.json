@@ -1,0 +1,124 @@
+{
+  "mode": "cwbtc 10x10000 replenish read-only precheck + before snapshot",
+  "chain": "ckb_testnet",
+  "rpc_tip": 23522260,
+  "indexer_tip": 23522260,
+  "online_service": {
+    "base_url": "https://faucet-new.nervos.org",
+    "healthz": {
+      "status": "ok"
+    },
+    "config": {
+      "assets": [
+        "ckb",
+        "cwbtc"
+      ],
+      "explorer": "https://testnet.explorer.nervos.org",
+      "mode": "pudge-real",
+      "network": "ckb_testnet"
+    },
+    "recent_claims_status_counts": {
+      "confirmed": 20
+    }
+  },
+  "secrets_file_mode": "0o600",
+  "source_issuer_lock_args": "0xee4f656e7099c2ce8a1ea97ece0cc83539443b6c",
+  "target_cwbtc_hot_lock_args": "0xb86125184c62e230b001502b2cf05cf88dbd4b96",
+  "protected_ckb_hot_lock_args": "0x3338175c2ce4a7c398b9b501b60185e6a217c55a",
+  "source_inventory": {
+    "total_live_cells": 2,
+    "cwbtc_token_cell_count": 1,
+    "cwbtc_token_total_base": "340282366920938463463340603267568211455",
+    "cwbtc_token_cells": [
+      {
+        "out_point": {
+          "tx_hash": "0x9987747163958bc29337cfd6d8bbc5f8bb713e86c6ba91757bebc59487be8cd1",
+          "index": "0x2"
+        },
+        "token_base": "340282366920938463463340603267568211455",
+        "capacity_shannons": "14600000000",
+        "confirmations": 418
+      }
+    ],
+    "plain_cell_count": 1,
+    "plain_total_shannons": "545399869323",
+    "plain_cells": [
+      {
+        "out_point": {
+          "tx_hash": "0x9987747163958bc29337cfd6d8bbc5f8bb713e86c6ba91757bebc59487be8cd1",
+          "index": "0x3"
+        },
+        "capacity_shannons": "545399869323",
+        "capacity_ckb": "5453.99869323",
+        "confirmations": 418
+      }
+    ],
+    "other_cell_count": 0
+  },
+  "target_cwbtc_hot_inventory_before": {
+    "total_live_cells": 6,
+    "cwbtc_token_cell_count": 5,
+    "cwbtc_token_total_base": "4000000000000",
+    "cwbtc_token_cells": [
+      {
+        "out_point": {
+          "tx_hash": "0x585907fd04065d03f02eee2dc413fe535e00344ae3f6b993a8d351f900d5b24a",
+          "index": "0x1"
+        },
+        "token_base": "3960000000000",
+        "capacity_shannons": "14600000000",
+        "confirmations": 22091
+      },
+      {
+        "out_point": {
+          "tx_hash": "0xf9fb6cb7e8ba8d78396d1f3aeaf5eb3bdffa7511769d275236884a55e372c5ed",
+          "index": "0x0"
+        },
+        "token_base": "10000000000",
+        "capacity_shannons": "19999997295",
+        "confirmations": 21936
+      },
+      {
+        "out_point": {
+          "tx_hash": "0x245612d3e3425ca0c983a8b1ec32c07f4f47008c8e7006d2bbc589c596585457",
+          "index": "0x0"
+        },
+        "token_base": "10000000000",
+        "capacity_shannons": "19999997295",
+        "confirmations": 21932
+      },
+      {
+        "out_point": {
+          "tx_hash": "0x9987747163958bc29337cfd6d8bbc5f8bb713e86c6ba91757bebc59487be8cd1",
+          "index": "0x0"
+        },
+        "token_base": "10000000000",
+        "capacity_shannons": "20000000000",
+        "confirmations": 418
+      },
+      {
+        "out_point": {
+          "tx_hash": "0x9987747163958bc29337cfd6d8bbc5f8bb713e86c6ba91757bebc59487be8cd1",
+          "index": "0x1"
+        },
+        "token_base": "10000000000",
+        "capacity_shannons": "20000000000",
+        "confirmations": 418
+      }
+    ],
+    "plain_cell_count": 1,
+    "plain_total_shannons": "499965399992390",
+    "plain_cells": [
+      {
+        "out_point": {
+          "tx_hash": "0x585907fd04065d03f02eee2dc413fe535e00344ae3f6b993a8d351f900d5b24a",
+          "index": "0x2"
+        },
+        "capacity_shannons": "499965399992390",
+        "capacity_ckb": "4999653.99992390",
+        "confirmations": 22091
+      }
+    ],
+    "other_cell_count": 0
+  }
+}

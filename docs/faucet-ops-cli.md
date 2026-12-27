@@ -8,7 +8,7 @@
 
 ## 在部署机执行
 
-正式版本使用独立镜像 `ghcr.io/retricsu/ckb-faucet-ops`。更新部署目录的 Compose 文件并在已有 `.env` 中设置与服务同一版本的 `FAUCET_OPS_IMAGE`，生产环境固定到运维镜像自己的 digest。以下命令在 `faucet/` 目录执行。直接指定服务名会启用 `ops` profile，日常 `docker compose up -d` 不会启动维护容器。
+正式版本使用独立镜像 `ghcr.io/retricsu/ckb-faucet-ops`。更新部署目录的 Compose 文件并在已有 `.env` 中设置与服务同一版本的 `FAUCET_OPS_IMAGE`，生产环境固定到运维镜像自己的 digest。`replenish --asset cwbtc`（cWBTC 代币补仓）从 **`v0.1.9`** 起包含在运维镜像中（`v0.1.8` 及更早镜像的 `replenish` 仅支持 `--asset ckb`；`main` 的 `compose.yaml` / `.env.example` 默认 `FAUCET_OPS_IMAGE` 已指向 `v0.1.9`）。外部运维机直接跑本地源码构建的 `faucet-ops` 也可执行 `replenish`（不依赖线上服务镜像版本）。以下命令在 `faucet/` 目录执行。直接指定服务名会启用 `ops` profile，日常 `docker compose up -d` 不会启动维护容器。
 
 ```sh
 docker compose --profile ops pull faucet-ops
@@ -71,6 +71,7 @@ docker run --rm -v "$PWD/keys:/keys:ro" -v faucet-ops-evidence:/evidence \
 - **私钥来源与落盘建议**：
   - 如果手上有裸 hex 私钥（如 `ckb-cli account export` 导出的 hex 私钥、自己的钱包备份）：用编辑器写入上面的 JSON，**立即 `chmod 600`**；避免把私钥直接贴在命令行参数里（会留在 shell history / `ps`）。
   - 本地开发/离线演练可用 `offckb accounts` 打印的 `privkey` 与 `address` 直接组成该 JSON（**offckb 内置账户私钥公开已知，仅限本地 devnet 测试，绝不能放真实资产**）。
+  - **静态加密保管与临时解密使用**：CLI 没有密码短语提示，不能直接把 `gpg`/`age` 等加密文件传给 `--secrets`。日常可把上述 `0600` JSON 加密归档存放；需要执行时先临时解密到受控目录（目录 `0700`、文件 `0600`）并传给 `--secrets`，完成发送与 `status` 确认后立即安全删除临时明文文件（如 `rm -P`），只保留密文。
 
 ## 常用命令
 
@@ -168,6 +169,13 @@ faucet-ops release --tag split-20261221 --confirm
     任何低于最小占用的粉尘找零都会被拒绝（报错非零退出），既不并入指定面额、也不把找零塞给目标热钱包。
 - **交易依赖与守恒不变量（`--send` 前强制复核）**：`cell_deps` 同时包含创世解析的 sighash dep 与固定 cWBTC code dep（`0xbf6fb538763efec2a70a6a3dcb7242787087e1030c4e7d86585bc63a9d337f5f#0`、`dep_type=code`，来自 `pudge_cwbtc::cwbtc_cell_dep()`），witness 采用标准单 sighash 锁组签名结构（1 份 65 字节签名 lock + 其余输入空 witness）。广播前（dry-run 也执行）逐笔断言：目标前 N 枚输出面额/容量/type 精确且回 `dest_lock`、找零方向与最小容量合规、输入全为合法目标资产/普通 CKB cell、**代币守恒**（`Σ代币输入 == Σ目标代币输出 + Σ代币找零`，零增发零烧毁）、**容量守恒**（`Σ容量输入 == Σ容量输出 + fee_shannons`）以及 `fee_shannons ≤ --max-fee-ckb`。
 - **为什么不需要 `--sender-paused-ack` / 停发送器**：所有输入都来自出资钱包 lock，线上发送器只挑热钱包 lock 的 UTXO，两边输入集合天然 100% 不相交；同时 CLI 拒绝 `--to` 与 `--secrets` 推导 lock 相同的自转（那等于原地拆热钱包 cell，必须走 `split` 维护窗口）。
+- **大额 / 多批补仓与容量自检（2026-12-27 真实链实测补充）**：
+  - **目标 CKB 容量由出资钱包承担**：`--asset cwbtc` 热钱包收到的 `N × cell-capacity` CKB 容量全部来自出资钱包输入（代币 cell 自带容量优先承接、不足部分由出资钱包普通 CKB 输入补足），热钱包只进不出；出资钱包普通找零必须 `≥61 CKB`（扣除手续费后）且代币找零容量 `≥146 CKB`。选 `--count` 前先用下面口径估算普通 CKB 是否够（或直接 dry-run 看精确计划/缺口报错）：
+    - 有代币找零时：`普通 CKB 最低需求 ≈ max(0, N×C - 输入代币cell容量合计 + 146) + 61 + 预置手续费(0.000006 CKB)`（其中 `N×C` 单位都是 CKB）；估算误差以 `finalize_detail` 精确序列化估费为准。
+    - **实测案例**：某出资钱包在补过一次后只剩 1 枚 `5,453.99869323 CKB` 普通 cell 和 1 枚 `146 CKB` 容量的代币找零 cell。此时补 `--count 100 --token-amount 1000 --cell-capacity 200`（100 枚 × 200 CKB = `20,000 CKB` 目标容量），dry-run 报需普通 CKB `20,061.000006 CKB`、**缺约 `14,607 CKB`** 而拒绝；即使 `--cell-capacity` 降到下限 `146` 也需 `14,661.000006 CKB`。改为 **`--count 10 --token-amount 10000 --cell-capacity 200`**（10 枚 × 10,000 cWBTC = **同样总额 100,000 cWBTC**，但目标容量总额降为 `2,000 CKB`）后 dry-run 与 `--send` 均顺利通过。
+  - **面额大小与 cell 枚数取舍**：`--count` 单笔上限 `1000`。补同样代币总量时，少枚大面额（如 10 枚 × 10,000 cWBTC）占用容量和交易体积更小，但线上每次发放固定 100 cWBTC，发送器首次组批需切分大 cell 并产生找零，**找零 cell 需重新等满 4 确认才可再花**；面向高频连续发放备货，优先用标准发放面额多枚（如 `--token-amount 100 --cell-capacity 200`）增加独立 UTXO 输入位。
+  - **多批连续补仓需等前批找零确认**：出资钱包若原有 cell 不多、主要靠上一批找零继续补下一批，注意上一批找零在满 `--min-confirmations`（默认 **4**）前不会被自动选币选中（否则下一笔会报「代币不足 / 普通 CKB 容量不足」并安全拒绝）。多批时**每批用不同 `--tag`**、**共用同一个 `--evidence-dir`**，上一笔 `status` 到 `Committed` 后确认已满 4 个确认再发下一笔（Pudge 约 8 秒一块，4 确认约半分钟到一分钟）。
+  - **大额单笔手续费**：手续费按最终交易序列化大小估算，默认硬顶 `--max-fee-ckb 0.01`。`--count` 接近 1000 时交易变大，若估费超过 `--max-fee-ckb` 会在签名/广播前直接失败退出（绝不超上限发送），确认费用合理后可显式调大 `--max-fee-ckb`。
 - **闭环与中断续跑（`ckb` 与 `cwbtc` 完全一致）**：`--send` 只用出资钱包私钥签名，沿用 `<tag>.json` 原子防覆盖落盘（记录 `kind="replenish"`、`asset`（`"ckb"` 或 `"cwbtc"`）、输入 outpoint/容量/代币 base、每个输出的容量与 `token_base`、锁归属、`fee_shannons` 等公开字段）→ `.pending/<出资钱包>.json` 台账认领（台账项记录 `tag`、`tx_hash`、`kind` 等字段，按出资钱包 lock 稳定键）→ 广播并核对节点返回哈希与本地 `tx_hash` 一致 → `status` 确认后自动清台账 / 响应不明或进程中断后 `resend` 重播原字节 / 人工核查后 `release --tag ... --confirm` 释放。`status` 在查询链上状态前先本地解码 `tx_hex` 并校验 `blake2b_256(raw_tx) == ev.tx_hash`（防止把证据里的 `tx_hash` 篡改成另一笔已确认交易后误清原交易在途占用），返回 `Committed` 时在 `WalletLock` 内只清除 `tag`、`tx_hash` 与 `tx_hex` 实际输入 outpoint **全部匹配**的台账项（任一同 tag 台账项不符则报错保留全部占用）。免 `--sender-paused-ack` 重播要求**证据 `kind` 与台账每一项认领记录的 `kind` 同时为 `"replenish"`**（防止篡改证据 JSON 的 `kind` 让已认领的 `split`/`sweep` 免 ack 重播；旧版台账无 `kind` 字段时同样 fail-closed 要求 ack），且来源 lock 当前未命中本机已挂载/环境配置的受保护热钱包。此外，`resend` 在广播前还会校验证据公开元数据与存盘 `tx_hex` 一致（输入 outpoint 逐一匹配、每个输出容量与 `token_base` 逐一匹配、`asset` 必须是合法值且与实际交易是否含 cWBTC 代币输出及 cWBTC code dep 一致、`fee_shannons` 与输入输出容量差一致）——因此**篡改证据 `asset`（如 `cwbtc` 改成 `ckb` 或未知值）同样直接失败退出，不会绕过保护，也绝不会触发按新参数重建交易**（`resend` 始终只重发存盘 `tx_hex` 原字节）。旧版 `asset="ckb"` 证据无需迁移即可被新版 `status`/`resend`/`release` 正常处理。
 - **未认领证据窗口（fail-closed）**：`--send` 先原子写 `<tag>.json` 再在 flock 内原子认领 `.pending`。若进程恰在这两步之间被 SIGKILL，或认领时发现输入已被其他 tag 抢占：证据文件已存在但**台账没有该 tag 的认领**，`status` 查链返回 `Unknown`（退出码 3），`resend` 会因台账缺失或归属冲突**拒绝重播**（台账完全无此输入时报 `不在待定台账…`；输入已被其他 tag 认领时报 `现属 tag … 与证据 tag … 不符`——都是正确的防双花保护，绝不重播无台账保护或归他人占用的输入）。处置方式：核对链上 `get_transaction`/`get_live_cell` 确认该 `tx_hash` 未被节点接收（并查明输入实际被哪个 tag 认领，勿动他人占用），确认未上链后**换一个新 tag** 重新 dry-run 发起；旧 `<tag>.json` 留档不覆盖。
 
@@ -195,11 +203,14 @@ docker compose run --rm \
 
 后续可选增强：跨 tag 的累计费用预算台账（在每次广播前汇总 evidence fee_shannons 并拦截超限），当前单笔费用由 `--max-fee-ckb`（默认 0.01 CKB）硬顶 + 人工费用台账约束。
 
-**当前范围与边界（明确未做的事）**：
+**当前范围与边界**：
 - `--asset cwbtc` 仅支持固定的 **Pudge cWBTC** type script（`code_hash`/`args` 钉死常量），不支持任意其他 xUDT/sUDT 代币类型；热钱包普通 CKB 容量补充仍走 `--asset ckb`。
 - **不自动触发补仓**：`faucet-ops` 始终是人工授权后显式运行的 CLI，服务守护进程不会自动调用它。
 - **跨机/跨卷 `.pending` 边界不变**：`.pending` 台账只保护共享同一 `--evidence-dir` 的进程；不同机器或不同空证据卷之间仍需运维纪律避免对同一出资钱包并发补资。
-- **本次交付未在真实链上执行 `--asset cwbtc --send` 实测**（离线测试全部在 loopback `pudge_stub` 上完成，stub 不执行链上 xUDT/secp256k1 脚本验证；交易构造、cell_deps、16 字节 LE data 与签名结构复用已通过真实链验证的 `assemble`/`PudgeSecrets::sign`/`pudge_cwbtc` 常量）。真实上线使用仍需两个独立授权步骤：① 合并本 PR 并构建/发布新版运维镜像（`Dockerfile.ops`）；② 人类另行授权在真实 Pudge 测试网/线上热钱包用外部持币钱包做小额 `--asset cwbtc --send` 实测。
+- **真实链验证状态（2026-12-27 已补齐并发布 `v0.1.9`）**：PR #32 交付当时仅在 `pudge_stub` 完成离线验证；此后已①发布包含 `replenish --asset cwbtc` 的运维镜像 `ghcr.io/retricsu/ckb-faucet-ops:v0.1.9`（GitHub Actions `faucet-release` run `52066646339` 全绿），②经人类授权在 Pudge 测试网对线上 cWBTC 热钱包完成真实链 `--asset cwbtc --send` 实测两笔，均 `Committed` 并满 4 确认、逐枚 `get_live_cell` 核验 `live` 与面额/容量/lock 精确匹配、代币零增发零烧毁且找零只回出资钱包：
+  - 小额标准面额 `--count 2 --token-amount 100 --cell-capacity 200`（+200 cWBTC）：`tx_hash = 0x9987747163958bc29337cfd6d8bbc5f8bb713e86c6ba91757bebc59487be8cd1`（block `23521843`，fee `2,705` shannons），报告见 [`../evidence/replenish-cwbtc-live-report-2026-12-27.md`](../evidence/replenish-cwbtc-live-report-2026-12-27.md)。
+  - 少枚大额总量 `--count 10 --token-amount 10000 --cell-capacity 200`（10 × 10,000 cWBTC = +100,000 cWBTC）：`tx_hash = 0x7690dba3b6e55cea62fa85a225805b07f2bff20379c9e76f120ccf0914d0a666`（block `23522267`，fee `3,794` shannons），报告见 [`../evidence/replenish-cwbtc-10x10000-live-report-2026-12-27.md`](../evidence/replenish-cwbtc-10x10000-live-report-2026-12-27.md)。
+  - 说明：两次线上真实链实测均由授权的外部出资钱包在独立运维机发起（无 `--sender-paused-ack`、未停线上发送器、未使用热钱包私钥），补后「线上发送器实际切分发出新补 cell」的自然出金未额外制造测试领取单验证；后续每次生产补仓仍须按 runbook 走人工审批授权，不因已完成演练而免除单次授权。
 
 全局参数：`--rpc` / `--indexer`（默认公开 Pudge 端点，每次启动校验链名+钉死创世哈希）、`--min-confirmations`（默认 4）、`--db`（只读打开 faucet SQLite，排除全部保留输入）、`--sender-paused-ack`（仅 `split --send` / `sweep --send` 及这两类 tag 的 `resend` 必选；`replenish --send` 从不检查该参数；replenish 的 `resend` 在证据与台账 `kind` 均为 `replenish` 且来源非本机当前受保护热钱包时不需要该参数，若台账/证据不符或命中当前受保护热钱包则仍需 `--sender-paused-ack`）、`--cell-dep-file`（缓存 sighash dep，跳过 ~2.3MB 创世块下载）、`--evidence-dir`（证据目录，原生默认 `./faucet-ops-evidence`，镜像通过 `FAUCET_OPS_EVIDENCE_DIR` 默认使用 `/evidence`；证据与 `.pending/` 台账子目录分放，互不覆盖）。
 
