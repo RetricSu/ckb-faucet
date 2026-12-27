@@ -1670,7 +1670,7 @@ fn assert_claimed_locked(
     let pending = load_pending_strict(dir, wallet_address)?;
     for id in ids {
         match pending.get(id) {
-            Some(e) if e.tag == tag && e.tx_hash == tx_hash => {}
+            Some(e) if e.tag == tag && e.tx_hash.eq_ignore_ascii_case(tx_hash) => {}
             Some(e) if e.tag == tag => {
                 return Err(format!(
                     "输入 {} 的台账 tx_hash {} 与证据 tx_hash {} 不符；拒绝重播，保持人工核查",
@@ -2403,9 +2403,22 @@ fn validate_replenish_evidence_tx_consistency(
     if ev.outputs.len() != raw_outputs.len() || raw_datas.len() != raw_outputs.len() {
         return Err("证据 outputs 数量与存盘 tx_hex 输出数量不符（疑似篡改）".into());
     }
+    let self_lock = lock_from_address_str(&ev.wallet_address)?;
+    let dest_lock = match ev.destination_address.as_deref() {
+        Some(addr) => Some(lock_from_address_str(addr)?),
+        None => None,
+    };
     let mut out_cap: u64 = 0;
     let mut has_token_out = false;
     for (i, (e_out, (out, data))) in ev.outputs.iter().zip(raw_outputs.iter().zip(raw_datas.iter())).enumerate() {
+        let expected_lock = match e_out.lock.as_str() {
+            "self" => &self_lock,
+            "destination" => dest_lock.as_ref().ok_or("证据输出标记 destination 但缺少 destination_address")?,
+            other => return Err(format!("证据 outputs[{i}] lock 标签非法: {other:?}")),
+        };
+        if out.lock() != *expected_lock {
+            return Err(format!("证据 outputs[{i}] lock 归属标签与存盘 tx_hex 实际输出 lock 不符（疑似篡改）"));
+        }
         let cap: u64 = out.capacity().unpack();
         let actual_tok = if out.type_().to_opt().as_ref() == Some(&cwbtc_type_script()) {
             token_amount(data.raw_data().as_ref()).ok()
@@ -3628,7 +3641,9 @@ mod tests {
         let tx = built.view.data();
         let mk_ev = |asset: &str, view: &TransactionView| TxEvidence {
             tag: "t".into(), kind: "replenish".into(), asset: asset.into(), network: "ckb_testnet".into(),
-            rpc: "http://x".into(), wallet_address: "w".into(), destination_address: None,
+            rpc: "http://x".into(),
+            wallet_address: faucet::pudge_cwbtc::pudge_address_of_lock(&self_lock),
+            destination_address: Some(faucet::pudge_cwbtc::pudge_address_of_lock(&dest_lock)),
             inputs: inputs.iter().map(|c| EvidenceCell { outpoint: Some(c.id()), capacity_shannons: c.capacity, token_base: c.token_base(), lock: "self".into() }).collect(),
             outputs: view.outputs().into_iter().zip(view.outputs_data().into_iter()).map(|(o, d)| EvidenceCell {
                 outpoint: None,
@@ -3655,6 +3670,9 @@ mod tests {
         let mut bad4 = ev_cwbtc.clone();
         bad4.fee_shannons += 1;
         assert!(validate_replenish_evidence_tx_consistency(&bad4, &tx).is_err());
+        let mut bad5 = ev_cwbtc.clone();
+        bad5.outputs[0].lock = "self".into();
+        assert!(validate_replenish_evidence_tx_consistency(&bad5, &tx).is_err(), "lock label tamper must fail");
 
         // Plain CKB replenish evidence consistency + cwbtc asset flip.
         let ckb_in = vec![indexed_cell(5, 100_000, None)];
