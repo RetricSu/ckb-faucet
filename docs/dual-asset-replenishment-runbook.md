@@ -11,7 +11,7 @@
 | 问题 | 判定与动作 |
 | --- | --- |
 | **什么时候补？** | 同时满足：① 对应资产 `queued_claims > 0`；② `max_fundable_queued_claims < batch_candidate_claims`（下一批凑不满，含 `= 0`）。`no_queued_claims`（无排队）时不补；若 `max_fundable_queued_claims = batch_candidate_claims < queued_claims`（如能发满 100 笔、第 101 笔起排队），报告会出现 `queued_backlog_exceeds_current_fundable_prefix_partial_batch_only`，属于正常下一批等待，无需立即补仓；只有连当前批上限都装不满且水位不足时才追加。 |
-| **补哪个钱包、什么资产？** | **看钱包，不看申请资产名**：<br>① CKB 申请卡住 → 只往**原生 CKB 热钱包**补**普通 CKB**（首选 `faucet-ops replenish --asset ckb --to <CKB热钱包地址>`，见 §3.5）；<br>② cWBTC 代币不足 → 往**专用 cWBTC 热钱包**补 **Pudge cWBTC 代币 cell**（`replenish --asset cwbtc` 首期未开放，走 §3.2 外部持币钱包转代币 cell）；<br>③ cWBTC 容量/手续费不足 → 往**同一专用 cWBTC 热钱包**补**普通 CKB**（首选 `faucet-ops replenish --asset ckb --to <cWBTC热钱包地址>`，只补普通 CKB 即可，无需 cWBTC 热钱包私钥）。<br>两个热钱包 lock script 必须不同；`replenish` 要求**外部出资钱包**与目标热钱包 lock 不同（拒绝自转），严禁把热钱包自己的余额当作外部补资来源空转。 |
+| **补哪个钱包、什么资产？** | **看钱包，不看申请资产名**：<br>① CKB 申请卡住 → 只往**原生 CKB 热钱包**补**普通 CKB**（首选 `faucet-ops replenish --asset ckb --to <CKB热钱包地址>`，见 §3.5）；<br>② cWBTC 代币不足 → 往**专用 cWBTC 热钱包**补 **Pudge cWBTC 代币 cell**（首选 `faucet-ops replenish --asset cwbtc --count N --token-amount T --cell-capacity C --to <专用cWBTC热钱包地址>` 外部持币钱包直转，授权后加 `--send`，见 §3.5；§3.2 仓库外手工工具为备选）；<br>③ cWBTC 容量/手续费不足 → 往**同一专用 cWBTC 热钱包**补**普通 CKB**（首选 `faucet-ops replenish --asset ckb --to <cWBTC热钱包地址>`，只补普通 CKB 即可，无需 cWBTC 热钱包私钥）。<br>两个热钱包 lock script 必须不同；`replenish` 要求**外部出资钱包**与目标热钱包 lock 不同（拒绝自转），严禁把热钱包自己的余额当作外部补资来源空转。 |
 | **待谁确认？** | 值班运维盘点并出具《补仓方案单》 → **`<待填：补仓授权人/值班负责人>`** 审批 → **`<待填：资方/出金钱包负责人>`**（外部储备/运维出资钱包的负责人）核对出金来源与余额 → **`<待填：签名与广播执行人>`** 在受控环境执行（`replenish` 执行人只需持有**外部出资钱包** 0600 JSON，不需要热钱包私钥）。角色未定前一律视为未授权，只读停手。 |
 | **什么时候算完成？** | ① 新补 outpoint 出现在盘点 `available_cells`（确认数 ≥ 门槛且索引已追平，不在 `unconfirmed_cells`）；② `max_fundable_queued_claims > 0`；③ 恢复发送器后，新批次输入与旧在途输入**零交集**，旧批次按原哈希推进不重发；④ 全部确认后再次盘点，`queued_claims=0`、在途清零、找零回到同一热钱包，脱敏记录归档。 |
 
@@ -117,7 +117,7 @@ docker compose up -d --no-deps faucet
 | 缺口 | 发生钱包 | 盘点特征（合成演练实测） | `stop_reasons` 关键项 | 正确补仓动作 |
 | --- | --- | --- | --- | --- |
 | **A. 原生 CKB 不足** | 原生 CKB 热钱包 | 排队 1 笔（10,000 CKB）：可用 cell = 0 → `no_available_ckb_cells_replenish_same_wallet`；或仅有 1 枚 5,000 CKB cell → `insufficient_ckb_for_outputs_min_change_and_fee`，`max_fundable=0` | `no_available_ckb_cells_replenish_same_wallet` 或 `insufficient_ckb_for_outputs_min_change_and_fee` | 只往**原生 CKB 热钱包**补**普通 CKB**（无 type script、空 data）。单枚 cell 建议 `≥ 目标收款额 + 61 CKB + 费用余量`（如 10,000 CKB 面额批次补 20,000 CKB） |
-| **B. cWBTC 代币不足** | 专用 cWBTC 热钱包 | 可用普通 CKB 充足（如 2,000 CKB），但 `available_token_cwbtc = 0`（或 `< 100`），`max_fundable=0` | `insufficient_cwbtc_token_balance_replenish_token` | 往**专用 cWBTC 热钱包**补固定 Pudge cWBTC 代币 cell（如 1 枚 `100 cWBTC @ 200 CKB`）；**只补普通 CKB 无法解决** |
+| **B. cWBTC 代币不足** | 专用 cWBTC 热钱包 | 可用普通 CKB 充足（如 2,000 CKB），但 `available_token_cwbtc = 0`（或 `< 100`），`max_fundable=0` | `insufficient_cwbtc_token_balance_replenish_token` | 往**专用 cWBTC 热钱包**补固定 Pudge cWBTC 代币 cell（首选 `faucet-ops replenish --asset cwbtc --count N --token-amount T --cell-capacity C --to <cWBTC热钱包ckt1地址>`，如 `--count 1 --token-amount 100 --cell-capacity 200` 补 1 枚 `100 cWBTC @ 200 CKB`，外部持币钱包直转；**只补普通 CKB 无法解决**） |
 | **C. cWBTC 钱包普通 CKB 容量/手续费不足** | 专用 cWBTC 热钱包 | 代币够（如 `100 cWBTC`），但全部可用容量只有 `200 CKB`（代币 cell 自带容量），`max_fundable=0` | `insufficient_ckb_capacity_for_recipients_token_change_plain_change_and_fee` | 往**同一专用 cWBTC 热钱包**补**普通 CKB**（首选 `faucet-ops replenish --asset ckb --to <cWBTC热钱包ckt1地址> --outputs ...`，如 +2,000 CKB；或补高容量代币 cell）；**只补 CKB 热钱包无效** |
 
 **cWBTC 单批保守容量预检公式**（与发送器 `select_cwbtc_prefix` 一致，盘点直接复用）：
@@ -143,8 +143,9 @@ docker compose up -d --no-deps faucet
 ## 3. 人工补仓执行步骤
 
 > **两条路径分工**：
-> - **普通 CKB 补仓 / 预拆备货（缺口 A 与缺口 C，日常首选）**：走 **§3.5 `faucet-ops replenish`** —— 外部出资钱包直转 N 枚独立面额普通 CKB cell 到目标热钱包，**无需暂停发送器、无需维护窗口、无需热钱包私钥、无需 `--sender-paused-ack`**。日常「预拆备货」与「补仓」合并为同一个动作，热钱包原地 `split`（需维护窗口）与 #25 的运行时动态暂停降为兜底场景。
-> - **cWBTC 代币 cell 补仓（缺口 B，`replenish --asset cwbtc` 后续版本补齐前）与热钱包原地 `split`/`sweep`**：走 §3.1 → §3.2（仓库外受控签名工具转代币 cell）或 [`faucet-ops-cli.md`](faucet-ops-cli.md) 的维护窗口流程，签名与广播须取得**后续单独明确授权**。
+> - **普通 CKB 补仓 / 预拆备货（缺口 A 与缺口 C，日常首选）**：走 **§3.5 `faucet-ops replenish --asset ckb`** —— 外部出资钱包直转 N 枚独立面额普通 CKB cell 到目标热钱包，**无需暂停发送器、无需维护窗口、无需热钱包私钥、无需 `--sender-paused-ack`**。日常「预拆备货」与「补仓」合并为同一个动作，热钱包原地 `split`（需维护窗口）与 #25 的运行时动态暂停降为兜底场景。
+> - **cWBTC 代币 cell 补仓（缺口 B，首选）**：走 **§3.5 `faucet-ops replenish --asset cwbtc --count N --token-amount T --cell-capacity C`** —— 由持有 cWBTC 的**外部出资钱包**把 N 枚固定面额的 Pudge cWBTC 代币 cell（指定 `--cell-capacity` CKB 容量，≥146 CKB）直接补到专用 cWBTC 热钱包，代币找零与普通 CKB 找零都只回出资钱包自身；同样**不需要热钱包私钥、不需要停发送器、不需要 `--sender-paused-ack`**，默认 dry-run，取得单独明确授权后加 `--send`。签名与广播均须取得授权。
+> - **仓库外手工工具备选与热钱包原地 `split`/`sweep`（兜底）**：当外部持币方不用 `replenish --asset cwbtc` 而改用其自有钱包/受控签名工具转 cWBTC 代币 cell 时走 §3.1 → §3.2；热钱包原地 `split`/`sweep` 遵循 [`faucet-ops-cli.md`](faucet-ops-cli.md) 的维护窗口流程。所有广播均须取得**后续单独明确授权**。
 
 ### 3.1 补前核对（地址、网络、缺口）
 
@@ -154,11 +155,11 @@ docker compose up -d --no-deps faucet
 - [ ] **在途对账**：记录补前快照：可用 outpoint 列表、`in_flight_batches` 的 `tx_hash` 与节点状态、`unconfirmed_cells`、`skipped_cells`。`replenish` 路径**无需暂停发送器**，直接只读执行 `inventory_snapshot` 即可（服务运行中读到的是相邻时刻快照，但外部出资 lock 与热钱包输入不相交，不影响补资安全性）；仅维护窗口内的原地 `split`/`sweep` 需要暂停排空。
 - [ ] **编制《补仓方案单》**（示例数字均为演练值，非生产建议）：
   - 目标钱包地址、资产类型（普通 CKB / Pudge cWBTC xUDT）、金额与 cell 容量（如 CKB `4 × 30,062 CKB`，或 cWBTC `100 cWBTC @ 200 CKB` + 普通 CKB `2,000 CKB`）；
-  - 出资来源钱包地址与输入来源（`replenish` 自动从出资钱包选未确认数不足/非普通 CKB/`.pending`/`--db` 占用之外的普通 CKB，CLI 会对选中输入逐枚 `get_live_cell` 复核）、预估手续费（硬上限 `0.01 CKB`）、找零去向（`replenish` 回**出资钱包自身**且拒绝 `<61 CKB` 找零；热钱包内 `split` 回热钱包）。
+  - 出资来源钱包地址与输入来源（`replenish --asset ckb` 自动从出资钱包选未确认数不足/非普通 CKB/`.pending`/`--db` 占用之外的普通 CKB cell；`replenish --asset cwbtc` 额外选取出资钱包中合法的固定 Pudge cWBTC 代币 cell 与普通 CKB cell，CLI 对选中输入逐枚 `get_live_cell` 复核）、预估手续费（硬上限 `0.01 CKB`）、找零去向（`replenish` 一律回**出资钱包自身**——`--asset ckb` 为 ≥61 CKB 普通 CKB 找零；`--asset cwbtc` 为 ≥146 CKB 的代币找零（仅当输入代币 > 目标代币时）+ ≥61 CKB 的普通 CKB 找零，均不留粉尘；热钱包内 `split` 回热钱包）。
 
-### 3.2 授权签名与广播（仓库外受控执行：cWBTC 代币 cell 补仓路径）
+### 3.2 授权签名与广播（仓库外受控手工工具备选路径：cWBTC 代币 cell 外部转账）
 
-> 普通 CKB 补仓优先走 §3.5 `faucet-ops replenish`；本节适用于 `replenish --asset cwbtc` 尚未支持期间的 **cWBTC 代币 cell（缺口 B）** 外部转账。若用 `faucet-ops split`/`sweep` 做热钱包内操作，遵循 [`faucet-ops-cli.md`](faucet-ops-cli.md) 的维护窗口与 `--sender-paused-ack` 要求。
+> 缺口 B 的日常首选是 §3.5 `faucet-ops replenish --asset cwbtc`（由外部持币钱包一条 CLI 直转指定面额与容量的 cWBTC 代币 cell，自带参数互斥、守恒与台账闭环）。本节保留给**不使用 `replenish --asset cwbtc`、而由外部持币方用仓库外受控钱包工具手工转代币 cell** 的备选场景。若用 `faucet-ops split`/`sweep` 做热钱包内操作，遵循 [`faucet-ops-cli.md`](faucet-ops-cli.md) 的维护窗口与 `--sender-paused-ack` 要求。
 
 1. 值班运维将《补仓方案单》提交 **`<待填：补仓授权人>`** 与 **`<待填：资方/出金负责人>`** 审批。
 2. 授权签名执行人使用受控钱包工具构造交易并复核：
@@ -191,11 +192,14 @@ docker compose up -d --no-deps faucet
 
 ### 3.5 日常首选：`faucet-ops replenish` 外部出资一笔多输出直转
 
-**原理**：外部储备/运维出资钱包用**一笔交易**直接向目标热钱包 lock 转出 N 枚指定面额的普通 CKB cell，另向**出资钱包自身**退回 1 枚找零（手续费从找零扣，找零 `<61 CKB` 直接拒绝）。完全不用热钱包私钥，也不与线上发送器争输入。
+**原理**：外部储备/运维/持币出资钱包用**一笔交易**直接向目标热钱包 lock 转出 N 枚指定面额的 cell（`--asset ckb` 为普通 CKB cell，`--asset cwbtc` 为固定 Pudge cWBTC 代币 cell），另向**出资钱包自身**退回找零（手续费只从最后一枚普通 CKB 找零扣）。完全不用热钱包私钥，也不与线上发送器争输入。
 
 适用目标钱包（`--to` 都传公开 `ckt1...` 地址字符串即可，不挂载热钱包密钥）：
-- **缺口 A（原生 CKB 不足）**：`--to` 填**原生 CKB 热钱包**地址；
-- **缺口 C（cWBTC 热钱包普通 CKB 容量/手续费不足）**：`--to` 填**专用 cWBTC 热钱包**地址（`--asset` 仍为 `ckb`，因为补的是普通 CKB cell）。
+- **缺口 A（原生 CKB 不足）**：`--to` 填**原生 CKB 热钱包**地址，`--asset ckb`；
+- **缺口 C（cWBTC 热钱包普通 CKB 容量/手续费不足）**：`--to` 填**专用 cWBTC 热钱包**地址（`--asset` 仍为 `ckb`，因为补的是普通 CKB cell）；
+- **缺口 B（cWBTC 代币不足）**：`--to` 填**专用 cWBTC 热钱包**地址，`--asset cwbtc`，并用 `--count N --token-amount T --cell-capacity C` 指定枚数、每枚代币数量（单位 **cWBTC**）与每枚 cell 的 CKB 容量（单位 **CKB**，≥146）。
+
+> **单位红线（切勿把 CKB 当成 cWBTC）**：`--token-amount` 是**代币数量，单位 cWBTC**（如 `100` = 100 cWBTC = `10,000,000,000` base，最多 8 位小数且 `>0`）；`--cell-capacity` 是**该枚代币 cell 携带的 CKB 容量，单位 CKB**（如 `200` = 200 CKB 容量，必须 `≥146` CKB 且满足目标锁脚本实际占用）。`--asset cwbtc` 下禁用 `--outputs`/`--amount`（它们是 `--asset ckb` 的 CKB 面额参数），`--asset ckb` 下也禁用 `--token-amount`/`--cell-capacity`。
 
 **执行步骤**（可在独立运维机或部署机上执行；密钥文件权限必须 `0600`）：
 
@@ -219,9 +223,19 @@ docker compose up -d --no-deps faucet
      --asset ckb --count 4 --amount 30062 \
      --tag replenish-YYYYMMDD-01 \
      --rpc https://testnet.ckb.dev --indexer https://testnet.ckb.dev/indexer
+
+   # 方式三（缺口 B：补 cWBTC 代币）：外部持 cWBTC 钱包补 10 枚「100 cWBTC @ 200 CKB」代币 cell
+   # --token-amount 单位 cWBTC（代币数量），--cell-capacity 单位 CKB（cell 容量，≥146 CKB）
+   faucet-ops replenish \
+     --secrets /path/to/external-cwbtc-holder-wallet.json \
+     --to ckt1qz...专用cWBTC热钱包地址... \
+     --asset cwbtc --count 10 --token-amount 100 --cell-capacity 200 \
+     --tag replenish-cwbtc-YYYYMMDD-01 \
+     --protect-address <CKB热钱包地址> --protect-address <cWBTC热钱包地址> \
+     --rpc https://testnet.ckb.dev --indexer https://testnet.ckb.dev/indexer
    ```
 
-   核对输出中的：来源签名钱包地址 == 审批的**出资钱包**（不是热钱包！）、目标地址 == 审批的目标热钱包、恰好 N 枚 `-> destination` 输出且面额与方案单一致、1 枚 `-> self` 找零 `≥61 CKB`、手续费 `<= --max-fee-ckb`（默认 `0.01` CKB）。dry-run 不写 `<tag>.json`、不占 `.pending`、不广播（失败非零退出）。
+   核对输出中的：来源签名钱包地址 == 审批的**外部出资钱包**（不是热钱包！）、目标地址 == 审批的目标热钱包、恰好 N 枚 `-> destination` 输出（`--asset ckb` 为指定 CKB 面额普通 cell；`--asset cwbtc` 为指定 cWBTC 面额、指定 CKB 容量的 Pudge 代币 cell）以及找零明细（`--asset ckb`：1 枚 `-> self` 普通找零 `≥61 CKB`；`--asset cwbtc`：按需 1 枚 `-> self` 代币找零 `>=146 CKB` 且代币余额符合预期 + 1 枚 `-> self` 普通 CKB 找零 `≥61 CKB`，目标热钱包绝不收找零）、代币与容量守恒摘要、手续费 `<= --max-fee-ckb`（默认 `0.01` CKB）和选币跳过摘要。dry-run 不签名、不写 `<tag>.json`、不占 `.pending`、不广播（失败非零退出）。
 3. **发送（加 `--send`，不加 `--sender-paused-ack`）**：把上面命令原样加 `--send` 执行。CLI 只用 `--secrets` 出资钱包私钥签名；先把签名交易原子防覆盖写入 `<tag>.json` 并在 `.pending/`（按**出资钱包**键）认领输入，再广播并核对节点返回哈希与本地一致。
    - **不要**在另一台机器或另一个空 `--evidence-dir` 对同一出资钱包换 tag 重跑同一批补资（跨实例无法共享 `.pending` 台账，链上未确认前重签有双花尝试风险）。
 4. **跟踪确认（无需重启/恢复任何容器）**：
@@ -237,7 +251,7 @@ docker compose up -d --no-deps faucet
    - **落盘后、认领完成前中断，或认领时输入已被其他 tag 抢占**：`<tag>.json` 已存在但 `.pending` **没有该 tag 的认领**（或只有部分同 tag 条目但输入不全在台账）。此时 `status` 显示 `Unknown`（退出码 3），`resend` 会**拒绝重播**：台账完全无此输入时报 `不在待定台账…`，输入已被其他 tag 认领时报 `现属 tag … 与证据 tag … 不符`。这是正确的防双花保护：先用链上 `get_transaction` 核对 `tx_hash` 未被节点接收，查看 `.pending` 台账确认这些输入实际被哪个 tag 占用（不要 `release` 他人的占用 tag），确认未上链后用**新 tag** 重新 dry-run 发起；旧 `<tag>.json` 留档不覆盖。同理，`release` 过的 tag 或被人为篡改过台账 `kind`/`tag` 的证据，`resend` 同样拒绝无保护重播。
    - **广播返回明确错误/长期未入池且人工确认已废弃**：核对链上 `get_live_cell` 确认输入未被该笔消耗后，执行 `faucet-ops release --tag TAG --confirm` 释放 `.pending` 占用（释放后该 tag 的 `resend` 会被拒绝；确认仍要补资需换**新 tag** 重新 dry-run/审批）。
 6. **补后核对（§3.3 / §3.4 的口径，但不停服）**：
-   - `faucet-ops cells --secrets /path/to/target-check.json`（若手上有目标热钱包只读密钥文件）或 `inventory_snapshot`：确认新增 N 枚对应面额普通 CKB cell；确认数 `<4` 时在 `unconfirmed_cells`，满 4 确认且索引追平后进入 `available_cells`。
+   - `faucet-ops cells --secrets /path/to/target-check.json`（若手上有目标热钱包只读密钥文件）或 `inventory_snapshot`：确认新增恰好 N 枚对应面额/容量的 cell（`--asset ckb` 为普通 CKB cell；`--asset cwbtc` 为固定 Pudge cWBTC 代币 cell，可用 `cells --asset cwbtc` 核对 `kind=cWBTC`、面额与容量）；确认数 `<4` 时在 `unconfirmed_cells`，满 4 确认且索引追平后进入 `available_cells`。找零（代币找零与普通找零）只在**出资钱包**出现。
    - 确认 `max_fundable_queued_claims` 恢复（有排队时 `>0` 且队列逐步消化）、发送器在途批次与补资输入零交集。
    - 把 `<tag>.json`（含 `tx_hash`、`tx_hex`、输入输出、`fee_shannons`）与补后 `inventory_snapshot --json` 摘要归档进工单。
 
@@ -423,10 +437,20 @@ docker compose logs --since 10m faucet | grep "REAL Pudge"
 
 ## 附录 B. 待填项与未验证边界
 
-### 当前状态更新（2026-12-25，issue #1 本 PR）
+### 当前状态更新（`replenish --asset cwbtc` 已补齐）
+
+- **已落地（代码 + 离线验证）**：`faucet-ops replenish` 现已同时开放 `--asset ckb`（缺口 A / 缺口 C）与 **`--asset cwbtc`**（缺口 B，Pudge cWBTC 代币多输出直转补仓）。`--asset cwbtc` 采用显式三参数 `--count N --token-amount T（单位 cWBTC）--cell-capacity C（单位 CKB，≥146 CKB）`，与 CKB 的 `--outputs`/`--amount` 严格互斥；只选合法固定 Pudge cWBTC 代币 cell（代币>0、16B LE data）与普通 CKB cell，确定性贪心选币并逐枚 `get_live_cell` 复核；目标热钱包只收 N 枚精确面额/容量的代币 cell，代币找零（≥146 CKB 且 ≥实际占用，精确命中代币数时不产出代币找零）与普通 CKB 找零（≥61 CKB 且 ≥实际占用，手续费从此扣）均只回出资钱包自身；`cell_deps` 带 sighash dep + cWBTC code dep；强制校验代币守恒、容量守恒和 `--max-fee-ckb`（默认 0.01 CKB）硬顶。默认 dry-run、`--send` 无 ack/无热钱包私钥签名、`<tag>.json` 原子防覆盖、`.pending` 认领与 `status`/`resend`/`release` 闭环与 CKB 版完全一致；`resend` 额外绑定证据 `asset`/输入 outpoint/输出容量与 `token_base`/`fee_shannons` 与存盘 `tx_hex` 一致，篡改 `kind` 或 `asset` 均 fail-closed。
+- **离线验证**：`faucet-ops` 28 项单元测试、`local-mock` 全量测试（含新增 `ops_replenish_cwbtc_against_stub` 端到端与原有 `ckb` replenish / `split` / `sweep` 回归）以及 `bash faucet/scripts/verify-inventory-replenishment.sh` 全部通过。旧版 `asset="ckb"` 证据与台账无需迁移即可由新版 `status`/`resend`/`release` 处理。
+- **明确仍未做 / 上线仍需两个独立授权**：① 本变更只改代码、测试与文档，**未在真实链执行 `--asset cwbtc --send` 广播**（`pudge_stub` 不执行链上 secp256k1/xUDT 脚本验证；上线前需先合并本 PR 并构建/发布新版运维镜像）；② 合并发新版运维镜像后，仍需人类**另行授权**在真实 Pudge 测试网/线上热钱包用外部持币钱包做小额 `--asset cwbtc --send` 实测（例如先 `--count 1 --token-amount 100 --cell-capacity 200` dry-run 核对再 `--send`，确认满 4 确认且 `inventory_snapshot` 出现新 `available_cells` 后回填演练记录）。此外仍保持：仅支持固定 Pudge cWBTC type script（不支持其他代币）、不自动触发补仓、跨机/跨空证据卷不共享 `.pending` 台账的边界不变。
+
+### 历史范围决策存档（PR #29，已被上文 `--asset cwbtc` 补齐取代）
+
+- **历史记录（2026-12-25，PR #29，当时仅开放 CKB）**：当时按 issue #1 补充项「先只做 CKB」分支，`replenish` 首期仅开放 `--asset ckb`，`--asset cwbtc` 曾明确报错，过渡期缺口 B 走 §3.2 外部手工工具。该限制已在本次变更中解除，上文 `--asset cwbtc` 口径与 §0/§2.1/§3.5 为现行有效口径。
+
+### 首轮 CKB 补仓验证存档（PR #29）
 
 - **已落地（代码 + 离线验证）**：本 PR 在 `faucet-ops` 新增 `replenish --asset ckb`（外部出资钱包一笔 N 个指定面额普通 CKB 输出 + 出资钱包自身找零，默认 dry-run，`--send` 无需热钱包私钥与 `--sender-paused-ack`，拒绝 `<61 CKB` 找零与自转，并额外拒绝受保护热钱包 lock（容器内挂载的热钱包密钥/环境路径自动保护 + `--protect-address`），保留 `--max-fee-ckb` 默认 `0.01` 上限，金额十进制定点解析最多 8 位小数，`.pending` 预过滤与带 `kind` 记录的原子认领，`status`/`resend`/`release` 闭环且免 ack 重播同时校验证据与台账 `kind`）。离线 `pudge_stub` e2e（`faucet/tests/ops_cli.rs` `ops_replenish_against_stub`）已验证：广播确认后目标 stub lock 的 `cells` 恰好新增 N 枚对应面额 cell、找零回出资钱包精确匹配、容量与手续费守恒、tag 防覆盖、SIGKILL 中断后 `resend` 原字节（`tx_hex` 一致）续跑、在途重复重播不重复入账、篡改/旧版台账 `kind` 无法绕过 ack、`release` 后拒绝 `resend`。`pudge_stub` 顺带修正了同一 outpoint 重复 `send_transaction` 时重复物化输出的保真度问题（按 outpoint 去重 + 持锁原子处理 `auto_confirm` 切换，与「一笔交易只生效一次」一致），并在 `/__stats` 的 `transactions` 中附带记录完整 `tx_hex` 便于复核。
-- **cWBTC 范围决策（按 issue #1 补充项第 3 条二选一中的「先只做 CKB」分支）**：首期 `replenish` 仅开放 `--asset ckb`（传 `--asset cwbtc` 明确报错），已覆盖原生 CKB 热钱包（缺口 A）与 cWBTC 热钱包普通 CKB 容量缺口（缺口 C）；**cWBTC 代币多输出（`--asset cwbtc`）留作后续 issue 补齐**，过渡期缺口 B 按 §3.2 由外部持币钱包转固定 Pudge cWBTC 代币 cell（含 xUDT 代币守恒与容量校验）。
+- **（PR #29 存档口径，现已解除）cWBTC 范围决策**：首期 `replenish` 曾仅开放 `--asset ckb`（当时传 `--asset cwbtc` 明确报错）……（历史描述保留存档；现行已支持 `--asset cwbtc`，请以上方「当前状态更新」及 §0/§2.1/§3.5 为准）——当时覆盖原生 CKB 热钱包（缺口 A）与 cWBTC 热钱包普通 CKB 容量缺口（缺口 C），过渡期缺口 B 按 §3.2 由外部持币钱包转固定 Pudge cWBTC 代币 cell。
 - **与 #25 的关系**：日常 CKB 补仓与预拆备货走 `replenish` 后不再依赖热钱包内原地 `split`，#25 的「运行时动态暂停发送器」优先级可降为兜底需求；`split` 保留在 `faucet-ops` 并继续要求维护窗口与 `--sender-paused-ack`。
 - **仍需 owner/授权人员线下完成（本 PR 不代填、不伪造）**：
   1. `<待填>` 负责人姓名：值班负责人/补仓授权人、CKB 与 cWBTC 热钱包密钥保管人、外部出资钱包资方/出金负责人、签名与广播执行人、链上故障升级人（职责边界见 §0 与 §5.1）。

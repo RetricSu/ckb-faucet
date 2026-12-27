@@ -10,15 +10,15 @@
 //!   a task-owned test recipient wallet in ONE transaction whose outputs all
 //!   go to the destination (online hot wallet), with token and capacity
 //!   conservation and no change left behind.
-//! - `replenish`: external-funding replenishment / pre-splitting. Spend plain
-//!   CKB cells of an EXTERNAL source funding wallet (`--secrets`) in ONE
-//!   transaction producing N specified-capacity plain outputs to `--to`
-//!   (target hot wallet lock) plus exact change back to the source wallet.
-//!   Never touches hot-wallet private keys and never requires sender pause
-//!   or `--sender-paused-ack` (inputs belong to a disjoint lock). First
-//!   version supports `--asset ckb` only (also covers plain-CKB capacity
-//!   replenishment of the cWBTC hot wallet); `--asset cwbtc` token cells are
-//!   deferred (see docs/dual-asset-replenishment-runbook.md).
+//! - `replenish`: external-funding replenishment / pre-splitting. Spend cells
+//!   of an EXTERNAL source funding wallet (`--secrets`) in ONE transaction
+//!   producing N exact target outputs to `--to` (target hot wallet lock)
+//!   plus change back to the source wallet. `--asset ckb` sends plain CKB
+//!   cells (>=61 CKB); `--asset cwbtc` sends fixed Pudge cWBTC xUDT cells
+//!   (`--count`/`--token-amount` in cWBTC + `--cell-capacity` in CKB, >=146 CKB),
+//!   with token change (>=146 CKB) and plain CKB change (>=61 CKB) both back
+//!   to the source wallet. Never touches hot-wallet private keys and never
+//!   requires sender pause or `--sender-paused-ack` (disjoint lock).
 //! - `status` / `resend`: track or replay a persisted transaction by tag.
 //!   `resend` of a `replenish` tag likewise needs no `--sender-paused-ack`.
 //!
@@ -159,9 +159,13 @@ enum Cmd {
         send: bool,
     },
     /// Replenish (or pre-split stock for) a target hot wallet from an EXTERNAL
-    /// funding wallet in ONE tx: N exact-capacity outputs to `--to` plus
-    /// change back to the funding wallet. Signs ONLY with `--secrets`; does
-    /// not need hot-wallet keys, sender pause or `--sender-paused-ack`.
+    /// funding wallet in ONE tx: `--asset ckb` sends N plain CKB outputs
+    /// (`--outputs` or `--count --amount`, unit CKB); `--asset cwbtc` sends N
+    /// fixed Pudge cWBTC token cells (`--count N --token-amount T` where T is
+    /// token quantity in cWBTC, plus `--cell-capacity C` where C is CKB capacity
+    /// per cell in CKB, >=146 CKB). Change (token change >=146 CKB / plain CKB
+    /// change >=61 CKB) goes ONLY back to the funding wallet. Signs ONLY with
+    /// `--secrets`; no hot-wallet keys, sender pause or `--sender-paused-ack`.
     Replenish {
         /// 0600 JSON key file of the EXTERNAL source funding wallet.
         /// JSON: {"private_key": "0x<64-hex>", "address": "ckt1..." or ""}
@@ -174,26 +178,40 @@ enum Cmd {
         #[arg(long)]
         to: String,
         /// Asset: `ckb` (plain CKB outputs; also fills plain CKB capacity of
-        /// a cWBTC hot wallet). `cwbtc` token replenishment is deferred.
+        /// a cWBTC hot wallet) or `cwbtc` (fixed Pudge cWBTC token cells,
+        /// needs `--count N --token-amount T --cell-capacity C`).
         #[arg(long, value_enum, default_value_t = AssetArg::Ckb)]
         asset: AssetArg,
         /// Immutable evidence tag (refuses to overwrite an existing one).
         #[arg(long)]
         tag: String,
-        /// Output capacities in CKB, comma-separated (each >= 61 CKB).
+        /// [--asset ckb ONLY] Output capacities in CKB, comma-separated
+        /// (each >= 61 CKB). Not token amounts; conflicts with cwbtc params.
         #[arg(
             long,
             value_delimiter = ',',
-            required_unless_present = "count",
-            conflicts_with_all = ["count", "amount"]
+            conflicts_with_all = ["count", "amount", "token_amount", "cell_capacity"]
         )]
         outputs: Vec<String>,
-        /// Sugar: number of identical-capacity outputs (1..=1000, needs --amount).
-        #[arg(long, requires = "amount", conflicts_with = "outputs")]
+        /// Number of identical target outputs/cells (1..=1000). With --asset
+        /// ckb: pair with `--amount`. With --asset cwbtc: pair with
+        /// `--token-amount` and `--cell-capacity`.
+        #[arg(long, conflicts_with = "outputs")]
         count: Option<usize>,
-        /// Sugar: capacity per output in CKB when using --count.
-        #[arg(long, requires = "count", conflicts_with = "outputs")]
+        /// [--asset ckb ONLY] Plain CKB capacity per output in CKB when using
+        /// `--count` (e.g. 30062). Not used for cwbtc.
+        #[arg(long, conflicts_with = "outputs")]
         amount: Option<String>,
+        /// [--asset cwbtc ONLY] Token quantity per cell in cWBTC (NOT CKB),
+        /// exact decimal with up to 8 decimals, > 0 (e.g. 100 or 100.5).
+        /// Requires `--count` and `--cell-capacity`.
+        #[arg(long, value_name = "CWBTC", conflicts_with_all = ["outputs", "amount"])]
+        token_amount: Option<String>,
+        /// [--asset cwbtc ONLY] CKB occupied capacity carried by EACH target
+        /// token cell, in CKB (NOT cWBTC amount), >= 146 CKB (e.g. 200).
+        /// Requires `--count` and `--token-amount`.
+        #[arg(long, value_name = "CKB", conflicts_with_all = ["outputs", "amount"])]
+        cell_capacity: Option<String>,
         /// Hard cap on the tx fee (CKB).
         #[arg(long, default_value = "0.01")]
         max_fee_ckb: String,
@@ -604,6 +622,328 @@ fn validate_replenish_ckb(
     Ok(())
 }
 
+/// Post-build invariants for a cWBTC token replenish, checked against the
+/// EXACT final outputs (after the exact fee was deducted from the trailing
+/// plain-CKB change output):
+/// - first N outputs go to `dest_lock` (`destination = true`), each carrying
+///   the exact planned token amount (`> 0`) and exact planned CKB capacity
+///   (`>= 146 CKB` minimum occupied floor, and `finalize` already checked
+///   the exact per-lock occupied capacity);
+/// - optionally one token-change output back to self (`token_base > 0`,
+///   capacity >= 146 CKB), then exactly ONE trailing plain-CKB change output
+///   back to self (`token_base = None`, capacity >= 61 CKB); no other change
+///   shapes or sub-minimum dust outputs are allowed;
+/// - every input is either a fixed Pudge cWBTC token cell (16B data) or a
+///   plain CKB cell (no type, empty data);
+/// - token conservation `Σin_tok == Σout_tok` and capacity conservation
+///   `Σin_cap == Σout_cap + fee` with `0 < fee <= max_fee`.
+fn validate_replenish_cwbtc(
+    inputs: &[RawCell],
+    final_outputs: &[PlannedOutput],
+    planned: &[PlannedOutput],
+    fee: u64,
+    max_fee: u64,
+) -> Result<(), String> {
+    if planned.len() < 2 || final_outputs.len() != planned.len() {
+        return Err("replenish --asset cwbtc 输出结构非法（应为 N 个代币目标 + 可选代币找零 + 1 个普通 CKB 找零）".into());
+    }
+    let n = planned.iter().take_while(|p| p.destination).count();
+    if n == 0 || n + 1 > final_outputs.len() || final_outputs[n..].iter().any(|o| o.destination) {
+        return Err("replenish --asset cwbtc 目标输出数量/方向结构非法".into());
+    }
+    let change_len = final_outputs.len() - n;
+    if change_len != 1 && change_len != 2 {
+        return Err("replenish --asset cwbtc 只允许至多 1 枚代币找零 + 1 枚普通 CKB 找零".into());
+    }
+    for i in 0..n {
+        let o = &final_outputs[i];
+        let p = &planned[i];
+        if o.token_base != p.token_base
+            || o.capacity != p.capacity
+            || o.token_base.unwrap_or(0) == 0
+            || o.capacity < CWBTC_MIN_TOKEN_CHANGE
+        {
+            return Err(format!(
+                "cWBTC 目标输出 {} 代币面额或 CKB 容量与计划不符/低于最小占用: {:?} vs planned {:?}",
+                i + 1, o, p
+            ));
+        }
+    }
+    if change_len == 2 {
+        let tc = &final_outputs[n];
+        let ptc = &planned[n];
+        if tc.token_base != ptc.token_base
+            || tc.capacity != ptc.capacity
+            || tc.token_base.unwrap_or(0) == 0
+            || tc.capacity < CWBTC_MIN_TOKEN_CHANGE
+        {
+            return Err(format!(
+                "cWBTC 代币找零必须回到出资钱包、数量>0 且容量 ≥146 CKB（实际 {:?}）",
+                tc
+            ));
+        }
+    }
+    let last = final_outputs.len() - 1;
+    let change = &final_outputs[last];
+    if change.destination || change.token_base.is_some() || change.capacity < MIN_OCCUPIED_CAPACITY {
+        return Err(format!(
+            "cWBTC replenish 普通 CKB 找零必须最后且回到出资钱包、不低于 61 CKB（实际 {} shannons, destination={}, token={:?}）",
+            change.capacity, change.destination, change.token_base
+        ));
+    }
+
+    let mut in_tok: u128 = 0;
+    let mut in_cap: u64 = 0;
+    for c in inputs {
+        if c.is_cwbtc_token() {
+            in_tok = in_tok.checked_add(c.token_base().unwrap_or(0)).ok_or("输入代币求和溢出")?;
+        } else if c.is_plain_ckb() {
+            // plain capacity cell, no token
+        } else {
+            return Err(format!("cWBTC replenish 输入 {} 既非合法 Pudge cWBTC 代币 cell 也非普通 CKB cell", c.id()));
+        }
+        in_cap = in_cap.checked_add(c.capacity).ok_or("输入容量求和溢出")?;
+    }
+    let mut out_tok: u128 = 0;
+    let mut out_cap: u64 = 0;
+    for o in final_outputs {
+        out_tok = out_tok.checked_add(o.token_base.unwrap_or(0)).ok_or("输出代币求和溢出")?;
+        out_cap = out_cap.checked_add(o.capacity).ok_or("输出容量求和溢出")?;
+    }
+    if in_tok != out_tok || in_tok == 0 {
+        return Err(format!("cWBTC 代币不守恒: 输入 {in_tok} base != 输出 {out_tok} base（禁止增发/烧毁）"));
+    }
+    if fee == 0 || fee > max_fee || out_cap.checked_add(fee) != Some(in_cap) {
+        return Err(format!("cWBTC replenish 容量/手续费不守恒或超上限: 输入容量 {in_cap} != 输出容量 {out_cap} + 手续费 {fee}（上限 {max_fee}）"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReplenishSpec {
+    Ckb(Vec<u64>),
+    Cwbtc { token_base: u64, cell_capacity: u64, count: usize },
+}
+
+/// Pure CLI denomination parser for `replenish`, keeping CKB capacity units
+/// and cWBTC token units strictly separated and mutually non-misusable.
+fn parse_replenish_spec(
+    asset: AssetArg,
+    outputs: &[String],
+    count: Option<usize>,
+    amount: Option<&str>,
+    token_amount: Option<&str>,
+    cell_capacity: Option<&str>,
+) -> Result<ReplenishSpec, String> {
+    match asset {
+        AssetArg::Ckb => {
+            if token_amount.is_some() || cell_capacity.is_some() {
+                return Err("--token-amount / --cell-capacity 仅用于 --asset cwbtc；--asset ckb 请用 --outputs 或 --count + --amount（单位 CKB）".into());
+            }
+            let specs: Vec<u64> = match (outputs.is_empty(), count, amount) {
+                (false, None, None) => outputs.iter().map(|s| parse_ckb(s)).collect::<Result<_, _>>()?,
+                (true, Some(n), Some(amt)) => {
+                    if !(1..=1000).contains(&n) {
+                        return Err(format!("--count 必须在 1..=1000 之间，收到 {n}"));
+                    }
+                    let cap = parse_ckb(amt)?;
+                    vec![cap; n]
+                }
+                _ => {
+                    return Err("请用 --outputs a,b,... 或 --count N --amount X 指定补仓面额（二者互斥，--count 与 --amount 必须同时给出）".into());
+                }
+            };
+            Ok(ReplenishSpec::Ckb(specs))
+        }
+        AssetArg::Cwbtc => {
+            if !outputs.is_empty() || amount.is_some() {
+                return Err("--asset cwbtc 不使用 --outputs / --amount（CKB 面额参数）；请用 --count N --token-amount T（单位 cWBTC）--cell-capacity C（单位 CKB）".into());
+            }
+            let n = count.ok_or("--asset cwbtc 必须显式给出 --count N（1..=1000 枚代币 cell）")?;
+            if !(1..=1000).contains(&n) {
+                return Err(format!("--count 必须在 1..=1000 之间，收到 {n}"));
+            }
+            let t = token_amount.ok_or("--asset cwbtc 缺少 --token-amount（每枚代币数量，单位 cWBTC，不是 CKB）")?;
+            let c = cell_capacity.ok_or("--asset cwbtc 缺少 --cell-capacity（每枚代币 cell 的 CKB 容量，单位 CKB，≥146 CKB）")?;
+            let token_base = parse_cwbtc(t)?;
+            let cell_cap = parse_ckb(c)?;
+            if cell_cap < CWBTC_MIN_TOKEN_CHANGE {
+                return Err(format!("--cell-capacity 低于 cWBTC 代币 cell 最小占用 146 CKB（{} shannons）: {c}", CWBTC_MIN_TOKEN_CHANGE));
+            }
+            // Pre-check u64 capacity sum for N outputs (finalize checks again).
+            cell_cap.checked_mul(n as u64).ok_or("目标 cWBTC 输出总 CKB 容量溢出 u64")?;
+            Ok(ReplenishSpec::Cwbtc { token_base, cell_capacity: cell_cap, count: n })
+        }
+    }
+}
+
+fn occupied_shannons_for(lock: &Script, token: bool) -> Result<u64, String> {
+    let mut ob = CellOutput::new_builder()
+        .lock(lock.clone())
+        .capacity(Capacity::shannons(0).pack());
+    let data_len = if token {
+        ob = ob.type_(Some(cwbtc_type_script()).pack());
+        16
+    } else {
+        0
+    };
+    ob.build()
+        .occupied_capacity(Capacity::bytes(data_len).map_err(|e| e.to_string())?)
+        .map(|c| c.as_u64())
+        .map_err(|e| e.to_string())
+}
+
+fn build_cwbtc_planned(
+    token_base: u64,
+    cell_capacity: u64,
+    count: usize,
+    token_change_base: u128,
+    token_change_cap: u64,
+) -> Vec<PlannedOutput> {
+    let mut out = Vec::with_capacity(count + 2);
+    for _ in 0..count {
+        out.push(PlannedOutput { capacity: cell_capacity, token_base: Some(token_base as u128), destination: true });
+    }
+    if token_change_base > 0 {
+        out.push(PlannedOutput { capacity: token_change_cap, token_base: Some(token_change_base), destination: false });
+    }
+    out.push(PlannedOutput { capacity: 0, token_base: None, destination: false });
+    out
+}
+
+/// Deterministic cWBTC replenish selection + sizing:
+/// - token inputs: only fixed Pudge cWBTC cells with token amount > 0, sorted
+///   by (token_base desc, capacity desc, outpoint id asc), minimal prefix
+///   reaching `N * token_base` (largest-first = fewest token inputs);
+/// - token change (iff `in_tok > out_tok`): back to `self_lock` with exact
+///   residual token amount and fixed capacity `max(min_token_change_cap,
+///   token_in_cap - out_tok_cap)`; when `in_tok == out_tok` no token change
+///   output is emitted (surplus token-cell capacity flows to plain change);
+/// - plain inputs: only plain CKB cells, sorted (capacity desc, id asc),
+///   minimal prefix covering `out_tok_cap + token_change_cap +
+///   min_plain_change_cap - token_in_cap + provisional fee` (plain inputs
+///   supply any capacity top-up and pay the fee); refined by exact
+///   `finalize_detail` fee sizing (pulls more plain inputs ONLY on trailing
+///   plain-change shortfall; destination shortfall / fee-cap fail fast).
+#[allow(clippy::too_many_arguments)]
+fn choose_replenish_cwbtc_plan(
+    token_candidates: &[&RawCell],
+    plain_candidates: &[&RawCell],
+    token_base: u64,
+    cell_capacity: u64,
+    count: usize,
+    self_lock: &Script,
+    dest_lock: &Script,
+    sighash_dep: &CellDep,
+    max_fee: u64,
+) -> Result<(Vec<RawCell>, Vec<PlannedOutput>), String> {
+    if token_base == 0 || !(1..=1000).contains(&count) || cell_capacity < CWBTC_MIN_TOKEN_CHANGE {
+        return Err("cWBTC replenish 面额/枚数/容量参数非法（代币数量>0、1..=1000 枚、每枚容量 ≥146 CKB）".into());
+    }
+    let out_tok = (token_base as u128)
+        .checked_mul(count as u128)
+        .ok_or("目标代币总量溢出")?;
+    let out_tok_cap = cell_capacity
+        .checked_mul(count as u64)
+        .ok_or("目标代币输出容量之和溢出")?;
+
+    let mut tokens: Vec<&RawCell> = token_candidates
+        .iter()
+        .copied()
+        .filter(|c| c.is_cwbtc_token() && c.token_base().unwrap_or(0) > 0)
+        .collect();
+    tokens.sort_by_cached_key(|c| (std::cmp::Reverse(c.token_base().unwrap_or(0)), std::cmp::Reverse(c.capacity), c.id()));
+
+    let mut chosen_tokens: Vec<RawCell> = Vec::new();
+    let mut in_tok: u128 = 0;
+    let mut token_in_cap: u64 = 0;
+    for c in tokens {
+        if in_tok >= out_tok {
+            break;
+        }
+        in_tok = in_tok.checked_add(c.token_base().unwrap_or(0)).ok_or("输入代币累加溢出")?;
+        token_in_cap = token_in_cap.checked_add(c.capacity).ok_or("输入代币 cell 容量累加溢出")?;
+        chosen_tokens.push(c.clone());
+    }
+    if in_tok < out_tok {
+        return Err(format!(
+            "cWBTC 代币不足：出资钱包可用 cWBTC 代币合计 {} base（{:.8} cWBTC），不足以支付目标 {} 枚 × {} base（合计 {} base）；请检查 --min-confirmations / --db / .pending 占用或先向出资钱包补币",
+            in_tok,
+            in_tok as f64 / 1e8,
+            count,
+            token_base,
+            out_tok
+        ));
+    }
+
+    let token_change_base = in_tok - out_tok;
+    let min_token_change_cap = CWBTC_MIN_TOKEN_CHANGE.max(occupied_shannons_for(self_lock, true)?);
+    let min_plain_change_cap = MIN_OCCUPIED_CAPACITY.max(occupied_shannons_for(self_lock, false)?);
+    let token_change_cap = if token_change_base > 0 {
+        min_token_change_cap.max(token_in_cap.saturating_sub(out_tok_cap))
+    } else {
+        0
+    };
+
+    let mut plain_sorted: Vec<&RawCell> = plain_candidates
+        .iter()
+        .copied()
+        .filter(|c| c.is_plain_ckb())
+        .collect();
+    plain_sorted.sort_by_cached_key(|c| (std::cmp::Reverse(c.capacity), c.id()));
+
+    // Plain inputs must leave: min_plain_change_cap + token capacity top-up
+    // (out_tok_cap + token_change_cap - token_in_cap) + provisional fee.
+    let token_cap_topup = out_tok_cap
+        .checked_add(token_change_cap)
+        .ok_or("容量计算溢出")?
+        .saturating_sub(token_in_cap);
+    let required_plain = min_plain_change_cap
+        .checked_add(token_cap_topup)
+        .and_then(|v| v.checked_add(PROVISIONAL_FEE_SHANNONS))
+        .ok_or("普通 CKB 容量需求计算溢出")?;
+
+    let mut chosen_plain: Vec<RawCell> = Vec::new();
+    let mut plain_in_cap: u64 = 0;
+    for c in &plain_sorted {
+        if plain_in_cap >= required_plain {
+            break;
+        }
+        plain_in_cap = plain_in_cap.checked_add(c.capacity).ok_or("输入容量累加溢出")?;
+        chosen_plain.push((*c).clone());
+    }
+    if plain_in_cap < required_plain {
+        return Err(format!(
+            "普通 CKB 容量不足，不足以完成补仓：出资钱包可用普通 CKB 合计 {plain_in_cap} shannons，覆盖目标容量/找零缺口与手续费至少需 {required_plain} shannons（代币输入自带容量 {token_in_cap} shannons，目标输出容量 {out_tok_cap} shannons）"
+        ));
+    }
+
+    let chosen_plain_len = chosen_plain.len();
+    let mut all_inputs = chosen_tokens;
+    all_inputs.extend(chosen_plain);
+    let planned = build_cwbtc_planned(token_base, cell_capacity, count, token_change_base, token_change_cap);
+    let mut next_plain_idx = chosen_plain_len;
+
+    loop {
+        match finalize_detail(&all_inputs, &planned, self_lock, dest_lock, true, sighash_dep, max_fee) {
+            Ok(built) => {
+                validate_replenish_cwbtc(&all_inputs, &built.final_outputs, &planned, built.fee, max_fee)?;
+                return Ok((all_inputs, planned));
+            }
+            Err(e) if e.change_below_occupied => {
+                // Trailing plain-CKB change below occupied after exact fee:
+                // pull next unselected plain input (deterministic order).
+                let Some(c) = plain_sorted.get(next_plain_idx) else {
+                    return Err(format!("{}；且普通 CKB 候选池已耗尽", e.message));
+                };
+                next_plain_idx += 1;
+                all_inputs.push((**c).clone());
+            }
+            Err(e) => return Err(e.message),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Chain access
 // ---------------------------------------------------------------------------
@@ -612,17 +952,14 @@ fn now_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
-/// Exact decimal CKB -> shannons conversion (avoids f64 multiplication
-/// rounding off by 1 shannon on 8-decimal amounts). Accepts plain decimal
-/// notation (`30062`, `0.01`, `30.12345678`); rejects >8 fractional digits,
-/// exponent notation, non-positive values, and amounts above 100,000,000 CKB
-/// (same upper bound as before).
-fn parse_ckb(s: &str) -> Result<u64, String> {
-    const MAX_CKB_SHANNONS: u64 = 100_000_000 * CKB_SHANNONS;
+/// Shared exact 8-decimal plain-notation parser to integer base units.
+/// Rejects empty/non-digit/`+`/`-` signs, >8 fractional digits, multiple dots,
+/// scientific notation, zero, overflow of u64, and `total > max_base`.
+fn parse_exact_8dec_base(s: &str, max_base: u64, unit_label: &str) -> Result<u64, String> {
     let t = s.trim();
-    let bad = || format!("无效 CKB 金额（需为普通十进制、最多 8 位小数，不支持科学计数法）: {s}");
+    let bad = || format!("无效 {unit_label} 数值（需为普通十进制、最多 8 位小数，不支持科学计数法）: {s}");
     if t.is_empty() || t.starts_with('-') || t.starts_with('+') {
-        return Err(format!("CKB 金额超出范围或格式非法: {s}"));
+        return Err(format!("{unit_label} 数值格式或范围非法: {s}"));
     }
     let (int_part, frac_part) = match t.split_once('.') {
         Some((i, f)) if !f.contains('.') => (i, f),
@@ -635,27 +972,31 @@ fn parse_ckb(s: &str) -> Result<u64, String> {
     if !frac_part.bytes().all(|b| b.is_ascii_digit()) || frac_part.len() > 8 {
         return Err(bad());
     }
-    let whole: u64 = if int_part.is_empty() {
-        0
-    } else {
-        int_part.parse().map_err(|_| bad())?
-    };
-    let mut frac_shannons: u64 = if frac_part.is_empty() {
-        0
-    } else {
-        frac_part.parse().map_err(|_| bad())?
-    };
+    let whole: u64 = if int_part.is_empty() { 0 } else { int_part.parse().map_err(|_| bad())? };
+    let mut frac: u64 = if frac_part.is_empty() { 0 } else { frac_part.parse().map_err(|_| bad())? };
     for _ in frac_part.len()..8 {
-        frac_shannons *= 10;
+        frac *= 10;
     }
     let total = whole
         .checked_mul(CKB_SHANNONS)
-        .and_then(|v| v.checked_add(frac_shannons))
-        .ok_or_else(|| format!("CKB 金额超出范围: {s}"))?;
-    if total == 0 || total > MAX_CKB_SHANNONS {
-        return Err(format!("CKB 金额超出范围（需在 (0, 100000000] CKB 内）: {s}"));
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| format!("{unit_label} 数值超出 u64 范围: {s}"))?;
+    if total == 0 || total > max_base {
+        return Err(format!("{unit_label} 数值超出允许范围 (0, {max_base}] base: {s}"));
     }
     Ok(total)
+}
+
+/// Exact decimal CKB -> shannons (up to 8 decimals, <= 100,000,000 CKB).
+fn parse_ckb(s: &str) -> Result<u64, String> {
+    const MAX_CKB_SHANNONS: u64 = 100_000_000 * CKB_SHANNONS;
+    parse_exact_8dec_base(s, MAX_CKB_SHANNONS, "CKB 金额").map_err(|_| format!("无效或超范围 CKB 金额（需在 (0, 100000000] CKB 内、最多 8 位小数且不支持科学计数法）: {s}"))
+}
+
+/// Exact decimal cWBTC -> integer base units (`1 cWBTC = 100_000_000 base`,
+/// max 8 decimals, >0, base units must fit in u64).
+fn parse_cwbtc(s: &str) -> Result<u64, String> {
+    parse_exact_8dec_base(s, u64::MAX, "cWBTC 代币数量")
 }
 
 fn parse_outpoint(s: &str) -> Result<OutPoint, String> {
@@ -1329,7 +1670,7 @@ fn assert_claimed_locked(
     let pending = load_pending_strict(dir, wallet_address)?;
     for id in ids {
         match pending.get(id) {
-            Some(e) if e.tag == tag && e.tx_hash == tx_hash => {}
+            Some(e) if e.tag == tag && e.tx_hash.eq_ignore_ascii_case(tx_hash) => {}
             Some(e) if e.tag == tag => {
                 return Err(format!(
                     "输入 {} 的台账 tx_hash {} 与证据 tx_hash {} 不符；拒绝重播，保持人工核查",
@@ -1664,12 +2005,16 @@ fn print_plan(kind: &str, inputs: &[RawCell], planned: &[PlannedOutput], dest: O
         );
     }
     for (i, p) in planned.iter().enumerate() {
+        let tok_str = match p.token_base {
+            Some(t) => format!("Some({t} base = {}.{:08} cWBTC)", t / 100_000_000, t % 100_000_000),
+            None => "None（普通 CKB）".to_string(),
+        };
         println!(
-            "  输出{} cap={:.8} CKB token={:?} -> {}",
+            "  输出{} cap={:.8} CKB token={} -> {}",
             i + 1,
             p.capacity as f64 / CKB_SHANNONS as f64,
-            p.token_base,
-            if p.destination { "destination" } else { "self" }
+            tok_str,
+            if p.destination { "destination（目标热钱包）" } else { "self（出资钱包找零）" }
         );
     }
 }
@@ -1702,11 +2047,13 @@ fn execute(
         &gate.sighash_dep,
         max_fee,
     )?;
-    if asset == AssetArg::Cwbtc {
-        validate_sweep_cwbtc(inputs, &built.final_outputs, built.fee)?;
-    }
     if kind == "replenish" {
-        validate_replenish_ckb(inputs, &built.final_outputs, &planned, built.fee)?;
+        match asset {
+            AssetArg::Ckb => validate_replenish_ckb(inputs, &built.final_outputs, &planned, built.fee)?,
+            AssetArg::Cwbtc => validate_replenish_cwbtc(inputs, &built.final_outputs, &planned, built.fee, max_fee)?,
+        }
+    } else if asset == AssetArg::Cwbtc {
+        validate_sweep_cwbtc(inputs, &built.final_outputs, built.fee)?;
     }
     println!("  来源钱包（签名钱包）: {}", wallet.address);
     print_plan(kind, inputs, &built.final_outputs, dest_addr.as_deref());
@@ -1891,32 +2238,14 @@ fn cmd_replenish(
     outputs: &[String],
     count: Option<usize>,
     amount: Option<&str>,
+    token_amount: Option<&str>,
+    cell_capacity: Option<&str>,
     max_fee_ckb: &str,
     protect_addresses: &[String],
     send: bool,
 ) -> Result<(), String> {
-    if asset != AssetArg::Ckb {
-        return Err(
-            "replenish 首期仅支持 --asset ckb（普通 CKB 多输出，既可补原生 CKB 热钱包，也可补 cWBTC 热钱包的普通 CKB 容量/手续费）；cWBTC 代币多输出补仓留待后续版本，见 docs/dual-asset-replenishment-runbook.md"
-                .into(),
-        );
-    }
     valid_tag(tag)?;
-    let specs: Vec<u64> = match (outputs.is_empty(), count, amount) {
-        (false, None, None) => outputs.iter().map(|s| parse_ckb(s)).collect::<Result<_, _>>()?,
-        (true, Some(n), Some(amt)) => {
-            if !(1..=1000).contains(&n) {
-                return Err(format!("--count 必须在 1..=1000 之间，收到 {n}"));
-            }
-            let cap = parse_ckb(amt)?;
-            vec![cap; n]
-        }
-        _ => {
-            return Err(
-                "请用 --outputs a,b,... 或 --count N --amount X 指定补仓面额（二者互斥，--count 与 --amount 必须同时给出）".into(),
-            )
-        }
-    };
+    let spec = parse_replenish_spec(asset, outputs, count, amount, token_amount, cell_capacity)?;
     let gate = connect_gate(cli)?;
     let wallet = load_wallet(secrets_path)?;
     let (dest_lock, dest_addr) = destination_lock(to)?;
@@ -1946,25 +2275,81 @@ fn cmd_replenish(
     // under WalletLock at execute time still guards against races.
     let wallet_key = ledger_wallet_key_from_lock(wallet.lock_script());
     let pending = load_pending_strict(&cli.evidence_dir, &wallet_key)?;
-    let spendable_plain: Vec<&RawCell> = spendable(&all, tip, cli.min_confirmations, &gate.occupied)
+
+    let mut skip_unconf = 0usize;
+    let mut skip_db = 0usize;
+    let mut skip_pending = 0usize;
+    let mut skip_type = 0usize;
+    let mut pool_count = 0usize;
+    for c in &all {
+        if !is_confirmed(c.block_number, tip, cli.min_confirmations) {
+            skip_unconf += 1;
+        } else if gate.occupied.contains(&c.id()) {
+            skip_db += 1;
+        } else if pending.contains_key(&c.id()) {
+            skip_pending += 1;
+        } else {
+            let eligible = match asset {
+                AssetArg::Ckb => c.is_plain_ckb(),
+                AssetArg::Cwbtc => c.is_plain_ckb() || (c.is_cwbtc_token() && c.token_base().unwrap_or(0) > 0),
+            };
+            if eligible {
+                pool_count += 1;
+            } else {
+                skip_type += 1;
+            }
+        }
+    }
+
+    let spendable_pool: Vec<&RawCell> = spendable(&all, tip, cli.min_confirmations, &gate.occupied)
         .into_iter()
-        .filter(|c| c.is_plain_ckb())
         .filter(|c| !pending.contains_key(&c.id()))
         .collect();
-    let skipped = all.len() - spendable_plain.len();
-    if skipped > 0 {
-        println!(
-            "提示: {skipped} 枚出资钱包 cell 未纳入自动选币（未确认/非普通 CKB/被 --db 或 .pending 占用），保持不动。"
-        );
-    }
-    let (chosen, planned) = choose_replenish_plan(
-        &spendable_plain,
-        &specs,
-        wallet.lock_script(),
-        &dest_lock,
-        &gate.sighash_dep,
-        max_fee,
-    )?;
+
+    let (chosen, planned) = match spec {
+        ReplenishSpec::Ckb(specs) => {
+            let plain: Vec<&RawCell> = spendable_pool.iter().copied().filter(|c| c.is_plain_ckb()).collect();
+            choose_replenish_plan(
+                &plain,
+                &specs,
+                wallet.lock_script(),
+                &dest_lock,
+                &gate.sighash_dep,
+                max_fee,
+            )?
+        }
+        ReplenishSpec::Cwbtc { token_base, cell_capacity, count } => {
+            println!(
+                "cWBTC 补仓规格（代币单位 cWBTC 与容量单位 CKB 分开）:\n  每枚代币数量: {}.{:08} cWBTC（{} base）\n  每枚 cell CKB 容量: {}.{:08} CKB（{} shannons，最小占用 ≥146 CKB 且按实际锁脚本复核）\n  目标枚数 N: {}",
+                token_base / 100_000_000, token_base % 100_000_000, token_base,
+                cell_capacity / 100_000_000, cell_capacity % 100_000_000, cell_capacity,
+                count
+            );
+            let tokens: Vec<&RawCell> = spendable_pool
+                .iter()
+                .copied()
+                .filter(|c| c.is_cwbtc_token() && c.token_base().unwrap_or(0) > 0)
+                .collect();
+            let plain: Vec<&RawCell> = spendable_pool.iter().copied().filter(|c| c.is_plain_ckb()).collect();
+            choose_replenish_cwbtc_plan(
+                &tokens,
+                &plain,
+                token_base,
+                cell_capacity,
+                count,
+                wallet.lock_script(),
+                &dest_lock,
+                &gate.sighash_dep,
+                max_fee,
+            )?
+        }
+    };
+    let chosen_tok_cells = chosen.iter().filter(|c| c.is_cwbtc_token()).count();
+    println!(
+        "选币池摘要: 索引器返回 {} 枚；跳过未确认 {} / --db 占用 {} / .pending 认领 {} / 非目标资产或零代币 {}；候选池 {} 枚；最终选中 {} 枚（代币 cell {} 枚 + 普通 CKB cell {} 枚）",
+        all.len(), skip_unconf, skip_db, skip_pending, skip_type, pool_count,
+        chosen.len(), chosen_tok_cells, chosen.len() - chosen_tok_cells
+    );
     let chosen_refs: Vec<&RawCell> = chosen.iter().collect();
     // Fail closed: every selected input must be live on the node and match
     // the indexer on lock/capacity/type/data (checked once on the final set).
@@ -1974,7 +2359,7 @@ fn cmd_replenish(
         &gate,
         &wallet,
         "replenish",
-        AssetArg::Ckb,
+        asset,
         tag,
         &chosen,
         planned,
@@ -1983,6 +2368,83 @@ fn cmd_replenish(
         send,
         false, // external funding lock: sender pause / ack NOT required
     )
+}
+
+/// Bind `replenish` evidence public metadata (`asset`, input outpoints,
+/// per-output capacity/token_base, fee) to the decoded persisted `tx_hex`
+/// before any `resend` trust decision. Note: this is a metadata-integrity
+/// binding (input `capacity_shannons` comes from evidence, cross-checked for
+/// fee self-consistency against `tx_hex` outputs; replay itself never trusts
+/// metadata for amounts — it only broadcasts the exact `tx_hex` whose raw
+/// hash matches `ev.tx_hash` and whose inputs are ledger-claimed). Legacy
+/// `ckb` evidence produced by `execute` satisfies every check unchanged.
+fn validate_replenish_evidence_tx_consistency(
+    ev: &TxEvidence,
+    tx: &ckb_types::packed::Transaction,
+) -> Result<(), String> {
+    if ev.asset != "ckb" && ev.asset != "cwbtc" {
+        return Err(format!("replenish 证据 asset 字段非法（仅允许 ckb/cwbtc）: {:?}", ev.asset));
+    }
+    let raw_inputs = tx.raw().inputs();
+    if ev.inputs.len() != raw_inputs.len() {
+        return Err("证据 inputs 数量与存盘 tx_hex 输入数量不符（疑似篡改）".into());
+    }
+    let mut in_cap: u64 = 0;
+    let raw_inputs: Vec<_> = tx.raw().inputs().into_iter().collect();
+    for (i, e_in) in ev.inputs.iter().enumerate() {
+        let actual_id = outpoint_id(&raw_inputs[i].previous_output());
+        if e_in.outpoint.as_deref() != Some(actual_id.as_str()) {
+            return Err(format!("证据 inputs[{i}] outpoint 与存盘 tx_hex 不符（疑似篡改）"));
+        }
+        in_cap = in_cap.checked_add(e_in.capacity_shannons).ok_or("证据输入容量求和溢出")?;
+    }
+    let raw_outputs: Vec<_> = tx.raw().outputs().into_iter().collect();
+    let raw_datas: Vec<_> = tx.raw().outputs_data().into_iter().collect();
+    if ev.outputs.len() != raw_outputs.len() || raw_datas.len() != raw_outputs.len() {
+        return Err("证据 outputs 数量与存盘 tx_hex 输出数量不符（疑似篡改）".into());
+    }
+    let self_lock = lock_from_address_str(&ev.wallet_address)?;
+    let dest_lock = match ev.destination_address.as_deref() {
+        Some(addr) => Some(lock_from_address_str(addr)?),
+        None => None,
+    };
+    let mut out_cap: u64 = 0;
+    let mut has_token_out = false;
+    for (i, (e_out, (out, data))) in ev.outputs.iter().zip(raw_outputs.iter().zip(raw_datas.iter())).enumerate() {
+        let expected_lock = match e_out.lock.as_str() {
+            "self" => &self_lock,
+            "destination" => dest_lock.as_ref().ok_or("证据输出标记 destination 但缺少 destination_address")?,
+            other => return Err(format!("证据 outputs[{i}] lock 标签非法: {other:?}")),
+        };
+        if out.lock() != *expected_lock {
+            return Err(format!("证据 outputs[{i}] lock 归属标签与存盘 tx_hex 实际输出 lock 不符（疑似篡改）"));
+        }
+        let cap: u64 = out.capacity().unpack();
+        let actual_tok = if out.type_().to_opt().as_ref() == Some(&cwbtc_type_script()) {
+            token_amount(data.raw_data().as_ref()).ok()
+        } else {
+            None
+        };
+        if e_out.capacity_shannons != cap || e_out.token_base != actual_tok {
+            return Err(format!("证据 outputs[{i}] 容量或代币面额与存盘 tx_hex 不符（疑似篡改）"));
+        }
+        if actual_tok.is_some() {
+            has_token_out = true;
+        }
+        out_cap = out_cap.checked_add(cap).ok_or("证据输出容量求和溢出")?;
+    }
+    if ev.asset == "ckb" && has_token_out {
+        return Err("证据 asset=ckb 但存盘交易含代币输出：asset 字段被篡改".into());
+    }
+    if ev.asset == "cwbtc" {
+        if !has_token_out || !tx.raw().cell_deps().into_iter().any(|d| d == cwbtc_cell_dep()) {
+            return Err("证据 asset=cwbtc 但存盘交易缺少代币输出或 cWBTC code cell_dep：asset 字段被篡改或交易损坏".into());
+        }
+    }
+    if out_cap.checked_add(ev.fee_shannons) != Some(in_cap) {
+        return Err("证据 fee_shannons 与输入/输出容量差额不符（疑似篡改）".into());
+    }
+    Ok(())
 }
 
 /// Decode persisted signed bytes and verify local raw-tx identity BEFORE any
@@ -2079,6 +2541,9 @@ fn cmd_resend(cli: &Cli, tag: &str) -> Result<(), String> {
     let client = CkbRpcClient::new(ev.rpc.as_str());
     pudge::verify_network(&client).map_err(|e| e.to_string())?;
     let (tx, ids) = decode_evidence_tx(&ev)?;
+    if ev.kind == "replenish" {
+        validate_replenish_evidence_tx_consistency(&ev, &tx)?;
+    }
     if let Some(db) = &cli.db {
         let occupied = occupied_from_db(db)?;
         if ids.iter().any(|id| occupied.contains(id)) {
@@ -2166,7 +2631,7 @@ fn main() {
         Cmd::Sweep { secrets, to, asset, tag, max_fee_ckb, send } => {
             cmd_sweep(&cli, secrets, to, *asset, tag, max_fee_ckb, *send)
         }
-        Cmd::Replenish { secrets, to, asset, tag, outputs, count, amount, max_fee_ckb, protect_addresses, send } => {
+        Cmd::Replenish { secrets, to, asset, tag, outputs, count, amount, token_amount, cell_capacity, max_fee_ckb, protect_addresses, send } => {
             cmd_replenish(
                 &cli,
                 secrets,
@@ -2176,6 +2641,8 @@ fn main() {
                 outputs,
                 *count,
                 amount.as_deref(),
+                token_amount.as_deref(),
+                cell_capacity.as_deref(),
                 max_fee_ckb,
                 protect_addresses,
                 *send,
@@ -2952,16 +3419,270 @@ mod tests {
         let ok2: Vec<&str> = base.iter().copied().chain(["--count", "4", "--amount", "30062"]).collect();
         assert!(Cli::try_parse_from(ok2).is_ok());
 
-        // Missing denomination spec.
-        assert!(Cli::try_parse_from(base).is_err());
-        // Mixing --outputs with --count/--amount is refused.
+        // Missing denomination spec: pure spec parser reports clear error.
+        let cli_missing = Cli::try_parse_from(base).unwrap();
+        if let Cmd::Replenish { asset, outputs, count, amount, token_amount, cell_capacity, .. } = &cli_missing.cmd {
+            assert!(parse_replenish_spec(*asset, outputs, *count, amount.as_deref(), token_amount.as_deref(), cell_capacity.as_deref()).is_err());
+        }
+        // Mixing --outputs with --count/--amount is refused by clap.
         let mix: Vec<&str> = base.iter().copied().chain(["--outputs", "30062", "--count", "2", "--amount", "30062"]).collect();
         assert!(Cli::try_parse_from(mix).is_err());
-        // --count requires --amount and vice versa.
-        let c_only: Vec<&str> = base.iter().copied().chain(["--count", "4"]).collect();
-        assert!(Cli::try_parse_from(c_only).is_err());
-        let a_only: Vec<&str> = base.iter().copied().chain(["--amount", "30062"]).collect();
-        assert!(Cli::try_parse_from(a_only).is_err());
+        // --count alone / --amount alone refused by pure spec parser with clear error.
+        for extra in [["--count", "4"].as_slice(), ["--amount", "30062"].as_slice()] {
+            let argv: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
+            let cli = Cli::try_parse_from(argv).unwrap();
+            if let Cmd::Replenish { asset, outputs, count, amount, token_amount, cell_capacity, .. } = &cli.cmd {
+                assert!(parse_replenish_spec(*asset, outputs, *count, amount.as_deref(), token_amount.as_deref(), cell_capacity.as_deref()).is_err());
+            }
+        }
+        // cwbtc missing --count must produce the --count guidance, NOT a bogus --outputs error.
+        let argv: Vec<&str> = base.iter().copied().chain(["--asset", "cwbtc", "--token-amount", "100", "--cell-capacity", "200"]).collect();
+        let cli = Cli::try_parse_from(argv).unwrap();
+        if let Cmd::Replenish { asset, outputs, count, amount, token_amount, cell_capacity, .. } = &cli.cmd {
+            let err = parse_replenish_spec(*asset, outputs, *count, amount.as_deref(), token_amount.as_deref(), cell_capacity.as_deref()).unwrap_err();
+            assert!(err.contains("--count") && !err.contains("--outputs a"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_cwbtc_exact_decimal_and_u64_bounds() {
+        assert_eq!(parse_cwbtc("100").unwrap(), 10_000_000_000);
+        assert_eq!(parse_cwbtc("100.5").unwrap(), 10_050_000_000);
+        assert_eq!(parse_cwbtc("0.00000001").unwrap(), 1);
+        assert_eq!(parse_cwbtc(".5").unwrap(), 50_000_000);
+        assert_eq!(parse_cwbtc("184467440737.09551615").unwrap(), u64::MAX);
+        for bad in [
+            "0", "0.00000000", "-1", "+1", "1e2", "100.123456789", "0.000000001",
+            "184467440737.09551616", "999999999999999999999", "1.2.3", "", "NaN",
+        ] {
+            assert!(parse_cwbtc(bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    fn cwbtc_test_locks() -> (Script, Script, CellDep) {
+        let mk = |b: u8| Script::new_builder()
+            .code_hash(SIGHASH_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![b; 20]).pack())
+            .build();
+        (mk(1), mk(2), pudge::sighash_cell_dep())
+    }
+
+    fn indexed_cell(idx: u32, cap_ckb: u64, tok_base: Option<u64>) -> RawCell {
+        let mut c = cell(cap_ckb * CKB_SHANNONS, tok_base.map(|t| t as u128));
+        c.outpoint = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[0x77u8; 32]).unwrap())
+            .index(idx)
+            .build();
+        c
+    }
+
+    #[test]
+    fn cwbtc_replenish_spec_and_cli_rules() {
+        let s = parse_replenish_spec(
+            AssetArg::Cwbtc, &[], Some(2), None, Some("100.5"), Some("200"),
+        ).unwrap();
+        assert_eq!(s, ReplenishSpec::Cwbtc { token_base: 10_050_000_000, cell_capacity: 200 * CKB_SHANNONS, count: 2 });
+
+        // Cross-asset parameter confusion must fail, never silently reinterpret CKB as cWBTC.
+        assert!(parse_replenish_spec(AssetArg::Ckb, &[], Some(1), None, Some("100"), Some("200")).is_err());
+        assert!(parse_replenish_spec(AssetArg::Ckb, &["30062".into()], None, None, Some("100"), None).is_err());
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &["200".into()], Some(1), None, Some("100"), Some("200")).is_err());
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], Some(1), Some("200"), Some("100"), Some("200")).is_err());
+        // Missing / out-of-range fields.
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], None, None, Some("100"), Some("200")).is_err());
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], Some(0), None, Some("100"), Some("200")).is_err());
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], Some(1001), None, Some("100"), Some("200")).is_err());
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], Some(1), None, None, Some("200")).is_err());
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], Some(1), None, Some("100"), None).is_err());
+        // Token > 0 / <=8 decimals / overflow; capacity >= 146 CKB.
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], Some(1), None, Some("0"), Some("200")).is_err());
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], Some(1), None, Some("100.000000001"), Some("200")).is_err());
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], Some(1), None, Some("184467440737.09551616"), Some("200")).is_err());
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], Some(1), None, Some("100"), Some("145.99999999")).is_err());
+        assert!(parse_replenish_spec(AssetArg::Cwbtc, &[], Some(1), None, Some("100"), Some("60")).is_err());
+
+        // Clap-level mutual exclusion.
+        let base = ["faucet-ops", "replenish", "--secrets", "/tmp/s.json", "--to", "ckt1x", "--tag", "t"];
+        assert!(Cli::try_parse_from(base.iter().copied().chain(["--asset", "cwbtc", "--count", "2", "--token-amount", "100", "--cell-capacity", "200"]).collect::<Vec<_>>()).is_ok());
+        assert!(Cli::try_parse_from(base.iter().copied().chain(["--asset", "cwbtc", "--outputs", "200", "--token-amount", "100"]).collect::<Vec<_>>()).is_err());
+        assert!(Cli::try_parse_from(base.iter().copied().chain(["--outputs", "200", "--token-amount", "100"]).collect::<Vec<_>>()).is_err());
+    }
+
+    #[test]
+    fn choose_cwbtc_replenish_change_conservation_and_determinism() {
+        let (self_lock, dest_lock, dep) = cwbtc_test_locks();
+        assert!(occupied_shannons_for(&self_lock, true).unwrap() <= CWBTC_MIN_TOKEN_CHANGE);
+        // Two 150 cWBTC @ 200 CKB + one 80 cWBTC @ 200 CKB; 3x1000 CKB plain.
+        let t1 = indexed_cell(0, 200, Some(15_000_000_000));
+        let t2 = indexed_cell(1, 200, Some(15_000_000_000));
+        let t3 = indexed_cell(2, 200, Some(8_000_000_000));
+        let p1 = indexed_cell(10, 1_000, None);
+        let p2 = indexed_cell(11, 1_000, None);
+        let tokens = vec![&t3, &t2, &t1];
+        let plains = vec![&p2, &p1];
+
+        // Request N=2 x 100 cWBTC @ 200 CKB: largest-first picks 2x150 cWBTC
+        // (300 cWBTC in -> 200 cWBTC dest + 100 cWBTC token change).
+        let (chosen, planned) = choose_replenish_cwbtc_plan(
+            &tokens, &plains, 10_000_000_000, 200 * CKB_SHANNONS, 2,
+            &self_lock, &dest_lock, &dep, 1_000_000,
+        ).unwrap();
+        assert_eq!(chosen.iter().filter(|c| c.is_cwbtc_token()).count(), 2, "fewest token inputs");
+        assert_eq!(planned.len(), 4, "2 dest token + 1 token change + 1 plain change");
+        assert_eq!(planned[2].token_base, Some(10_000_000_000));
+        assert!(!planned[2].destination && planned[2].capacity >= CWBTC_MIN_TOKEN_CHANGE);
+
+        let built = finalize(&chosen, &planned, &self_lock, &dest_lock, true, &dep, 1_000_000).unwrap();
+        validate_replenish_cwbtc(&chosen, &built.final_outputs, &planned, built.fee, 1_000_000).unwrap();
+        assert!(built.view.cell_deps().into_iter().any(|d| d == cwbtc_cell_dep()));
+        assert!(built.view.cell_deps().into_iter().any(|d| d == dep));
+        let out_tok: u128 = built.final_outputs.iter().map(|o| o.token_base.unwrap_or(0)).sum();
+        assert_eq!(out_tok, 30_000_000_000, "no mint, no burn");
+
+        // Reversing candidate order yields identical selection.
+        let tokens_rev = vec![&t1, &t2, &t3];
+        let plains_rev = vec![&p1, &p2];
+        let (chosen_rev, planned_rev) = choose_replenish_cwbtc_plan(
+            &tokens_rev, &plains_rev, 10_000_000_000, 200 * CKB_SHANNONS, 2,
+            &self_lock, &dest_lock, &dep, 1_000_000,
+        ).unwrap();
+        assert_eq!(cell_ids(&chosen), cell_ids(&chosen_rev));
+        assert_eq!(planned.len(), planned_rev.len());
+        // count upper bound enforced in pure planner too.
+        assert!(choose_replenish_cwbtc_plan(
+            &tokens, &plains, 1, 146 * CKB_SHANNONS, 1001,
+            &self_lock, &dest_lock, &dep, 1_000_000,
+        ).is_err());
+
+        // Destination occupied-capacity shortfall fails fast WITHOUT pulling
+        // extra plain inputs (even when max_fee is tiny, error is occupied not fee).
+        let big_dest_lock = Script::new_builder()
+            .code_hash(SIGHASH_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![3u8; 300]).pack())
+            .build();
+        let dest_err = choose_replenish_cwbtc_plan(
+            &[&t1], &plains, 15_000_000_000, 200 * CKB_SHANNONS, 1,
+            &self_lock, &big_dest_lock, &dep, 100_000,
+        ).unwrap_err();
+        assert!(dest_err.contains("低于实际占用") && !dest_err.contains("超过上限"), "{dest_err}");
+
+        // Exact token match: NO token change output (only 1 plain change).
+        let one_tok = vec![&t1];
+        let (c_exact, p_exact) = choose_replenish_cwbtc_plan(
+            &one_tok, &plains, 15_000_000_000, 200 * CKB_SHANNONS, 1,
+            &self_lock, &dest_lock, &dep, 1_000_000,
+        ).unwrap();
+        assert_eq!(p_exact.len(), 2);
+        assert!(p_exact[0].destination && p_exact[0].token_base == Some(15_000_000_000));
+        assert!(!p_exact[1].destination && p_exact[1].token_base.is_none());
+        let b_exact = finalize(&c_exact, &p_exact, &self_lock, &dest_lock, true, &dep, 1_000_000).unwrap();
+        validate_replenish_cwbtc(&c_exact, &b_exact.final_outputs, &p_exact, b_exact.fee, 1_000_000).unwrap();
+
+        // Token insufficient.
+        let err = choose_replenish_cwbtc_plan(
+            &tokens, &plains, 10_000_000_000, 200 * CKB_SHANNONS, 10,
+            &self_lock, &dest_lock, &dep, 1_000_000,
+        ).unwrap_err();
+        assert!(err.contains("cWBTC 代币不足"), "{err}");
+
+        // Plain capacity insufficient to top up low-capacity token cells.
+        let low_cap_tok = indexed_cell(30, 146, Some(10_000_000_000));
+        let tiny_plain = indexed_cell(31, 100, None);
+        let lt = vec![&low_cap_tok];
+        let lp = vec![&tiny_plain];
+        let err = choose_replenish_cwbtc_plan(
+            &lt, &lp, 10_000_000_000, 500 * CKB_SHANNONS, 1,
+            &self_lock, &dest_lock, &dep, 1_000_000,
+        ).unwrap_err();
+        assert!(err.contains("容量不足"), "{err}");
+
+        // Fee cap failure is fail-fast (not retried as change shortfall).
+        let err = choose_replenish_cwbtc_plan(
+            &tokens, &plains, 10_000_000_000, 200 * CKB_SHANNONS, 2,
+            &self_lock, &dest_lock, &dep, 1, // 1 shannon max fee
+        ).unwrap_err();
+        assert!(err.contains("超过上限"), "{err}");
+
+        // Post-build tamper matrix: conservation, change direction/dust, foreign inputs.
+        let mut bad = built.final_outputs.clone();
+        bad[0].token_base = Some(9_000_000_000); // mint/burn mismatch vs input? adjust change too:
+        assert!(validate_replenish_cwbtc(&chosen, &bad, &planned, built.fee, 1_000_000).is_err());
+        let mut bad_change = built.final_outputs.clone();
+        let last = bad_change.len() - 1;
+        bad_change[last].destination = true; // change sent to hot wallet
+        assert!(validate_replenish_cwbtc(&chosen, &bad_change, &planned, built.fee, 1_000_000).is_err());
+        let mut dust_plain = built.final_outputs.clone();
+        let last = dust_plain.len() - 1;
+        let diff = dust_plain[last].capacity - 60 * CKB_SHANNONS;
+        dust_plain[last].capacity -= diff;
+        dust_plain[0].capacity += diff; // keep cap conserved, still dust change
+        assert!(validate_replenish_cwbtc(&chosen, &dust_plain, &planned, built.fee, 1_000_000).is_err());
+        assert!(validate_replenish_cwbtc(&chosen, &built.final_outputs, &planned, built.fee + 1, 1_000_000).is_err());
+        assert!(validate_replenish_cwbtc(&chosen, &built.final_outputs, &planned, built.fee, built.fee - 1).is_err());
+        let mut foreign_in = chosen.clone();
+        let mut other = indexed_cell(99, 500, None);
+        other.type_ = Some(Script::new_builder()
+            .code_hash(Byte32::from_slice(&[0x99u8; 32]).unwrap())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::new().pack()).build());
+        other.data = Bytes::from(vec![0u8; 16]);
+        foreign_in.push(other);
+        assert!(validate_replenish_cwbtc(&foreign_in, &built.final_outputs, &planned, built.fee, 1_000_000).is_err());
+    }
+
+    #[test]
+    fn replenish_evidence_consistency_binds_asset_and_tx() {
+        let (self_lock, dest_lock, dep) = cwbtc_test_locks();
+        let inputs = vec![indexed_cell(0, 1000, Some(20_000_000_000)), indexed_cell(1, 500, None)];
+        let planned = build_cwbtc_planned(10_000_000_000, 200 * CKB_SHANNONS, 1, 10_000_000_000, 200 * CKB_SHANNONS);
+        let built = finalize(&inputs, &planned, &self_lock, &dest_lock, true, &dep, 1_000_000).unwrap();
+        let tx = built.view.data();
+        let mk_ev = |asset: &str, view: &TransactionView| TxEvidence {
+            tag: "t".into(), kind: "replenish".into(), asset: asset.into(), network: "ckb_testnet".into(),
+            rpc: "http://x".into(),
+            wallet_address: faucet::pudge_cwbtc::pudge_address_of_lock(&self_lock),
+            destination_address: Some(faucet::pudge_cwbtc::pudge_address_of_lock(&dest_lock)),
+            inputs: inputs.iter().map(|c| EvidenceCell { outpoint: Some(c.id()), capacity_shannons: c.capacity, token_base: c.token_base(), lock: "self".into() }).collect(),
+            outputs: view.outputs().into_iter().zip(view.outputs_data().into_iter()).map(|(o, d)| EvidenceCell {
+                outpoint: None,
+                capacity_shannons: o.capacity().unpack(),
+                token_base: if o.type_().to_opt().is_some() { token_amount(d.raw_data().as_ref()).ok() } else { None },
+                lock: if o.lock() == self_lock { "self".into() } else { "destination".into() },
+            }).collect(),
+            fee_shannons: built.fee,
+            tx_hash: built.tx_hash.clone(),
+            tx_hex: format!("0x{}", hex_encode(&built.view.data().as_bytes())),
+            created_at_unix: 0, sent: false, sent_at_unix: None, last_status: None,
+        };
+        let ev_cwbtc = mk_ev("cwbtc", &built.view);
+        validate_replenish_evidence_tx_consistency(&ev_cwbtc, &tx).unwrap();
+        let mut bad = ev_cwbtc.clone();
+        bad.asset = "ckb".into();
+        assert!(validate_replenish_evidence_tx_consistency(&bad, &tx).is_err(), "asset flip cwbtc->ckb must fail");
+        let mut bad2 = ev_cwbtc.clone();
+        bad2.asset = "unknown".into();
+        assert!(validate_replenish_evidence_tx_consistency(&bad2, &tx).is_err());
+        let mut bad3 = ev_cwbtc.clone();
+        bad3.outputs[0].token_base = Some(1);
+        assert!(validate_replenish_evidence_tx_consistency(&bad3, &tx).is_err());
+        let mut bad4 = ev_cwbtc.clone();
+        bad4.fee_shannons += 1;
+        assert!(validate_replenish_evidence_tx_consistency(&bad4, &tx).is_err());
+        let mut bad5 = ev_cwbtc.clone();
+        bad5.outputs[0].lock = "self".into();
+        assert!(validate_replenish_evidence_tx_consistency(&bad5, &tx).is_err(), "lock label tamper must fail");
+
+        // Plain CKB replenish evidence consistency + cwbtc asset flip.
+        let ckb_in = vec![indexed_cell(5, 100_000, None)];
+        let ckb_planned = plan_replenish_ckb(ckb_in[0].capacity, &[30_062 * CKB_SHANNONS, 30_062 * CKB_SHANNONS]).unwrap();
+        let ckb_built = finalize(&ckb_in, &ckb_planned, &self_lock, &dest_lock, false, &dep, 1_000_000).unwrap();
+        let mut ev_ckb = mk_ev("ckb", &ckb_built.view);
+        ev_ckb.inputs = ckb_in.iter().map(|c| EvidenceCell { outpoint: Some(c.id()), capacity_shannons: c.capacity, token_base: None, lock: "self".into() }).collect();
+        validate_replenish_evidence_tx_consistency(&ev_ckb, &ckb_built.view.data()).unwrap();
+        ev_ckb.asset = "cwbtc".into();
+        assert!(validate_replenish_evidence_tx_consistency(&ev_ckb, &ckb_built.view.data()).is_err(), "asset flip ckb->cwbtc must fail");
     }
 
     fn ledger_key_test_lock(short: &str) -> Script {
