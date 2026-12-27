@@ -65,6 +65,7 @@ pub fn router_with_proxy_hops(state: Arc<FaucetState>, hops: u8) -> Router {
             post(submit_claim_handler).layer(DefaultBodyLimit::max(MAX_CLAIM_BODY_BYTES)),
         )
         .route_layer(Extension(ProxyHops(hops)))
+        .route("/claim_events", post(legacy_claim_handler))
         .route("/api/claims/history", get(list_claim_history_handler))
         .route("/api/claims/{id}", get(get_claim_handler))
         .route("/api/config", get(get_config_handler))
@@ -135,7 +136,9 @@ pub async fn log_http_request(hops: u8, req: Request, next: Next) -> Response {
             "referrer-policy",
             HeaderValue::from_static("strict-origin-when-cross-origin"),
         );
-        if raw_path.starts_with("/api/") || raw_path == "/healthz" {
+        if raw_path.starts_with("/api/")
+            || matches!(raw_path.as_str(), "/healthz" | "/claim_events")
+        {
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         }
     }
@@ -202,6 +205,16 @@ pub async fn log_http_request(hops: u8, req: Request, next: Next) -> Response {
 /// intentionally not implemented here.
 async fn healthz_handler() -> (StatusCode, Json<serde_json::Value>) {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
+}
+
+async fn legacy_claim_handler() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::GONE,
+        Json(json!({
+            "error": "legacy_api_retired",
+            "detail": "This faucet API has been retired. If you use offckb, upgrade to a version that supports the new faucet API."
+        })),
+    )
 }
 
 fn error_response(err: &SubmitError) -> Response {
@@ -767,6 +780,49 @@ mod tests {
             cwbtc_real: true,
         });
         (state, db)
+    }
+
+    #[tokio::test]
+    async fn legacy_offckb_claim_returns_upgrade_error_without_creating_a_claim() {
+        let (state, db) = test_file_state("legacy-claim", crate::QuotaConfig::default()).await;
+        let app = router(state.clone());
+        let address = crate::address::LockScript::short_address(&[0x42; 20]);
+        let body = json!({ "claim_event": { "address_hash": address, "amount": "10000" } });
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/claim_events")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::GONE);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "legacy_api_retired");
+        assert!(error["detail"]
+            .as_str()
+            .unwrap()
+            .contains("offckb, upgrade"));
+
+        let response = app
+            .oneshot(Request::get("/claim_events").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM claims")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        state.pool.close().await;
+        cleanup_db_files(&db);
     }
 
     async fn post_claim_from(app: &Router, peer: IpAddr, body: serde_json::Value) -> axum::response::Response {

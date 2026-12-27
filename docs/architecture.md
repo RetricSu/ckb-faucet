@@ -43,7 +43,7 @@
 
 服务端解析地址并基于规范化后的 lock script 判断同一收款人，避免两种地址编码各占一份额度。旧政策中的自然月以原 Rails 的北京时间语义复核，窗口定义和失败是否返还额度应写成显式规则。沿用已接单即占额度的原则时，自动释放只适用于确定未广播的失败。现有 cWBTC 指南和身份配置继续可访问。 [CKB 规则](https://github.com/nervosnetwork/ckb-testnet-faucet-backend/blob/abd5f33afc28c42c584126897672dc11920dc52e/app/services/claim_service.rb) · [cWBTC 配置](https://github.com/RetricSu/cwbtc-faucet/blob/11ea764ef7a455adf87ad00c219726bd67fc614e/.env.example)
 
-上线前确认 `faucet-api.nervos.org/claim_events` 的调用方。若当期仍有客户端使用，保留 GET 历史、按地址查历史和 POST 领取的兼容路由，校验 JSON 字段、状态、金额类型和 CORS。cWBTC 老域名前端可跳转到新 Tab，正在轮询的旧领取 ID 以及被调用的 API 需按兼容窗口继续工作。全量历史导入和永久旧 API 兼容单独划范围。
+旧版 offckb 使用 `faucet-api.nervos.org/claim_events` 提交领取。新版服务保留 `POST /claim_events` 作为升级提示入口，返回 `410 Gone` 和 JSON 错误，不受理申请。切流时应确认旧域名的对应请求能到达该路由。cWBTC 老域名前端可跳转到新 Tab，正在轮询的旧领取 ID 以及被调用的 API 需按兼容窗口继续工作。全量历史导入和永久旧 API 兼容单独划范围。
 
 ## 4. 为什么选 SQLite
 
