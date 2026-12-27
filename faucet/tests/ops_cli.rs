@@ -445,11 +445,13 @@ fn ops_replenish_against_stub() {
     };
 
     // 2. Negative guards before any broadcast.
+    // --asset cwbtc now exists: passing CKB --outputs for cwbtc (or omitting
+    // --count) is refused cleanly instead of a blanket "cwbtc unimplemented" error.
     let (code, out) = ops(&[
         "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
         "--asset", "cwbtc", "--outputs", "30062", "--tag", "r-neg-cwbtc",
     ]);
-    assert!(code != Some(0) && out.contains("--asset ckb"), "cwbtc scope guard failed:\n{out}");
+    assert!(code != Some(0) && (out.contains("cwbtc") && out.contains("--count")), "cwbtc param scope guard failed:\n{out}");
 
     let (code, out) = ops(&[
         "replenish", "--secrets", funding_s, "--to", addr_src.as_str(),
@@ -858,6 +860,493 @@ fn ops_replenish_against_stub() {
     // `release` still prevents replaying its bytes (no pending claim left).
     let stats = http(port, "GET", "/__stats", None);
     assert_eq!(stats["wallets"]["ckb"]["unspent_cells"].as_u64(), Some(9));
+
+    drop(stub);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Full cWBTC token replenish loop against pudge_stub:
+/// unit separation, negative guards, dry-run zero side effects, --send with
+/// no ack and no hot-wallet key passed, exact N token cells on target +
+/// token/plain change back on source, SIGKILL interruption -> exact-byte
+/// resend without double credit, evidence/ledger kind & asset tamper
+/// fail-closed, tag anti-overwrite, release, and token/cap/fee conservation.
+#[test]
+fn ops_replenish_cwbtc_against_stub() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = std::env::temp_dir().join(format!("faucet-ops-cwbtc-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let keys = work.join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+
+    let gen = Command::new(stub_bin())
+        .arg("--gen-synthetic-keys")
+        .arg(&keys)
+        .output()
+        .unwrap();
+    assert!(gen.status.success(), "gen-synthetic-keys failed");
+    // Target hot wallet = stub `ckb` lock (receives cWBTC token cells);
+    // external source funding wallet = stub `cwbtc` lock (seeded with tokens
+    // + plain CKB). Only the funding key is mounted/passed to replenish.
+    let funding_key = work.join("funding.json");
+    std::fs::copy(keys.join("cwbtc-hot.json"), &funding_key).unwrap();
+    std::fs::set_permissions(&funding_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let hot_key_for_readonly_cells = keys.join("ckb-hot.json");
+    let addr_hot = read_address(&hot_key_for_readonly_cells);
+    let addr_src = read_address(&funding_key);
+    assert_ne!(addr_hot, addr_src);
+
+    // Source: 4 x (150 cWBTC @ 200 CKB) token cells + 8 x 50,000 CKB plain cells.
+    let port = free_port();
+    let stub = ProcGuard(
+        Command::new(stub_bin())
+            .arg("--addr")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("--ckb-address")
+            .arg(&addr_hot)
+            .arg("--cwbtc-address")
+            .arg(&addr_src)
+            .arg("--ckb-cells")
+            .arg("2")
+            .arg("--ckb-capacity-ckb")
+            .arg("100000")
+            .arg("--cwbtc-token-cells")
+            .arg("4")
+            .arg("--cwbtc-token-amount-base")
+            .arg("15000000000")
+            .arg("--cwbtc-token-capacity-ckb")
+            .arg("200")
+            .arg("--cwbtc-plain-cells")
+            .arg("8")
+            .arg("--cwbtc-plain-capacity-ckb")
+            .arg("50000")
+            .arg("--no-auto-confirm")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    for _ in 0..100 {
+        if std::panic::catch_unwind(|| TcpStream::connect(("127.0.0.1", port)).is_ok())
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let base = format!("http://127.0.0.1:{port}");
+    let evidence = work.join("evidence");
+    let ev = |s: &str| evidence.join(s);
+    let common: Vec<String> = vec![
+        "--rpc".into(), base.clone(),
+        "--indexer".into(), base.clone(),
+        "--min-confirmations".into(), "4".into(),
+        "--evidence-dir".into(), evidence.display().to_string(),
+    ];
+    let ops = |extra: &[&str]| -> (Option<i32>, String) {
+        let mut v = common.clone();
+        v.extend(extra.iter().map(|s| s.to_string()));
+        let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
+        run_ops_code(&refs)
+    };
+    let funding_s = funding_key.to_str().unwrap();
+    let hot_read_s = hot_key_for_readonly_cells.to_str().unwrap();
+
+    // 1. Negative guards (all before any broadcast).
+    // 1a. Token denomination insufficient (needs 10x100=1000 cWBTC > 600 pool).
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "10", "--token-amount", "100", "--cell-capacity", "200",
+        "--tag", "c-neg-token-short",
+    ]);
+    assert_eq!(code, Some(1), "token shortfall must exit 1:\n{out}");
+    assert!(out.contains("cWBTC 代币不足"), "expected token shortage message:\n{out}");
+
+    // 1b. Plain CKB capacity insufficient to fund target cell capacities.
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "900000",
+        "--tag", "c-neg-cap-short",
+    ]);
+    assert_eq!(code, Some(1), "capacity shortfall must exit 1:\n{out}");
+    assert!(out.contains("容量不足"), "expected plain capacity shortage message:\n{out}");
+
+    // 1c. Target cell CKB capacity below 146 CKB minimum occupied capacity.
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "145.99999999",
+        "--tag", "c-neg-dust",
+    ]);
+    assert_eq!(code, Some(1), "dust cell capacity must exit 1:\n{out}");
+    assert!(out.contains("146 CKB"), "expected 146 CKB minimum message:\n{out}");
+
+    // 1d. Precision / scientific notation / u64 overflow on token amount.
+    for bad_tok in ["100.123456789", "1e2", "0", "184467440737.09551616"] {
+        let (code, _) = ops(&[
+            "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+            "--asset", "cwbtc", "--count", "1", "--token-amount", bad_tok, "--cell-capacity", "200",
+            "--tag", "c-neg-prec",
+        ]);
+        assert_eq!(code, Some(1), "bad token amount {bad_tok} must be rejected");
+    }
+
+    // 1e. Parameter cross-confusion (CKB --outputs for cwbtc / token params for ckb).
+    let (code, _) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--outputs", "200", "--tag", "c-neg-mix1",
+    ]);
+    assert_eq!(code, Some(1));
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "ckb", "--count", "1", "--token-amount", "100", "--tag", "c-neg-mix2",
+    ]);
+    assert_eq!(code, Some(1), "ckb + --token-amount must fail:\n{out}");
+
+    // 1f. Fee hard cap and non-0600 key mode.
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "200",
+        "--max-fee-ckb", "0.000001", "--tag", "c-neg-fee",
+    ]);
+    assert_eq!(code, Some(1), "max-fee cap must fail:\n{out}");
+    assert!(out.contains("超过上限"));
+    let loose_key = work.join("loose-funding.json");
+    std::fs::copy(&funding_key, &loose_key).unwrap();
+    std::fs::set_permissions(&loose_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, _) = ops(&[
+        "replenish", "--secrets", loose_key.to_str().unwrap(), "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "200",
+        "--tag", "c-neg-mode",
+    ]);
+    assert_eq!(code, Some(1), "non-0600 source key must fail");
+
+    // 1g. Self-transfer, --protect-address, hot-wallet secret as source via
+    // explicit protect and via env auto-protection (hot key used as --secrets).
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_src.as_str(),
+        "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "200",
+        "--tag", "c-neg-self",
+    ]);
+    assert_eq!(code, Some(1), "self transfer must fail:\n{out}");
+    assert!(out.contains("lock 相同"));
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "200",
+        "--tag", "c-neg-prot", "--protect-address", addr_src.as_str(),
+    ]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("受保护热钱包"), "{out}");
+    let (code, _) = ops(&[
+        "replenish", "--secrets", hot_read_s, "--to", addr_src.as_str(),
+        "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "200",
+        "--tag", "c-neg-hotkey", "--protect-address", addr_hot.as_str(),
+    ]);
+    assert_eq!(code, Some(1), "hot wallet key as --secrets with protect-address must fail");
+    let env_prot = Command::new(ops_bin())
+        .args([
+            "--rpc", base.as_str(), "--indexer", base.as_str(), "--evidence-dir", evidence.to_str().unwrap(),
+            "replenish", "--secrets", hot_read_s, "--to", addr_src.as_str(),
+            "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "200",
+            "--tag", "c-neg-env-hotkey",
+        ])
+        .env("FAUCET_PUDGE_SECRETS", hot_read_s)
+        .output()
+        .unwrap();
+    assert_eq!(env_prot.status.code(), Some(1), "hot wallet key auto-protected from FAUCET_PUDGE_SECRETS must fail as source");
+
+    let stats = http(port, "GET", "/__stats", None);
+    assert_eq!(stats["send_calls"].as_u64(), Some(0), "no negative probe may broadcast");
+    assert_eq!(pending_entry_count(&evidence), 0);
+
+    // 2. Dry-run: prints separated units, zero evidence, zero claims, zero sends.
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "3", "--token-amount", "100", "--cell-capacity", "200",
+        "--tag", "cw-dry",
+    ]);
+    assert_eq!(code, Some(0), "cwbtc dry-run failed:\n{out}");
+    assert!(out.contains("cWBTC 补仓规格") && out.contains("100.00000000 cWBTC") && out.contains("200.00000000 CKB"),
+        "dry-run must separate cWBTC token unit from CKB capacity unit:\n{out}");
+    assert!(out.contains("选币池摘要"), "dry-run must print selection/skip summary:\n{out}");
+    assert!(out.contains("dry-run"));
+    assert!(!ev("cw-dry.json").exists(), "dry-run must not write evidence");
+    assert_eq!(pending_entry_count(&evidence), 0, "dry-run must not write .pending claims");
+    let stats = http(port, "GET", "/__stats", None);
+    assert_eq!(stats["send_calls"].as_u64(), Some(0), "dry-run must not broadcast");
+
+    // 3. Main --send WITHOUT --sender-paused-ack and without hot-wallet key
+    // passed to the command: N=3 x (100 cWBTC @ 200 CKB), plain CKB change only.
+    http(port, "POST", "/__control", Some(json!({"auto_confirm": true})));
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "3", "--token-amount", "100", "--cell-capacity", "200",
+        "--tag", "cw-main", "--send",
+    ]);
+    assert_eq!(code, Some(0), "cwbtc --send must succeed without ack:\n{out}");
+    let (code, out) = ops(&["status", "--tag", "cw-main", "--wait", "60"]);
+    assert_eq!(code, Some(0), "cw-main not committed:\n{out}");
+    assert!(out.contains("Committed"));
+    assert_eq!(pending_entry_count(&evidence), 0, "Committed clears .pending");
+
+    let ev_main: Value = serde_json::from_str(&std::fs::read_to_string(ev("cw-main.json")).unwrap()).unwrap();
+    assert_eq!(ev_main["kind"].as_str(), Some("replenish"));
+    assert_eq!(ev_main["asset"].as_str(), Some("cwbtc"));
+    assert_eq!(ev_main["sent"].as_bool(), Some(true));
+    let main_hash = ev_main["tx_hash"].as_str().unwrap().to_string();
+    let main_id = main_hash.trim_start_matches("0x").to_string();
+    let main_fee = ev_main["fee_shannons"].as_u64().unwrap();
+    assert!(main_fee > 0 && main_fee <= 1_000_000);
+    let main_outs = ev_main["outputs"].as_array().unwrap();
+    assert_eq!(main_outs.len(), 4, "3 dest token + 1 plain change");
+    for i in 0..3 {
+        assert_eq!(main_outs[i]["lock"].as_str(), Some("destination"));
+        assert_eq!(main_outs[i]["token_base"].as_u64(), Some(10_000_000_000));
+        assert_eq!(main_outs[i]["capacity_shannons"].as_u64(), Some(200 * 100_000_000));
+    }
+    assert_eq!(main_outs[3]["lock"].as_str(), Some("self"));
+    assert_eq!(main_outs[3]["token_base"], Value::Null);
+
+    // Verify on-chain (stub) target hot wallet cells via `cells` CLI.
+    let (code, hot_cells) = ops(&["cells", "--secrets", hot_read_s]);
+    assert_eq!(code, Some(0), "hot cells failed:\n{hot_cells}");
+    assert_eq!(hot_cells.matches("kind=cWBTC").count(), 3, "target hot wallet must gain exactly 3 token cells:\n{hot_cells}");
+    for i in 0..3 {
+        let line = hot_cells.lines().find(|l| l.contains(&format!("{main_id}:{i} ")))
+            .unwrap_or_else(|| panic!("missing target token cell {main_id}:{i}:\n{hot_cells}"));
+        assert!(line.contains("cap=200.00000000") && line.contains("token=10000000000") && line.contains("kind=cWBTC"),
+            "target token cell fields wrong: {line}");
+    }
+    assert!(!hot_cells.contains(&format!("{main_id}:3 ")), "plain change must NOT go to target hot wallet");
+
+    // Source change cell `<main_id>:3` on source with exact remaining capacity.
+    let (code, src_cells) = ops(&["cells", "--secrets", funding_s]);
+    assert_eq!(code, Some(0), "src cells failed:\n{src_cells}");
+    let main_change_cap = main_outs[3]["capacity_shannons"].as_u64().unwrap();
+    let expected_cap_str = format!("cap={}.{:08}", main_change_cap / 100_000_000, main_change_cap % 100_000_000);
+    let chg_line = src_cells.lines().find(|l| l.contains(&format!("{main_id}:3 ")))
+        .unwrap_or_else(|| panic!("missing source plain change {main_id}:3:\n{src_cells}"));
+    assert!(chg_line.contains(&expected_cap_str) && chg_line.contains("kind=plain"), "plain change mismatch: {chg_line}");
+
+    // Stub bookkeeping for cw-main: token & capacity conservation, exact tx_hex.
+    let stats = http(port, "GET", "/__stats", None);
+    let txs = stats["transactions"].as_array().unwrap();
+    let m_txs: Vec<&Value> = txs.iter().filter(|t| t["tx_hash"].as_str() == Some(main_hash.as_str())).collect();
+    assert_eq!(m_txs.len(), 1);
+    assert_eq!(m_txs[0]["input_token_base"].as_u64(), Some(30_000_000_000));
+    assert_eq!(m_txs[0]["output_token_base"].as_u64(), Some(30_000_000_000));
+    assert_eq!(m_txs[0]["fee_shannons"].as_u64(), Some(main_fee));
+    assert_eq!(m_txs[0]["tx_hex"].as_str(), ev_main["tx_hex"].as_str());
+    assert_eq!(ev_main["inputs"].as_array().unwrap().len(), 3, "2 token inputs + 1 plain input");
+
+    // 4. Token-change case + SIGKILL interruption + tamper fail-closed + resend.
+    http(port, "POST", "/__control", Some(json!({"auto_confirm": false})));
+    let mut spawn_args: Vec<String> = common.clone();
+    spawn_args.extend(
+        [
+            "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+            "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "200",
+            "--tag", "cw-tchg", "--send",
+        ].iter().map(|s| s.to_string()),
+    );
+    let mut child = Command::new(ops_bin())
+        .args(&spawn_args)
+        .env("FAUCET_OPS_PAUSE_BEFORE_BROADCAST_SECS", "30")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cwbtc replenish --send");
+    for _ in 0..200 {
+        if ev("cw-tchg.json").exists() && pending_entry_count(&evidence) > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ev("cw-tchg.json").exists(), "evidence must be persisted before broadcast");
+    assert!(pending_entry_count(&evidence) > 0, ".pending claim must exist before broadcast");
+    child.kill().expect("SIGKILL cw-tchg process");
+    child.wait().expect("reap cw-tchg");
+
+    let ev_tchg_raw = std::fs::read_to_string(ev("cw-tchg.json")).unwrap();
+    let ev_tchg: Value = serde_json::from_str(&ev_tchg_raw).unwrap();
+    assert_eq!(ev_tchg["sent"].as_bool(), Some(false));
+    let tchg_hash = ev_tchg["tx_hash"].as_str().unwrap().to_string();
+    let tchg_id = tchg_hash.trim_start_matches("0x").to_string();
+    let tchg_outs = ev_tchg["outputs"].as_array().unwrap();
+    assert_eq!(tchg_outs.len(), 3, "1 dest token + 1 token change + 1 plain change");
+    assert_eq!(tchg_outs[1]["lock"].as_str(), Some("self"));
+    assert_eq!(tchg_outs[1]["token_base"].as_u64(), Some(5_000_000_000), "50 cWBTC token change");
+    assert!(tchg_outs[1]["capacity_shannons"].as_u64().unwrap() >= 14_600_000_000);
+    assert_eq!(tchg_outs[2]["lock"].as_str(), Some("self"));
+    assert_eq!(tchg_outs[2]["token_base"], Value::Null);
+    let send_calls_before = http(port, "GET", "/__stats", None)["send_calls"].as_u64().unwrap();
+    assert_eq!(send_calls_before, 1, "killed process must not broadcast cw-tchg");
+
+    // Tag anti-overwrite.
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "1", "--token-amount", "120", "--cell-capacity", "200",
+        "--tag", "cw-tchg", "--send",
+    ]);
+    assert_eq!(code, Some(1), "tag overwrite must fail");
+    assert!(out.contains("已存在"), "expected 已存在, got:\n{out}");
+    assert_eq!(std::fs::read_to_string(ev("cw-tchg.json")).unwrap(), ev_tchg_raw, "tag evidence bytes untouched");
+
+    // `.pending` pre-filter: new dry-run must not select cw-tchg's claimed inputs.
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "200",
+        "--tag", "cw-other-dry",
+    ]);
+    assert_eq!(code, Some(0), "other dry-run failed:\n{out}");
+    for c in ev_tchg["inputs"].as_array().unwrap() {
+        let id = c["outpoint"].as_str().unwrap();
+        for line in out.lines().filter(|l| l.trim_start().starts_with("输入")) {
+            assert!(!line.contains(id), "claimed input {id} must not be re-selected:\n{out}");
+        }
+    }
+
+    // Tamper (a): evidence kind -> split must require --sender-paused-ack.
+    let mut tamper_kind: Value = serde_json::from_str(&ev_tchg_raw).unwrap();
+    tamper_kind["kind"] = json!("split");
+    std::fs::write(ev("cw-tchg.json"), serde_json::to_string_pretty(&tamper_kind).unwrap()).unwrap();
+    let (code, out) = ops(&["resend", "--tag", "cw-tchg"]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("--sender-paused-ack"), "kind tamper must require ack:\n{out}");
+    std::fs::write(ev("cw-tchg.json"), &ev_tchg_raw).unwrap();
+
+    // Tamper (b): evidence asset -> ckb (kind stays replenish) must fail closed
+    // at consistency binding before any broadcast (cannot bypass by switching asset).
+    let mut tamper_asset: Value = serde_json::from_str(&ev_tchg_raw).unwrap();
+    tamper_asset["asset"] = json!("ckb");
+    std::fs::write(ev("cw-tchg.json"), serde_json::to_string_pretty(&tamper_asset).unwrap()).unwrap();
+    let (code, out) = ops(&["resend", "--tag", "cw-tchg"]);
+    assert_eq!(code, Some(1), "asset flip cwbtc->ckb on replenish evidence must fail closed:\n{out}");
+    assert!(out.contains("asset"), "expected asset consistency error:\n{out}");
+    // Also unknown asset string.
+    tamper_asset["asset"] = json!("usdt");
+    std::fs::write(ev("cw-tchg.json"), serde_json::to_string_pretty(&tamper_asset).unwrap()).unwrap();
+    let (code, _) = ops(&["resend", "--tag", "cw-tchg"]);
+    assert_eq!(code, Some(1));
+    std::fs::write(ev("cw-tchg.json"), &ev_tchg_raw).unwrap();
+
+    // Tamper (c): ledger kind -> split, and legacy missing kind, both block no-ack resend.
+    let pending_file = {
+        let mut found = None;
+        for entry in std::fs::read_dir(evidence.join(".pending")).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+                if v.as_object().unwrap().values().any(|e| e["tag"] == "cw-tchg") {
+                    found = Some(p);
+                    break;
+                }
+            }
+        }
+        found.expect("pending ledger for cw-tchg")
+    };
+    let pending_raw = std::fs::read_to_string(&pending_file).unwrap();
+    let mut ledger_split: Value = serde_json::from_str(&pending_raw).unwrap();
+    for e in ledger_split.as_object_mut().unwrap().values_mut() {
+        if e["tag"] == "cw-tchg" {
+            e["kind"] = json!("split");
+        }
+    }
+    std::fs::write(&pending_file, serde_json::to_string_pretty(&ledger_split).unwrap()).unwrap();
+    let (code, out) = ops(&["resend", "--tag", "cw-tchg"]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("拒绝免 --sender-paused-ack 重播"), "{out}");
+
+    let mut ledger_legacy: Value = serde_json::from_str(&pending_raw).unwrap();
+    for e in ledger_legacy.as_object_mut().unwrap().values_mut() {
+        if e["tag"] == "cw-tchg" {
+            e.as_object_mut().unwrap().remove("kind");
+        }
+    }
+    std::fs::write(&pending_file, serde_json::to_string_pretty(&ledger_legacy).unwrap()).unwrap();
+    let (code, _) = ops(&["resend", "--tag", "cw-tchg"]);
+    assert_eq!(code, Some(1), "legacy ledger entry without kind must block no-ack resend");
+    std::fs::write(&pending_file, &pending_raw).unwrap();
+
+    assert_eq!(http(port, "GET", "/__stats", None)["send_calls"].as_u64(), Some(send_calls_before),
+        "no tamper probe may broadcast");
+
+    // Exact-byte resend twice (unclear response retry): same tx_hex, no double credit.
+    for _ in 0..2 {
+        let (code, out) = ops(&["resend", "--tag", "cw-tchg"]);
+        assert_eq!(code, Some(0), "cw-tchg no-ack resend failed:\n{out}");
+        assert!(out.contains("重播成功"));
+    }
+    let (code, out) = ops(&["status", "--tag", "cw-tchg", "--wait", "0"]);
+    assert_eq!(code, Some(3), "pending before auto_confirm: {out}");
+    http(port, "POST", "/__control", Some(json!({"auto_confirm": true})));
+    let (code, out) = ops(&["status", "--tag", "cw-tchg", "--wait", "60"]);
+    assert_eq!(code, Some(0), "cw-tchg not committed:\n{out}");
+    assert!(out.contains("Committed"));
+    assert_eq!(pending_entry_count(&evidence), 0);
+
+    // Target gained exactly ONE more token cell from cw-tchg (index 0 only).
+    let (code, hot_cells) = ops(&["cells", "--secrets", hot_read_s]);
+    assert_eq!(code, Some(0));
+    assert_eq!(hot_cells.matches("kind=cWBTC").count(), 4, "target must have 3+1=4 token cells total despite 2 resends:\n{hot_cells}");
+    let t_line = hot_cells.lines().find(|l| l.contains(&format!("{tchg_id}:0 "))).expect("target cw-tchg:0 cell");
+    assert!(t_line.contains("cap=200.00000000") && t_line.contains("token=10000000000") && t_line.contains("kind=cWBTC"), "{t_line}");
+    assert!(!hot_cells.contains(&format!("{tchg_id}:1 ")) && !hot_cells.contains(&format!("{tchg_id}:2 ")),
+        "neither token change nor plain change may land on target");
+
+    // Source gained BOTH token change (50 cWBTC @ 146 CKB) and plain change back on itself.
+    let (code, src_cells) = ops(&["cells", "--secrets", funding_s]);
+    assert_eq!(code, Some(0));
+    let t_chg_cap = tchg_outs[1]["capacity_shannons"].as_u64().unwrap();
+    let p_chg_cap = tchg_outs[2]["capacity_shannons"].as_u64().unwrap();
+    let tc_line = src_cells.lines().find(|l| l.contains(&format!("{tchg_id}:1 "))).expect("token change on source");
+    assert!(tc_line.contains("kind=cWBTC") && tc_line.contains("token=5000000000")
+        && tc_line.contains(&format!("cap={}.{:08}", t_chg_cap / 100_000_000, t_chg_cap % 100_000_000)), "token change mismatch: {tc_line}");
+    let pc_line = src_cells.lines().find(|l| l.contains(&format!("{tchg_id}:2 "))).expect("plain change on source");
+    assert!(pc_line.contains("kind=plain") && pc_line.contains(
+        &format!("cap={}.{:08}", p_chg_cap / 100_000_000, p_chg_cap % 100_000_000)), "plain change mismatch: {pc_line}");
+    // Remaining source token balance = 600 initial - 300 (cw-main) - 100 (cw-tchg) = 200 cWBTC.
+    let src_remaining_tok: u64 = src_cells.lines()
+        .filter(|l| l.contains("kind=cWBTC"))
+        .map(|l| {
+            let tok_field = l.split_whitespace().find(|w| w.starts_with("token=")).unwrap();
+            tok_field.trim_start_matches("token=").parse::<u64>().unwrap()
+        })
+        .sum();
+    assert_eq!(src_remaining_tok, 20_000_000_000, "source remaining token = 1x150 + 50 change = 200 cWBTC:\n{src_cells}");
+
+    // Stub tx bookkeeping: exact tx_hex for every send of cw-tchg, conservation.
+    let stats = http(port, "GET", "/__stats", None);
+    let txs = stats["transactions"].as_array().unwrap();
+    let t_matches: Vec<&Value> = txs.iter().filter(|t| t["tx_hash"].as_str() == Some(tchg_hash.as_str())).collect();
+    assert_eq!(t_matches.len(), 2, "killed before broadcast (0 sends) + 2 resends = 2 sends:\n{txs:?}");
+    for t in &t_matches {
+        assert_eq!(t["tx_hex"].as_str(), ev_tchg["tx_hex"].as_str(), "resend must replay exact persisted bytes");
+        assert_eq!(t["input_token_base"].as_u64(), t["output_token_base"].as_u64());
+        assert_eq!(t["input_token_base"].as_u64(), Some(15_000_000_000));
+        assert_eq!(t["input_capacity_shannons"].as_u64().unwrap(), t["output_capacity_shannons"].as_u64().unwrap() + t["fee_shannons"].as_u64().unwrap());
+    }
+    assert_eq!(t_matches[0]["fee_shannons"].as_u64(), ev_tchg["fee_shannons"].as_u64());
+
+    // 5. release closed loop for a cwbtc replenish tag.
+    http(port, "POST", "/__control", Some(json!({"auto_confirm": false})));
+    let (code, out) = ops(&[
+        "replenish", "--secrets", funding_s, "--to", addr_hot.as_str(),
+        "--asset", "cwbtc", "--count", "1", "--token-amount", "100", "--cell-capacity", "200",
+        "--tag", "cw-rel", "--send",
+    ]);
+    assert_eq!(code, Some(0), "cw-rel --send failed:\n{out}");
+    assert!(pending_entry_count(&evidence) > 0);
+    let (code, _) = ops(&["release", "--tag", "cw-rel"]); // missing --confirm
+    assert_eq!(code, Some(1));
+    let (code, out) = ops(&["release", "--tag", "cw-rel", "--confirm"]);
+    assert_eq!(code, Some(0), "cw-rel release failed:\n{out}");
+    assert_eq!(pending_entry_count(&evidence), 0);
+    let (code, out) = ops(&["resend", "--tag", "cw-rel"]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("不在待定台账"));
 
     drop(stub);
     let _ = std::fs::remove_dir_all(&work);
