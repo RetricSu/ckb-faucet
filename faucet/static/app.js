@@ -10,7 +10,7 @@
   "use strict";
 
   const POLL_MS = 1500;
-  const CONTACT_GITHUB_URL = "https://github.com/RetricSu/ckb-faucet/issues";
+  const CONTACT_GITHUB_URL = "https://github.com/ckb-devrel/ckb-faucet/issues";
   const HISTORY_PAGE_SIZE = 20;
   const HISTORY_REFRESH_MS = 20000;
   const ARCHIVE_AFTER_SEC = 600; // 已完结申请超过 10 分钟后下次访问自动归档到顶部记录
@@ -174,7 +174,7 @@
       "faq.q5": "刷新页面后申请进度会丢失吗？",
       "faq.a5": "不会。当前浏览器会自动记住最近的申请记录，刷新或重新打开页面后可继续查看确认进度与交易哈希。",
       "faq.q6": "项目测试需要更多额度怎么办？",
-      "faq.a6": '若每月 300,000 CKB 或 IP 限额无法满足项目测试需求，请通过 <a href="https://github.com/RetricSu/ckb-faucet/issues" target="_blank" rel="noopener">GitHub Issue ↗</a> 联系维护团队，并附上收款地址与项目用途。',
+      "faq.a6": '若每月 300,000 CKB 或 IP 限额无法满足项目测试需求，请通过 <a href="https://github.com/ckb-devrel/ckb-faucet/issues" target="_blank" rel="noopener">GitHub Issue ↗</a> 联系维护团队，并附上收款地址与项目用途。',
       "footer.disclaimer": "测试网资产无真实价值 · 仅供开发测试使用",
       "footer.healthPrefix": "服务状态",
       "footer.healthOk": "正常",
@@ -316,7 +316,7 @@
       "faq.q5": "Will I lose my claim status if I refresh the page?",
       "faq.a5": "No. This browser remembers your recent claims automatically, so you can refresh or return later to check confirmation progress and the transaction hash.",
       "faq.q6": "Need more quota for my project?",
-      "faq.a6": 'If the 300,000 CKB monthly address limit or IP quota is not enough for your project, open a <a href="https://github.com/RetricSu/ckb-faucet/issues" target="_blank" rel="noopener">GitHub Issue ↗</a> for the maintainers with your address and use case.',
+      "faq.a6": 'If the 300,000 CKB monthly address limit or IP quota is not enough for your project, open a <a href="https://github.com/ckb-devrel/ckb-faucet/issues" target="_blank" rel="noopener">GitHub Issue ↗</a> for the maintainers with your address and use case.',
       "footer.disclaimer": "Testnet assets have no real value · For development & testing only",
       "footer.healthPrefix": "Service",
       "footer.healthOk": "Operational",

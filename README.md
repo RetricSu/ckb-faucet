@@ -10,6 +10,10 @@ CKB Pudge 测试网水龙头，支持原生 CKB 和 cWBTC。一个 Rust/Axum 服
 
 Compose 默认使用 `ghcr.io/retricsu/ckb-faucet:v0.1.9`。部署机需要 Docker Engine / Docker Desktop、Compose v2、该镜像的拉取权限、Pudge RPC / 索引器，以及对应资产的热钱包。部署时使用已发布的版本标签或 digest。私有包先用有读取权限的账号登录 GHCR，生产部署可用发布工作流记录的 digest 固定镜像版本。具体权限和 digest 获取流程见 [GHCR 发布与接入指南](docs/pudge-release-ghcr.md)。
 
+从 `v0.1.10` 起，发布目标是 `ghcr.io/ckb-devrel/`。确认组织下的服务和运维镜像可拉取后，再分别更新 `FAUCET_IMAGE` 和 `FAUCET_OPS_IMAGE`。
+
+使用 Kubernetes 部署时，参照 [Kubernetes 接入指南](docs/kubernetes-deployment.md) 配置镜像、钱包挂载和 SQLite 持久卷。
+
 在仓库根目录执行以下命令。已有 `faucet/.env` 时直接沿用并检查其中的配置。
 
 ```sh

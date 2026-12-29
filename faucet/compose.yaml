@@ -19,6 +19,7 @@
 # To build from local source instead of pulling GHCR, explicitly add the
 # compose.build.yaml overlay: `docker compose -f compose.yaml -f compose.build.yaml up --build -d`.
 # See docs/pudge-release-ghcr.md for publishing.
+# For Kubernetes deployment, see docs/kubernetes-deployment.md.
 #
 # Set FAUCET_NO_SENDER=true for real intake-only / disbursement-paused mode.
 # No private key material belongs in this file, in .env, or in the image.

@@ -205,7 +205,7 @@ async function checkCopy(page, button, expected, name) {
   await page.waitForSelector("#error:not([hidden])");
   const errText = await page.locator("#error").textContent();
   ok("429 quota message shown", (await cooldown).status() === 429 && errText.includes("每 10 分钟限领 1 笔 cWBTC"), errText.slice(0, 60));
-  const githubLink = page.locator('#error a[href="https://github.com/RetricSu/ckb-faucet/issues"]');
+  const githubLink = page.locator('#error a[href="https://github.com/ckb-devrel/ckb-faucet/issues"]');
   ok("429 shows GitHub issue contact link",
     errText.includes("联系维护团队") && (await page.locator("#error a").count()) === 1
       && (await githubLink.count()) === 1

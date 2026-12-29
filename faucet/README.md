@@ -16,6 +16,8 @@ GHCR 镜像提供真实 Pudge 领取页面、申请 API 和批量发送器。本
 
 ## 2. 拉取 GHCR 镜像并启动
 
+Kubernetes 部署参照 [Kubernetes 接入指南](../docs/kubernetes-deployment.md)。
+
 在 `faucet/` 目录运行 Compose。部署机需安装 Docker Engine / Docker Desktop（含 Compose v2），能访问 Pudge RPC 和索引器，并持有对应资产的热钱包文件。从 `.env.example` 创建 `.env`，完成下表配置后再拉取。现有部署沿用原有 `.env`。私有包登录、镜像发布和 digest 获取见 [GHCR 发布与接入指南](../docs/pudge-release-ghcr.md)。
 
 **部署方必须填写 / 核对的值**（`.env` 已 gitignore，绝不放私钥明文）：
