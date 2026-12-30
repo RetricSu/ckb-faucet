@@ -4,7 +4,7 @@
 
 ## 镜像和 Pod
 
-- 选择已发布且节点可拉取的服务镜像，用发布记录中的 digest 固定 `containers[].image`。组织首发目标是 `ghcr.io/ckb-devrel/ckb-faucet`；已有部署可继续使用原来已验证的 digest。当前发布镜像为 `linux/amd64`，混合架构集群可用 `nodeSelector` 选择 `kubernetes.io/arch: amd64`。私有镜像通过同命名空间的 `imagePullSecrets` 授权。[Kubernetes Secret 文档](https://kubernetes.io/docs/concepts/configuration/secret/#container-image-pull-secrets)
+- 用发布记录中的 digest 固定 `containers[].image`。当前服务镜像已发布为 `ghcr.io/ckb-devrel/ckb-faucet:v0.1.10`（digest `sha256:441fa0a10d2dcf4f9fa1aa87f2a595486538dd3e1de6186f629459b62ef64ba9`），公开包支持节点匿名拉取；运维 Job 镜像对应 `ghcr.io/ckb-devrel/ckb-faucet-ops:v0.1.10`（digest `sha256:0945d4b50fb11d69374dbfcfaec041004117ed63d39214cb292cffdf5c0ba83f`）。当前发布镜像为 `linux/amd64`，混合架构集群可用 `nodeSelector` 选择 `kubernetes.io/arch: amd64`。若改用私有镜像，再通过同命名空间的 `imagePullSecrets` 授权。[Kubernetes Secret 文档](https://kubernetes.io/docs/concepts/configuration/secret/#container-image-pull-secrets)
 - Deployment 使用 `replicas: 1` 和 `strategy.type: Recreate`，给 Pod 保留 30 秒终止宽限期。升级时由 Deployment 先停止旧 Pod，再创建新 Pod。手动删除或替换 Pod 前也要确认旧发送器已退出。切换自 Compose 时，先停止原服务并备份 SQLite，再让新 Pod 接管钱包和数据库。[Deployment 更新策略](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#recreate-deployment)
 - 容器按 UID/GID `10001:10001` 运行。将支持 SQLite WAL 文件锁的块存储 PVC 挂到 `/var/lib/faucet`，确认 UID 10001 可写入该目录，持久化数据库和 WAL 相关文件。沿用同一个 PVC 升级，避免多个节点共享同一 SQLite 网络文件系统。[SQLite 与 WAL](https://sqlite.org/wal.html)
 - Service 指向容器的 TCP 3000，使用 HTTP `/healthz` 作为 startup 和 readiness probe。接入集群 Ingress 后按实际代理链配置 `FAUCET_TRUSTED_PROXY_HOPS`，并限制可直接访问 Pod 的来源。
