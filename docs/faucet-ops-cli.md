@@ -10,7 +10,7 @@
 
 Kubernetes 中按需运行运维镜像，使用同版本的独立镜像 digest。参照 [Kubernetes 运维任务](kubernetes-deployment.md#运维任务) 配置 Job。
 
-正式版本使用独立镜像 `ghcr.io/retricsu/ckb-faucet-ops`。更新部署目录的 Compose 文件并在已有 `.env` 中设置与服务同一版本的 `FAUCET_OPS_IMAGE`，生产环境固定到运维镜像自己的 digest。`replenish --asset cwbtc`（cWBTC 代币补仓）从 **`v0.1.9`** 起包含在运维镜像中（`v0.1.8` 及更早镜像的 `replenish` 仅支持 `--asset ckb`；`main` 的 `compose.yaml` / `.env.example` 默认 `FAUCET_OPS_IMAGE` 已指向 `v0.1.9`）。外部运维机直接跑本地源码构建的 `faucet-ops` 也可执行 `replenish`（不依赖线上服务镜像版本）。以下命令在 `faucet/` 目录执行。直接指定服务名会启用 `ops` profile，日常 `docker compose up -d` 不会启动维护容器。
+正式版本使用独立镜像 `ghcr.io/ckb-devrel/ckb-faucet-ops`（公开包，可匿名拉取）。更新部署目录的 Compose 文件并在已有 `.env` 中设置与服务同一版本的 `FAUCET_OPS_IMAGE`，生产环境固定到运维镜像自己的 digest。`replenish --asset cwbtc`（cWBTC 代币补仓）从 **`v0.1.9`** 起包含在运维镜像中（`v0.1.8` 及更早镜像的 `replenish` 仅支持 `--asset ckb`；`main` 的 `compose.yaml` / `.env.example` 默认 `FAUCET_OPS_IMAGE` 已指向 `ckb-devrel` 的 `v0.1.10`）。外部运维机直接跑本地源码构建的 `faucet-ops` 也可执行 `replenish`（不依赖线上服务镜像版本）。以下命令在 `faucet/` 目录执行。直接指定服务名会启用 `ops` profile，日常 `docker compose up -d` 不会启动维护容器。
 
 ```sh
 docker compose --profile ops pull faucet-ops

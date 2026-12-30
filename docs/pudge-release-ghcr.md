@@ -6,8 +6,11 @@
 
 服务和[运维工具](faucet-ops-cli.md)分别发布到 `ghcr.io/ckb-devrel/ckb-faucet` 与 `ghcr.io/ckb-devrel/ckb-faucet-ops`。两者的版本和源码提交一致，各有自己的 digest。
 
-- **已发布的部署默认版本**：`ghcr.io/retricsu/ckb-faucet:v0.1.9` 和 `ghcr.io/retricsu/ckb-faucet-ops:v0.1.9`。
-- **下一次发布**：`v0.1.10`（与 `faucet/Cargo.toml` 的版本一致）。组织下的两个包发布后，先核对 digest 和部署机的拉取权限，再用 `FAUCET_IMAGE` 与 `FAUCET_OPS_IMAGE` 切换到新地址。
+- **已发布的部署默认版本**：`ghcr.io/ckb-devrel/ckb-faucet:v0.1.10` 和 `ghcr.io/ckb-devrel/ckb-faucet-ops:v0.1.10`（均已公开，可匿名拉取）。
+- **当前版本**：`v0.1.10`（与 `faucet/Cargo.toml` 的版本一致）。生产环境建议用 `FAUCET_IMAGE` 与 `FAUCET_OPS_IMAGE` 固定到以下已核验 digest：
+  - 服务镜像：`sha256:441fa0a10d2dcf4f9fa1aa87f2a595486538dd3e1de6186f629459b62ef64ba9`
+  - 运维镜像：`sha256:0945d4b50fb11d69374dbfcfaec041004117ed63d39214cb292cffdf5c0ba83f`
+- **下一次发版**：需先同步提升 `faucet/Cargo.toml` 与发布门禁中的目标标签版本，再从 `main` 推送新的附注标签。
 - **当前发行架构**：`linux/amd64`，OCI index 保留 provenance 和 SBOM。已发布的 `v0.1.2` 仍提供 `linux/amd64` 和 `linux/arm64`。
 - **标签约定**（发布门禁仅放行规范 `v0.1.10`，不再接受 `faucet-v0.1.10`、预发布或其他版本号）：
   - `v0.1.10`：正式版本标签，**只允许创建一次，拒绝覆盖**；若远端已存在同名标签，或无法可靠确认同名标签不存在（401/403/网络/TLS 错误等），发布一律中止
@@ -84,7 +87,7 @@ bash faucet/scripts/test-release-gate.sh
 
 ## 4. GHCR 包可见性与拉取权限（重要）
 
-GHCR 容器包的可见性由包设置控制，首次推送时默认为 **Private**。部署前二选一：
+当前 `ckb-devrel` 下的 `ckb-faucet:v0.1.10` 与 `ckb-faucet-ops:v0.1.10` 已设为 **Public**，可直接匿名拉取。未来新建 GHCR 容器包首次推送时默认为 **Private**，届时按以下方式处理：
 
 1. **公开镜像（推荐）**：在 `ckb-devrel` 的 Packages 页面分别打开 `ckb-faucet` 和 `ckb-faucet-ops` 的 **Package settings**，核对关联仓库为 `ckb-devrel/ckb-faucet`，在 **Change visibility** 设为 **Public**。之后部署机可匿名拉取。
 2. **保持私有**：在部署机用具有 `read:packages` 权限的 PAT 登录：
@@ -102,7 +105,7 @@ Kubernetes 部署使用同一套 GHCR 镜像，参照 [Kubernetes 接入指南](
 cd faucet
 cp .env.example .env
 # 1. 编辑 .env 填入 FAUCET_CKB_SECRET_FILE 与 FAUCET_CWBTC_SECRET_FILE（0600）
-# 2. 组织镜像发布且确认可拉取后，将 .env 中的地址固定到各自的摘要：
+# 2. 生产环境建议将 .env 中的地址固定到各自的已发布摘要（当前值见第 1 节）：
 #    FAUCET_IMAGE=ghcr.io/ckb-devrel/ckb-faucet@sha256:<服务镜像摘要>
 #    FAUCET_OPS_IMAGE=ghcr.io/ckb-devrel/ckb-faucet-ops@sha256:<运维镜像摘要>
 
