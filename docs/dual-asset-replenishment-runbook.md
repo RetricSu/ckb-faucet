@@ -273,6 +273,14 @@ docker compose up -d --no-deps faucet
      - 普通 CKB 容量预警线：按 §2.1 保守预检公式代入 `N = 2 × M`（默认 `N = 200`）计算（约 `200×200 + 146 + 61 ≈ 40,207 CKB` 加余量，具体以 §2.1 公式为准），或可用容量不足以再发 `2 × M` 笔。
 4. **硬门禁不要告警替代**：`stop_reasons` 命中 §0「补前 10 秒自检」任一停手项时，告警动作是**停手与升级核查**，不是「多补点钱试试」。
 
+### 3.7 可选演练：用 QuotaCell 补充原生 CKB
+
+按 [Issue #37](https://github.com/ckb-devrel/ckb-faucet/issues/37)，迁移完成后可在 Pudge 用一次性钱包评估 QuotaCell。日常补仓和多枚独立 cell 备货仍以 §3.5 的 `faucet-ops replenish` 为首选。演练已验证原生 CKB 的补仓、盘点和发放。QuotaCell 未经审计，cWBTC 兼容性与代币 cell 容量处理尚未验证，cWBTC 缺口继续按 §2.1 与 §3.5 处理。
+
+1. **补前核对与审批**：按 §3.1 核对 `ckb_testnet` 与目标原生 CKB 热钱包 lock，记录补前盘点。由 Pocket 所有者设置累计限额、单笔限额及固定收款 lock，受限补仓密钥可在限额内向该 lock 补仓。复核策略代码 outpoint 仍为 `live` 且数据哈希匹配。外部出资只选无 type、空 data 的普通 CKB cell，并排除部署依赖 outpoint；部署保管钱包与日常出资钱包分开。广播按 §0 取得授权。
+2. **选择补仓方式**：QuotaCell 每次补仓更新 Pocket 状态，并在目标 lock 下生成一枚普通 CKB cell。后续补仓依赖更新后的 Pocket 状态。需要一笔备好多枚独立输入时，走 `faucet-ops replenish --asset ckb --outputs …`。若要在热钱包原地拆分，按 [运维 CLI](faucet-ops-cli.md) 的维护窗口流程暂停发送器并使用 `--sender-paused-ack`。
+3. **补后核对**：记录补仓 `tx_hash`、目标 outpoint 和容量；回执不明时先按原哈希查链，再决定后续动作。按 §3.3 等待索引追平及达到运行门槛（默认四块深度），用 `inventory_snapshot` 核对该 outpoint 进入 `available_cells`，并在有排队时检查 `max_fundable_queued_claims`。按 §3.4 核对后续批次与补前在途输入零交集，归档批次哈希和补后盘点。
+
 ---
 
 ## 4. 异常停手与记录路径
